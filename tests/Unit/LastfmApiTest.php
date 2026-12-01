@@ -42,16 +42,27 @@ final class LastfmApiTest extends TestCase
             'token'   => 'xxxxxxxxxxxxxxx',
         ];
 
+        // The seam exposes steps 1-3 (sorted key.value concatenation, no
+        // secret); the documented signature is the MD5 of that input with
+        // the secret folded on at the end, which signParams() does over
+        // this same seam (phlix-lastfm-029 sealed the signer itself).
+        $input = $api->signatureInputForTests($params);
+        $this->assertSame(
+            'api_keyxxxxxxxxxxmethodauth.getSessiontokenxxxxxxxxxxxxxxx',
+            $input,
+        );
         $expected = md5('api_keyxxxxxxxxxxmethodauth.getSessiontokenxxxxxxxxxxxxxxxmysecret');
-        $this->assertSame($expected, $api->buildApiSig($params));
+        $this->assertSame($expected, md5($input . 'mysecret'));
     }
 
     public function testBuildApiSigSkipsFormatAndCallback(): void
     {
         $api = new LastfmApi('k', 's');
         $params = ['method' => 'm', 'api_key' => 'k', 'format' => 'json', 'callback' => 'cb', 'extra' => 'e'];
+        $input = $api->signatureInputForTests($params);
+        $this->assertSame('api_keykextraemethodm', $input);
         $expected = md5('api_keykextraemethodms');
-        $this->assertSame($expected, $api->buildApiSig($params));
+        $this->assertSame($expected, md5($input . 's'));
     }
 
     public function testGetSessionReturnsSessionKeyAndUsernameOnSuccess(): void

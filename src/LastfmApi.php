@@ -29,7 +29,7 @@ use Psr\Log\NullLogger;
  * (excluding `format`, `callback`, and any pre-existing `api_sig`), with
  * their values appended, and the shared secret tacked on at the end. The
  * MD5 of that UTF-8 byte string becomes the `api_sig` parameter. See the
- * worked example in {@see self::buildApiSig()}'s tests.
+ * worked example in {@see self::signatureInputForTests()}'s tests.
  *
  * The class is intentionally framework-agnostic — it uses a pluggable
  * HTTP runner callable so test doubles can swap in a custom implementation
@@ -176,7 +176,7 @@ class LastfmApi
             'api_key' => $this->apiKey,
             'token'   => $token,
         ];
-        $params['api_sig'] = $this->buildApiSig($params);
+        $params['api_sig'] = $this->signParams($params);
         $params['format']  = 'json';
 
         $response = $this->call($params);
@@ -252,7 +252,7 @@ class LastfmApi
         if ($album !== null && $album !== '') {
             $params['album'] = $album;
         }
-        $params['api_sig'] = $this->buildApiSig($params);
+        $params['api_sig'] = $this->signParams($params);
         $params['format']  = 'json';
 
         $response = $this->dispatch($params);
@@ -311,7 +311,7 @@ class LastfmApi
         if ($album !== null && $album !== '') {
             $params['album'] = $album;
         }
-        $params['api_sig'] = $this->buildApiSig($params);
+        $params['api_sig'] = $this->signParams($params);
         $params['format']  = 'json';
 
         $response = $this->dispatch($params);
@@ -334,15 +334,47 @@ class LastfmApi
      *  4. Append the shared secret.
      *  5. UTF-8 encode then MD5 the resulting string.
      *
-     * Exposed (package-private style — public but not part of the public
-     * contract) so {@see LastfmApiTest} can exercise the worked example
-     * from the Last.fm documentation directly.
+     * PRIVATE (phlix-lastfm-029): signing is an internal detail of the
+     * three audited method wrappers, never a public capability. A public
+     * signer hands any holder of the DI-resolved instance an oracle for
+     * minting valid `api_sig` values under the tenant shared secret over
+     * arbitrary parameter sets, bypassing the dispatch path's key and
+     * pacing policy. The documentation worked example is exercised through
+     * the narrower {@see self::signatureInputForTests()} seam, which
+     * exposes only the secret-free parameter half of the input.
      *
      * @param array<string, string> $params Parameter set destined for the API.
      *
      * @return string Lower-case hex-encoded MD5 of the signature input.
      */
-    public function buildApiSig(array $params): string
+    private function signParams(array $params): string
+    {
+        return md5($this->signatureInputForTests($params) . $this->sharedSecret);
+    }
+
+    /**
+     * Test seam for the Last.fm documentation worked example.
+     *
+     * Performs steps 1-3 of {@see self::signParams()}'s algorithm — drop
+     * `format`, `callback` and any pre-existing `api_sig`, sort the
+     * remaining keys alphabetically, concatenate `key . value` in order —
+     * and returns that parameter-derived string WITHOUT the shared secret
+     * appended. The seam is deliberately weaker than the old public
+     * signer: it proves the production normalization while yielding
+     * neither the secret nor a forgeable signature (the parameters it
+     * reflects are the caller's own). {@see LastfmApiTest} appends its own
+     * literal test secret and MD5s the result to reproduce the documented
+     * signature end-to-end; the real signed dispatches are pinned
+     * separately over the wire shape.
+     *
+     * @internal Public solely for {@see LastfmApiTest}; not part of the
+     *           consumer contract.
+     *
+     * @param array<string, string> $params Parameter set destined for the API.
+     *
+     * @return string The secret-free signature input.
+     */
+    public function signatureInputForTests(array $params): string
     {
         $filtered = $params;
         unset($filtered['format'], $filtered['callback'], $filtered['api_sig']);
@@ -352,9 +384,7 @@ class LastfmApi
         foreach ($filtered as $key => $value) {
             $input .= $key . $value;
         }
-        $input .= $this->sharedSecret;
-
-        return md5($input);
+        return $input;
     }
 
     /**
