@@ -51,7 +51,8 @@ paths:
   falls back to the blocking `LastfmApi::defaultHttp()` runner. A missing
   `Workerman\Http\Client` warns once and uses the same blocking fallback.
   `coroutineEntryApiShape()` classifies the Swoole API surface
-  (`'inCoroutine' | 'getCid' | 'none'`) so both old and new Swoole majors work,
+  (`'absent' | 'inCoroutine' | 'getCid' | 'none'` — `absent` when the class is
+  not loaded at all) so both old and new Swoole majors work,
   and the probes are static/memoized so `LastfmBootSafetyTest` can exercise
   the seams without a live event loop. Keep the cooperative wait ceiling
   (`HTTP_MAX_WAIT_SECONDS`) just above the HTTP transfer timeout, and keep new

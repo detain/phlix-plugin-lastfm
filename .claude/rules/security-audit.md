@@ -23,8 +23,10 @@ paths:
   spawn. The old `--no-dev` posture is exactly what let a dev-only advisory
   through estate-wide while the server lane flagged it.
 - The story behind the strict policy (S246, 2026-08): CVE-2026-67434
-  (`GHSA-hmqg-cxww-wqhq`, squizlabs/php_codesniffer, CSRF bypass on the
-  WordPress hook) was disclosed across the estate on 2026-08-06. The advisory
+  (`GHSA-hmqg-cxww-wqhq`, squizlabs/php_codesniffer, OS command injection
+  affecting `<3.13.6` and `>=4.0.0,<4.0.2` — the script header of
+  `scripts/security-audit-check.php` is the authoritative account) was
+  disclosed across the estate on 2026-08-06. The advisory
   was dev-only, yet on 2026-08-07 only phlix-server's pipeline went red —
   because the server ran `composer audit --locked` (whole lock) while the other
   lanes, this one included, ran `--no-dev` and were blind to it. The estate

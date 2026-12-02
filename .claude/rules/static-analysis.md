@@ -24,8 +24,13 @@ paths:
   run, never speculatively. `reportUnmatchedIgnoredErrors` is `false`, so
   rot here is silent — prune the block when a host class becomes vendor-visible.
 - Untrusted `mixed` is narrowed at the boundary, never cast:
-  - `LastfmApi::parseJsonResponse()` returns the decoded payload as `mixed`
-    and validates its shape before use; callers re-narrow field by field.
+  - `LastfmApi::decodeObject()` (in `src/LastfmApi.php`) is the JSON boundary
+    parser: the `json_decode` result is `mixed`, narrowed with an `is_array`
+    guard before use, and it returns `array<string,mixed>|null` — null for
+    anything that is not a JSON object. Callers re-narrow field by field
+    through the real helpers — `scrobbleOutcome()`, `failureOutcome()`,
+    `numericField()` and `normalizeSessionField()` — never from an unchecked
+    cast.
   - `LastfmPlugin::resolveTrackResolver()` re-narrows every host row field
     before returning: `title` and `artist` must both exist as strings (a row
     missing either is refused as `null`), `album` stays nullable, and
