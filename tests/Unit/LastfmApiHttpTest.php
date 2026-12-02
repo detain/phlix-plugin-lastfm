@@ -444,10 +444,14 @@ final class LastfmApiHttpTest extends TestCase
     }
 
     /**
-     * M-05 pacing: the API self-paces per instance. With a 0.05s minimum
-     * interval, two dispatches must be at least ~50ms apart; with 0.0 the
-     * gate is disabled (test hosts use the disabled form). Elapsed time is
-     * measured on the same monotonic clock the gate uses (031).
+     * M-05 pacing: the API self-paces per instance on the monotonic clock
+     * (031). Deterministic form (S-lastfm-24): nothing here measures elapsed
+     * wall time. The paced pair is judged by the gate's own decision — for
+     * the stamps of the first and second dispatch, paceWaitSeconds() must
+     * have no live pacing window left (at most the usleep rounding error) —
+     * and the disabled form is judged by stamp identity: pace() returns
+     * before tracking when the interval is 0, so lastDispatchAt stays null
+     * through the whole sequence (test hosts use the disabled form).
      */
     public function testMinimumIntervalPacesConsecutiveDispatches(): void
     {
@@ -457,29 +461,46 @@ final class LastfmApiHttpTest extends TestCase
             return ['status' => 200, 'body' => '{"ok":1}'];
         };
 
+        $stamp = new \ReflectionProperty(LastfmApi::class, 'lastDispatchAt');
+        $wait = new \ReflectionMethod(LastfmApi::class, 'paceWaitSeconds');
+
         $paced = new LastfmApi('K', 'S', null, $http, 0.05);
-        $start = LastfmApi::monotonicSeconds();
+        $this->assertNull($stamp->getValue($paced), 'no pacing stamp before the first dispatch');
+
         $paced->updateNowPlaying('SK', 'T1', 'A');
+        $first = $stamp->getValue($paced);
+        $this->assertIsFloat($first, 'first dispatch anchors the pacing stamp');
+
         $paced->updateNowPlaying('SK', 'T2', 'A');
-        $elapsed = LastfmApi::monotonicSeconds() - $start;
+        $second = $stamp->getValue($paced);
+        $this->assertIsFloat($second);
 
         $this->assertSame(2, $calls);
-        $this->assertGreaterThanOrEqual(0.045, $elapsed, 'second dispatch must wait out the pacing window');
+        $this->assertLessThanOrEqual(
+            1e-6,
+            $wait->invoke(null, $first, $second, 0.05),
+            'second dispatch must wait out the pacing window'
+        );
 
         $unpaced = new LastfmApi('K', 'S', null, $http, 0.0);
-        $start = LastfmApi::monotonicSeconds();
         $unpaced->updateNowPlaying('SK', 'T1', 'A');
         $unpaced->updateNowPlaying('SK', 'T2', 'A');
-        $this->assertLessThan(0.04, LastfmApi::monotonicSeconds() - $start, 'interval 0 disables pacing');
+        $this->assertSame(4, $calls, 'interval 0 holds no dispatch back');
+        $this->assertNull(
+            $stamp->getValue($unpaced),
+            'interval 0 disables pacing: the gate never even stamps a dispatch'
+        );
     }
 
     /**
      * LFM-3 re-based on the monotonic clock (031): a wall-clock step can no
      * longer reach the gate at all, so the former backward-step scenario is
-     * now an out-of-band stamp planted AHEAD of the monotonic now. The belt
-     * must still clamp the wait to one pacing interval — the dispatch goes
-     * out within roughly one interval, and the stamp re-anchors on the
-     * current monotonic clock.
+     * now an out-of-band stamp planted AHEAD of the monotonic now.
+     * Deterministic form (S-lastfm-24): the belt is asserted as a decision,
+     * not as a duration — the live stamp after the dispatch must sit on the
+     * current clock (never carried forward from the anomaly), and the pure
+     * helper run over the (seeded, re-anchored) pair must clamp to exactly
+     * one interval: a stamp anomaly is a reset, never a longer wait.
      */
     public function testClockBeltClampsAStampAheadOfMonotonicNow(): void
     {
@@ -491,18 +512,25 @@ final class LastfmApiHttpTest extends TestCase
 
         $api = new LastfmApi('K', 'S', null, $http, 0.05);
         $stamp = new \ReflectionProperty(LastfmApi::class, 'lastDispatchAt');
-        $stamp->setValue($api, LastfmApi::monotonicSeconds() + 3600.0);
+        $seeded = LastfmApi::monotonicSeconds() + 3600.0;
+        $stamp->setValue($api, $seeded);
 
         $start = LastfmApi::monotonicSeconds();
         $api->updateNowPlaying('SK', 'T1', 'A');
-        $elapsed = LastfmApi::monotonicSeconds() - $start;
 
         $this->assertSame(1, $calls);
-        $this->assertGreaterThanOrEqual(0.045, $elapsed, 'a stamp anomaly is treated as a reset: one full interval');
-        $this->assertLessThan(1.0, $elapsed, 'wait must be clamped to the interval, not the stamp anomaly');
         $reanchored = $stamp->getValue($api);
+        $this->assertIsFloat($reanchored);
         $this->assertGreaterThanOrEqual($start, $reanchored, 'stamp re-anchored on the current monotonic clock');
         $this->assertLessThanOrEqual(LastfmApi::monotonicSeconds(), $reanchored, 'stamp no longer carries the anomaly');
+        $this->assertLessThan($seeded, $reanchored, 'the anomalous stamp is replaced, not carried forward');
+
+        $wait = new \ReflectionMethod(LastfmApi::class, 'paceWaitSeconds');
+        $this->assertSame(
+            0.05,
+            $wait->invoke(null, $seeded, $reanchored, 0.05),
+            'a stamp anomaly is treated as a reset: the wait clamps to exactly one interval'
+        );
     }
 
     /**
