@@ -6,12 +6,21 @@
 
 # Caliber local state
 .caliber/
-# Ignore all Claude CLI personal files and state
-.claude/
+
+# Claude CLI local state: ignored, except the versioned project rules.
+# Two shapes are inert and must not come back. An exact `.claude/` entry
+# excludes the directory itself, and git never descends into an excluded
+# directory — every `!.claude/...` negation below it is then dead (that is
+# how the rules files went silently untracked; pinned by
+# tests/Unit/GitignoreHygieneTest.php). Likewise `.claude/*` +
+# `!.claude/rules/*` alone is inert: the negation cannot lift the exclusion
+# of the `rules` directory that `.claude/*` matches. The `!.claude/rules/`
+# entry lifts the directory itself, so the convention docs inside are
+# tracked. Skills and hooks are generic local tooling — they stay ignored.
+.claude/*
 !.claude/settings.json
 !.claude/rules/
-!.claude/skills/
-!.claude/hooks/
+
 .opencode/node_modules/
 .opencode/memory/
 .opencode/.env
