@@ -257,7 +257,10 @@ class LastfmApi
 
         $response = $this->dispatch($params);
         $decoded = $response['decoded'];
-        if ($decoded !== null && !isset($decoded['error'])) {
+        // S-lastfm-21 r1: the ok-shape body is trusted only on a 2xx
+        // status. A 3xx echoing the documented nowplaying payload is a
+        // forged verdict from a repointed endpoint, not success.
+        if (self::isSuccessStatus($response['status']) && $decoded !== null && !isset($decoded['error'])) {
             // An "ok-shaped" body that is not the documented `nowplaying`
             // payload still counts as success (the permissive verdict
             // survives upstream shape variance by design) but leaves a
@@ -316,7 +319,10 @@ class LastfmApi
 
         $response = $this->dispatch($params);
         $decoded = $response['decoded'];
-        if ($decoded !== null && !isset($decoded['error'])) {
+        // S-lastfm-21 r1: same 2xx trust window as updateNowPlaying — a
+        // redirect carrying a `scrobbles.@attr` acceptance body must never
+        // be read as an accepted scrobble.
+        if (self::isSuccessStatus($response['status']) && $decoded !== null && !isset($decoded['error'])) {
             return self::scrobbleOutcome($decoded);
         }
         return self::failureOutcome($response);
@@ -546,6 +552,18 @@ class LastfmApi
             return $minIntervalSeconds;
         }
         return $wait > 0.0 ? $wait : 0.0;
+    }
+
+    /**
+     * Trust window for reading an ok-shaped body as success: only 2xx
+     * answers qualify (S-lastfm-21 r1). Anything else — a 3xx smuggling a
+     * documented success shape, or a non-2xx body without an error
+     * envelope — belongs to {@see self::failureOutcome()}'s classification,
+     * where the 3xx law rules every redirect terminal.
+     */
+    private static function isSuccessStatus(int $status): bool
+    {
+        return $status >= 200 && $status < 300;
     }
 
     /**

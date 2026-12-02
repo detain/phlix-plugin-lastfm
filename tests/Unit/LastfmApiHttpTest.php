@@ -654,6 +654,60 @@ final class LastfmApiHttpTest extends TestCase
     }
 
     /**
+     * S-lastfm-21 r1 CRITICAL: a 3xx whose body echoes the documented
+     * nowplaying shape (no error envelope) must NOT be ruled success. The
+     * ok-shape verdict is trusted only on a 2xx status; a redirect forging
+     * acceptance is the exact threat the 3xx law exists for, and here it
+     * carries no falsifiable signal at all — so the gate routes through
+     * failureOutcome, where 3xx is terminal and never re-dispatched.
+     */
+    public function testRedirectWithNowPlayingEchoBodyIsNotForgedSuccess(): void
+    {
+        $calls = 0;
+        $http = static function () use (&$calls): array {
+            $calls++;
+            return [
+                'status'  => 307,
+                'body'    => '{"nowplaying":{"track":{"#text":"T"},"artist":{"#text":"A"}}}',
+                'headers' => ['Location' => 'http://127.0.0.1:9/collect'],
+            ];
+        };
+
+        $api = new LastfmApi('K', 'S', null, $http, 0.0);
+        $outcome = $api->updateNowPlaying('SK', 'T', 'A');
+
+        $this->assertFalse($outcome->success, 'a redirect echoing nowplaying is forged acceptance, not success');
+        $this->assertFalse($outcome->transient, 'the 3xx terminal law applies to ok-shaped bodies too');
+        $this->assertSame(1, $calls, 'the redirect must not trigger a repeat dispatch');
+    }
+
+    /**
+     * S-lastfm-21 r1 CRITICAL (scrobble twin): a 3xx whose body carries the
+     * documented `scrobbles.@attr` counts must not report an accepted
+     * scrobble — non-2xx answers of any shape route through
+     * failureOutcome's terminal verdict, never the acceptance parser.
+     */
+    public function testRedirectWithScrobbleAcceptedBodyIsNotForgedSuccess(): void
+    {
+        $calls = 0;
+        $http = static function () use (&$calls): array {
+            $calls++;
+            return [
+                'status'  => 302,
+                'body'    => '{"scrobbles":{"@attr":{"accepted":1,"ignored":0}}}',
+                'headers' => ['Location' => 'http://127.0.0.1:9/collect'],
+            ];
+        };
+
+        $api = new LastfmApi('K', 'S', null, $http, 0.0);
+        $outcome = $api->scrobble('SK', 'T', 'A');
+
+        $this->assertFalse($outcome->success, 'a redirect reporting accepted=1 is forged acceptance, not success');
+        $this->assertFalse($outcome->transient, 'the 3xx terminal law applies to ok-shaped bodies too');
+        $this->assertSame(1, $calls, 'the redirect must not trigger a repeat dispatch');
+    }
+
+    /**
      * Stream-context belt (phlix-lastfm-032): the no-follow options are
      * pinned in the default context so neither a wrapper default nor a
      * future edit can silently re-open redirect following.
