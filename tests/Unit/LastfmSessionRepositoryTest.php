@@ -73,22 +73,28 @@ final class LastfmSessionRepositoryTest extends TestCase
             ->method('query')
             ->with(
                 self::stringContains('ON DUPLICATE KEY UPDATE'),
-                ['user-1', 'SK', ''],
+                ['user-1', 'SK'],
             )
             ->willReturn([]);
         $this->repo->save('user-1', 'SK');
     }
 
-    public function testSaveWithUsernameIssuesUpsert(): void
+    /** The reference save carries exactly the host insert's two bind values. */
+    public function testSaveCarriesOnlyUserIdAndSessionKeyBindValues(): void
     {
+        $captured = null;
         $this->db->expects(self::once())
             ->method('query')
-            ->with(
-                self::stringContains('ON DUPLICATE KEY UPDATE'),
-                ['user-1', 'SK', 'rj'],
-            )
-            ->willReturn([]);
-        $this->repo->save('user-1', 'SK', 'rj');
+            ->willReturnCallback(function (string $sql, array $args) use (&$captured): array {
+                $captured = [$sql, $args];
+                return [];
+            });
+
+        $this->repo->save('user-1', 'SK');
+
+        $this->assertIsArray($captured);
+        $this->assertSame(['user-1', 'SK'], $captured[1]);
+        $this->assertSame(2, substr_count($captured[0], '?'));
     }
 
     public function testSaveUsesRowAliasUpsertNotDeprecatedValuesFunction(): void
@@ -104,16 +110,15 @@ final class LastfmSessionRepositoryTest extends TestCase
                 return [];
             });
 
-        $this->repo->save('user-1', 'SK', 'rj');
+        $this->repo->save('user-1', 'SK');
 
         $this->assertIsArray($captured);
         $this->assertStringContainsString('ON DUPLICATE KEY UPDATE', $captured[0]);
         $this->assertStringContainsString('AS new', $captured[0]);
         $this->assertStringNotContainsString('= VALUES(', $captured[0]);
         $this->assertStringContainsString('session_key = new.session_key', $captured[0]);
-        $this->assertStringContainsString('username    = new.username', $captured[0]);
         $this->assertStringContainsString('connected_at = new.connected_at', $captured[0]);
-        $this->assertSame(['user-1', 'SK', 'rj'], $captured[1]);
+        $this->assertSame(['user-1', 'SK'], $captured[1]);
     }
 
     public function testDeleteIssuesDelete(): void

@@ -16,7 +16,11 @@ namespace Phlix\Plugins\Scrobbler\Lastfm\Database;
  *
  * Issues DDL only when a `SHOW TABLES` pre-check proves the table absent,
  * and the migration itself uses `CREATE TABLE IF NOT EXISTS` as the
- * idempotence backstop, so calling {@see run()} repeatedly is safe. The
+ * idempotence backstop, so calling {@see run()} repeatedly is safe. A
+ * second, always-on leg — {@see \Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable::ensureUserIdParity()}
+ * — reconciles a present 023-era `CHAR(36)` `user_id` column to the
+ * canonical `VARCHAR(36)` shape; it is replay-safe by column-type probe,
+ * so the ALTER fires at most once per table. The
  * runner is invoked LAZILY — never at boot:
  * {@see \Phlix\Plugins\Scrobbler\Lastfm\LastfmPlugin::onEnable()} does zero
  * I/O, and the migration fires on the FIRST playback event this worker
@@ -38,18 +42,18 @@ final class LastfmMigrationRunner
     }
 
     /**
-     * Ensure the plugin schema is present.
+     * Ensure the plugin schema is present and in the canonical shape.
      *
      * Applies the one migration this plugin ships —
      * {@see \Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable()}
      * — directly. There is no registry, ordering, or versioning layer:
      * a future second migration means extending this method deliberately.
      *
-     * DDL is issued ONLY after a `SHOW TABLES` pre-check proves the table
-     * absent (LFM-13 belt). Rationale, kept honest about both layers:
+     * CREATE DDL is issued ONLY after a `SHOW TABLES` pre-check proves the
+     * table absent (LFM-13 belt). Rationale, kept honest about both layers:
      *  - the pre-check is the cheap, loud one: in the common case (host
      *    already created the mirrored table via its own migration) a
-     *    present table means ZERO DDL reaches the server, so ~14 workers
+     *    present table means ZERO CREATE reaches the server, so ~14 workers
      *    each ensuring on their first event never take metadata locks on
      *    a live table during peak playback;
      *  - `CREATE TABLE IF NOT EXISTS` stays as the correctness backstop:
@@ -59,17 +63,23 @@ final class LastfmMigrationRunner
      *    rather than skipping it. The pre-check optimises; the IF-NOT-
      *    EXISTS spelling is what guarantees.
      *
+     * The `user_id` parity leg then runs on every ensure. It is a plain
+     * `information_schema` read followed by a conditional one-shot ALTER,
+     * so it carries none of the CREATE's metadata-lock concern on healthy
+     * canonical tables (the probe answers `varchar(36)` and zero DDL
+     * follows), and it never double-runs: once repaired, the probe skips.
+     *
      * Table ownership: the plugin keeps shipping this DDL (self-contained
-     * installs) while the host's migrations create the identical mirrored
-     * shape — the pre-check is what makes the two paths coexist quietly.
+     * installs) while the host's migrations create the mirrored shape —
+     * the pre-check is what makes the two paths coexist quietly.
      */
     public function run(): void
     {
-        if ($this->tableExists()) {
-            return;
-        }
         $migration = new \Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable();
-        $migration->up($this->db);
+        if (!$this->has()) {
+            $migration->up($this->db);
+        }
+        $migration->ensureUserIdParity($this->db);
     }
 
     /**
@@ -80,7 +90,7 @@ final class LastfmMigrationRunner
      *               driver quirk) reads as "not proven present" so the
      *               caller proceeds to the idempotent CREATE.
      */
-    private function tableExists(): bool
+    private function has(): bool
     {
         $rows = $this->db->query("SHOW TABLES LIKE 'lastfm_sessions'");
         return is_array($rows) && $rows !== [];

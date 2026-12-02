@@ -118,11 +118,13 @@ class LastfmApi
     public const MAX_RETRY_AFTER_SECONDS = 3600;
 
     /**
-     * Byte ceiling for inbound `session_key`/`username` values, matching the
-     * VARCHAR(64) columns of `lastfm_sessions`
-     * (src/Database/Migrations/CreateLastfmSessionsTable.php) — oversized
-     * wire values are refused at the API boundary rather than reaching
-     * storage.
+     * Byte ceiling for inbound `session_key`/`username` values from the
+     * auth handshake. The 64 matches the surviving `VARCHAR(64)`
+     * `session_key` column of `lastfm_sessions`
+     * (src/Database/Migrations/CreateLastfmSessionsTable.php); the wire
+     * display name is no longer stored anywhere, but the same ceiling
+     * still bounds it at the API boundary. Oversized wire values are
+     * refused here rather than reaching callers or storage.
      */
     public const MAX_SESSION_FIELD_BYTES = 64;
 

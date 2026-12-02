@@ -25,4 +25,15 @@ interface MigrationInterface
      * @param \Workerman\MySQL\Connection $db
      */
     public function up(\Workerman\MySQL\Connection $db): void;
+
+    /**
+     * Reverse the migration using the given Workerman MySQL connection.
+     *
+     * The uninstall leg: invoked by the host's rollback path (and tests),
+     * never by plugin runtime — enable/disable must not destroy data.
+     * Implementations must be replay-safe (e.g. `IF EXISTS` spelling).
+     *
+     * @param \Workerman\MySQL\Connection $db
+     */
+    public function down(\Workerman\MySQL\Connection $db): void;
 }

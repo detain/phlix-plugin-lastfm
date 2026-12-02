@@ -181,10 +181,10 @@ final class LastfmSessionRepositoryBindingTest extends TestCase
     }
 
     /**
-     * save() carries user id, session key and username as three ordered
-     * bind parameters; none of them may leak into the prepared text.
+     * save() carries the user id and session key as two ordered bind
+     * parameters; neither may leak into the prepared text.
      */
-    public function testSaveCarriesAllThreeValuesThroughBindParametersNeverSqlText(): void
+    public function testSaveCarriesBothValuesThroughBindParametersNeverSqlText(): void
     {
         $recorder = new LastfmBindingRecorder();
         $repository = new LastfmSessionRepository(
@@ -192,15 +192,14 @@ final class LastfmSessionRepositoryBindingTest extends TestCase
         );
         $hostile = "x'; INSERT INTO lastfm_sessions VALUES ('pwned'); --";
 
-        $repository->save('user-1', $hostile, 'alice');
+        $repository->save('user-1', $hostile);
 
         $this->assertCount(1, $recorder->prepareCalls);
         $sql = $recorder->prepareCalls[0];
         $this->assertStringStartsWith('INSERT INTO lastfm_sessions', $sql);
-        $this->assertSame(3, substr_count($sql, '?'), 'exactly three placeholder slots for the three values');
+        $this->assertSame(2, substr_count($sql, '?'), 'exactly two placeholder slots for the two values');
         $this->assertStringNotContainsString($hostile, $sql);
-        $this->assertStringNotContainsString('alice', $sql);
-        $this->assertSame([[0, 'user-1'], [1, $hostile], [2, 'alice']], $recorder->binds);
+        $this->assertSame([[0, 'user-1'], [1, $hostile]], $recorder->binds);
         $this->assertSame(1, $recorder->executeCount);
     }
 

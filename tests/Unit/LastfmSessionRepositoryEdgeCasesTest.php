@@ -83,11 +83,11 @@ final class LastfmSessionRepositoryEdgeCasesTest extends TestCase
     }
 
     /**
-     * Test that findByUserId returns null when username is empty string but session_key is valid.
-     * Actually, looking at the code, username is not validated - only user_id, session_key, and connected_at.
-     * Let me verify this is the case and write appropriate tests.
+     * findByUserId returns the stored columns — user_id, session_key,
+     * connected_at — and nothing else. The SELECT list is the contract;
+     * the retired display column was never in it and must not reappear.
      */
-    public function testFindByUserIdReturnsSessionWhenUsernameIsEmpty(): void
+    public function testFindByUserIdReturnsStoredColumnsOnly(): void
     {
         $this->db->expects(self::once())
             ->method('query')
@@ -100,8 +100,7 @@ final class LastfmSessionRepositoryEdgeCasesTest extends TestCase
         $this->assertNotNull($result);
         $this->assertSame('user-1', $result['user_id']);
         $this->assertSame('SK', $result['session_key']);
-        // username is not in the SELECT, so it won't be in the result
-        $this->assertArrayNotHasKey('username', $result);
+        $this->assertSame(['user_id', 'session_key', 'connected_at'], array_keys($result));
     }
 
     /**
@@ -121,15 +120,15 @@ final class LastfmSessionRepositoryEdgeCasesTest extends TestCase
     }
 
     /**
-     * Test save with default empty username.
+     * save() issues the host-mirrored insert with exactly two bind values.
      */
-    public function testSaveWithDefaultEmptyUsername(): void
+    public function testSaveCarriesExactlyTwoBindValues(): void
     {
         $this->db->expects(self::once())
             ->method('query')
             ->with(
                 self::stringContains('INSERT INTO lastfm_sessions'),
-                ['user-1', 'SK', ''] // username defaults to ''
+                ['user-1', 'SK'] // user_id, session_key — connected_at is a NOW() literal
             )
             ->willReturn([]);
 

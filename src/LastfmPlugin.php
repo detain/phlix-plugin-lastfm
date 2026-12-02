@@ -132,6 +132,15 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
 
     /**
      * Release the in-memory scrobbler so the next enable rebuilds it.
+     *
+     * Data lifecycle, kept explicit: disabling drops NOTHING. Session
+     * rows are removed per-user by disconnect (the scrobbler calls
+     * {@see LastfmSessionRepository::delete()}), and whole-table removal
+     * belongs to the host's uninstall rollback, which can apply this
+     * plugin's {@see \Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable::down()}
+     * (replay-safe `DROP TABLE IF EXISTS`). Plugin runtime never drops
+     * the table: the host mirrors its shape, and enable/disable toggles
+     * must not destroy members' session keys.
      */
     public function onDisable(): void
     {

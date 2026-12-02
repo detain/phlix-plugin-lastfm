@@ -93,6 +93,11 @@ which provides the playback/library services at runtime. `onEnable()` is
 boot-safe — it only wires collaborators and subscribes events — so the
 `lastfm_sessions` schema is ensured lazily on the first playback event, when
 `LastfmScrobbler` invokes the deferred `LastfmMigrationRunner` closure.
+The runner also reconciles a legacy `CHAR(36)` `user_id` column to the
+canonical `VARCHAR(36)` host shape (replay-safe, fires at most once). Only
+per-user session keys are persisted; disabling the plugin removes nothing,
+and dropping the table is an uninstall-time action performed by the host's
+rollback through the migration's `down()` leg.
 
 ## License
 

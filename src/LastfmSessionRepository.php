@@ -78,9 +78,13 @@ class LastfmSessionRepository
      *
      * Reference implementation only: session rows are written by the
      * **host** after its OAuth callback, never from plugin runtime (no src
-     * callers) — this method documents the upsert the host mirrors, pinned
-     * by unit tests. {@see self::delete()} is the plugin-side live write,
-     * used by the scrobbler's invalid-session self-heal and disconnect.
+     * callers) — this method mirrors the host's live insert, column for
+     * column (`phlix-server` `LastfmSessionRepository::save()` writes only
+     * `user_id`, `session_key`, `connected_at`), and is pinned by unit
+     * tests. The retired display-name parameter was never populated by any
+     * live path and has no surviving column in this plugin's DDL.
+     * {@see self::delete()} is the plugin-side live write, used by the
+     * scrobbler's invalid-session self-heal and disconnect.
      *
      * Uses the row-alias upsert form (`... AS new`, MySQL 8.0.19+); the
      * `VALUES()` spelling inside `ON DUPLICATE KEY UPDATE` is deprecated
@@ -88,17 +92,15 @@ class LastfmSessionRepository
      *
      * @param string $userId     Phlix user UUID.
      * @param string $sessionKey Session key returned by `auth.getSession`.
-     * @param string $username   Last.fm username (for display purposes).
      */
-    public function save(string $userId, string $sessionKey, string $username = ''): void
+    public function save(string $userId, string $sessionKey): void
     {
         $this->db->query(
-            'INSERT INTO lastfm_sessions (user_id, session_key, username, connected_at)
-             VALUES (?, ?, ?, NOW()) AS new
+            'INSERT INTO lastfm_sessions (user_id, session_key, connected_at)
+             VALUES (?, ?, NOW()) AS new
              ON DUPLICATE KEY UPDATE session_key = new.session_key,
-                                     username    = new.username,
-                                     connected_at = new.connected_at',
-            [$userId, $sessionKey, $username]
+                                      connected_at = new.connected_at',
+            [$userId, $sessionKey]
         );
     }
 
