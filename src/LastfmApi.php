@@ -132,7 +132,10 @@ class LastfmApi
 
     private float $minIntervalSeconds;
 
-    /** Wall time of the previous dispatch; null until the first call. */
+    /**
+     * Monotonic seconds ({@see self::monotonicSeconds()}) of the previous
+     * dispatch; null until the first call.
+     */
     private ?float $lastDispatchAt = null;
 
     /**
@@ -540,40 +543,59 @@ class LastfmApi
     }
 
     /**
+     * Monotonic seconds for elapsed-time measurement (phlix-lastfm-031).
+     *
+     * Estate convention: pacing floors and backoff maturities must not ride
+     * the wall clock — an NTP correction or a manual `date` step would skip
+     * or double the floor and prematurely release (or freeze) queued jobs.
+     * Wall time stays reserved for values submitted on the wire (the
+     * scrobble `timestamp` itself).
+     *
+     * @internal Also serves the retry-queue stamps of {@see LastfmScrobbler}.
+     */
+    public static function monotonicSeconds(): float
+    {
+        return hrtime(true) / 1e9;
+    }
+
+    /**
      * Enforce the per-instance pacing floor before a dispatch.
      *
      * Under Swoole coroutine hooks `usleep` yields instead of blocking the
      * worker, and the fallback stream runner is a blocking path anyway — the
      * wait is correct in both. Non-positive intervals disable the gate.
      *
-     * The wait is clamped by {@see self::paceWaitSeconds()}: `microtime()` is
-     * wall time, so an NTP correction or manual clock step backwards would
-     * otherwise turn `$due - $now` into an hours-long `usleep` that wedges
-     * the resident worker. The stamp taken after the (bounded) wait re-anchors
-     * the gate on the new clock.
+     * Intervals are measured on the monotonic clock, so a wall-clock step
+     * can no longer turn `$due - $now` into an hours-long `usleep` that
+     * wedges the resident worker (the crutch {@see self::paceWaitSeconds()}
+     * used to absorb exactly that). The clamp stays as a belt: the wait is
+     * bounded by one interval whatever the stamps carry, and the stamp taken
+     * after the (bounded) wait re-anchors the gate on the current clock.
      */
     private function pace(): void
     {
         if ($this->minIntervalSeconds <= 0.0) {
             return;
         }
-        $wait = self::paceWaitSeconds($this->lastDispatchAt, microtime(true), $this->minIntervalSeconds);
+        $wait = self::paceWaitSeconds($this->lastDispatchAt, self::monotonicSeconds(), $this->minIntervalSeconds);
         if ($wait > 0.0) {
             usleep((int) round($wait * 1_000_000));
         }
-        $this->lastDispatchAt = microtime(true);
+        $this->lastDispatchAt = self::monotonicSeconds();
     }
 
     /**
      * Seconds {@see self::pace()} must wait before the next dispatch, always
-     * within `[0, $minIntervalSeconds]`.
+     * within `[0, $minIntervalSeconds]`. Stamps are monotonic seconds
+     * ({@see self::monotonicSeconds()}).
      *
      * - First dispatch (no previous stamp) or a due time already passed: 0.
      * - Normal pacing window: `$due - $now`, which is at most the interval.
-     * - Clock stepped backwards (`$now` earlier than the previous stamp, so
-     *   `$due - $now` exceeds the interval or is not finite): treated as a
-     *   reset — the previous dispatch is taken to have happened at `$now`, so
-     *   the wait is exactly one interval, never the size of the clock step.
+     * - A previous stamp later than `$now`, or a non-finite result (not
+     *   reachable under a monotonic base — belt for corrupt stamps): treated
+     *   as a reset, the previous dispatch is taken to have happened at
+     *   `$now`, so the wait is exactly one interval, never the size of the
+     *   stamp anomaly.
      */
     private static function paceWaitSeconds(?float $lastDispatchAt, float $now, float $minIntervalSeconds): float
     {

@@ -112,7 +112,10 @@ class LastfmScrobbler
      * Pending scrobbles whose live attempt hit a TRANSIENT failure.
      * Process-local by design: a restart loses the queue (each eventual
      * drop is at least loud in logs; durable offline queues are a
-     * host-level concern, out of plugin scope).
+     * host-level concern, out of plugin scope). `not_before` is in
+     * monotonic seconds ({@see LastfmApi::monotonicSeconds()}) — the same
+     * clock drain maturity is measured against, so a wall-clock step can
+     * neither release immature jobs early nor freeze due ones (031).
      *
      * @var list<array{user_id:string,media_item_id:string,session_key:string,track:string,artist:string,album:?string,timestamp:int,attempts:int,not_before:float}>
      */
@@ -406,7 +409,7 @@ class LastfmScrobbler
                 'album'       => is_string($track['album'] ?? null) ? $track['album'] : null,
                 'timestamp'   => $startedAt,
                 'attempts'    => 1,
-                'not_before'  => microtime(true) + self::retryBackoffSeconds($outcome->retryAfterSeconds, 0.0),
+                'not_before'  => LastfmApi::monotonicSeconds() + self::retryBackoffSeconds($outcome->retryAfterSeconds, 0.0),
             ]);
             $this->logger->warning('Last.fm scrobble queued for retry', [
                 'user_id'            => $event->userId,
@@ -454,7 +457,7 @@ class LastfmScrobbler
         $pending = $this->scrobbleRetryQueue;
         $this->scrobbleRetryQueue = [];
         $budget = self::MAX_DRAIN_PER_EVENT;
-        $now = microtime(true);
+        $now = LastfmApi::monotonicSeconds();
 
         foreach ($pending as $job) {
             if ($budget <= 0 || $job['not_before'] > $now) {
@@ -482,7 +485,7 @@ class LastfmScrobbler
             }
             if ($outcome->transient && $job['attempts'] < self::MAX_SCROBBLE_ATTEMPTS) {
                 $job['attempts']++;
-                $job['not_before'] = microtime(true)
+                $job['not_before'] = LastfmApi::monotonicSeconds()
                     + self::retryBackoffSeconds($outcome->retryAfterSeconds, self::DEFAULT_RETRY_BACKOFF_SECONDS);
                 $this->enqueueScrobble($job);
                 continue;

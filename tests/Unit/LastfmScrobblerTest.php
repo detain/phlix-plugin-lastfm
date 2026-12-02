@@ -495,7 +495,7 @@ final class LastfmScrobblerTest extends TestCase
         // still holds the immature job instead:
         $queue = $this->readQueue($scrobbler);
         $this->assertCount(1, $queue);
-        $this->assertGreaterThan(microtime(true), $queue[0]['not_before']);
+        $this->assertGreaterThan(LastfmApi::monotonicSeconds(), $queue[0]['not_before']);
     }
 
     /**
@@ -514,9 +514,9 @@ final class LastfmScrobblerTest extends TestCase
         $scrobbler = $this->buildScrobbler(static fn (string $_id) => [
             'title' => 'Song', 'artist' => 'Artist', 'album' => null, 'duration_seconds' => 200,
         ]);
-        $before = microtime(true);
+        $before = LastfmApi::monotonicSeconds();
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
-        $after = microtime(true);
+        $after = LastfmApi::monotonicSeconds();
 
         $queue = $this->readQueue($scrobbler);
         $this->assertCount(1, $queue);
@@ -534,9 +534,9 @@ final class LastfmScrobblerTest extends TestCase
         $scrobbler = $this->buildScrobbler(static fn (string $_id) => null);
         $this->seedQueue($scrobbler, [$this->queuedJob('Old', 1)]);
 
-        $before = microtime(true);
+        $before = LastfmApi::monotonicSeconds();
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
-        $after = microtime(true);
+        $after = LastfmApi::monotonicSeconds();
 
         $queue = $this->readQueue($scrobbler);
         $this->assertCount(1, $queue);
@@ -557,9 +557,9 @@ final class LastfmScrobblerTest extends TestCase
         $scrobbler = $this->buildScrobbler(static fn (string $_id) => [
             'title' => 'Song', 'artist' => 'Artist', 'album' => null, 'duration_seconds' => 200,
         ]);
-        $before = microtime(true);
+        $before = LastfmApi::monotonicSeconds();
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
-        $after = microtime(true);
+        $after = LastfmApi::monotonicSeconds();
 
         $queue = $this->readQueue($scrobbler);
         $this->assertCount(1, $queue);
@@ -610,7 +610,7 @@ final class LastfmScrobblerTest extends TestCase
         $scrobbler = $this->buildScrobbler(static fn (string $_id) => [
             'title' => 'Song', 'artist' => 'Artist', 'album' => null, 'duration_seconds' => 200,
         ], $this->warningCollector($warnings));
-        $immature = microtime(true) + 600;
+        $immature = LastfmApi::monotonicSeconds() + 600;
         $jobs = [];
         for ($i = 0; $i < LastfmScrobbler::MAX_RETRY_QUEUE_SIZE; $i++) {
             $jobs[] = $this->queuedJob('Track-' . $i, 1, $immature);
@@ -640,7 +640,7 @@ final class LastfmScrobblerTest extends TestCase
         ]);
         $this->seedQueue($scrobbler, [
             $this->queuedJob('Queued-1'),
-            $this->queuedJob('Other', 1, microtime(true) + 600, 'u2'),
+            $this->queuedJob('Other', 1, LastfmApi::monotonicSeconds() + 600, 'u2'),
         ]);
 
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));

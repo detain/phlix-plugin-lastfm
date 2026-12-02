@@ -446,7 +446,8 @@ final class LastfmApiHttpTest extends TestCase
     /**
      * M-05 pacing: the API self-paces per instance. With a 0.05s minimum
      * interval, two dispatches must be at least ~50ms apart; with 0.0 the
-     * gate is disabled (test hosts use the disabled form).
+     * gate is disabled (test hosts use the disabled form). Elapsed time is
+     * measured on the same monotonic clock the gate uses (031).
      */
     public function testMinimumIntervalPacesConsecutiveDispatches(): void
     {
@@ -457,29 +458,30 @@ final class LastfmApiHttpTest extends TestCase
         };
 
         $paced = new LastfmApi('K', 'S', null, $http, 0.05);
-        $start = microtime(true);
+        $start = LastfmApi::monotonicSeconds();
         $paced->updateNowPlaying('SK', 'T1', 'A');
         $paced->updateNowPlaying('SK', 'T2', 'A');
-        $elapsed = microtime(true) - $start;
+        $elapsed = LastfmApi::monotonicSeconds() - $start;
 
         $this->assertSame(2, $calls);
         $this->assertGreaterThanOrEqual(0.045, $elapsed, 'second dispatch must wait out the pacing window');
 
         $unpaced = new LastfmApi('K', 'S', null, $http, 0.0);
-        $start = microtime(true);
+        $start = LastfmApi::monotonicSeconds();
         $unpaced->updateNowPlaying('SK', 'T1', 'A');
         $unpaced->updateNowPlaying('SK', 'T2', 'A');
-        $this->assertLessThan(0.04, microtime(true) - $start, 'interval 0 disables pacing');
+        $this->assertLessThan(0.04, LastfmApi::monotonicSeconds() - $start, 'interval 0 disables pacing');
     }
 
     /**
-     * LFM-3: a backward wall-clock step (NTP correction, manual set) must not
-     * turn the pacing gate into an hours-long usleep. Simulate the step by
-     * planting the previous dispatch stamp one hour in the future: the
-     * dispatch must still go out within roughly one pacing interval, and the
-     * stamp must be re-anchored on the current clock.
+     * LFM-3 re-based on the monotonic clock (031): a wall-clock step can no
+     * longer reach the gate at all, so the former backward-step scenario is
+     * now an out-of-band stamp planted AHEAD of the monotonic now. The belt
+     * must still clamp the wait to one pacing interval — the dispatch goes
+     * out within roughly one interval, and the stamp re-anchors on the
+     * current monotonic clock.
      */
-    public function testBackwardClockStepWaitsAtMostOneInterval(): void
+    public function testClockBeltClampsAStampAheadOfMonotonicNow(): void
     {
         $calls = 0;
         $http = static function () use (&$calls): array {
@@ -489,21 +491,25 @@ final class LastfmApiHttpTest extends TestCase
 
         $api = new LastfmApi('K', 'S', null, $http, 0.05);
         $stamp = new \ReflectionProperty(LastfmApi::class, 'lastDispatchAt');
-        $stamp->setValue($api, microtime(true) + 3600.0);
+        $stamp->setValue($api, LastfmApi::monotonicSeconds() + 3600.0);
 
-        $start = microtime(true);
+        $start = LastfmApi::monotonicSeconds();
         $api->updateNowPlaying('SK', 'T1', 'A');
-        $elapsed = microtime(true) - $start;
+        $elapsed = LastfmApi::monotonicSeconds() - $start;
 
         $this->assertSame(1, $calls);
-        $this->assertGreaterThanOrEqual(0.045, $elapsed, 'a clock step is treated as a reset: one full interval');
-        $this->assertLessThan(1.0, $elapsed, 'wait must be clamped to the interval, not the clock step');
-        $this->assertLessThanOrEqual(microtime(true), $stamp->getValue($api), 'stamp re-anchored on the current clock');
+        $this->assertGreaterThanOrEqual(0.045, $elapsed, 'a stamp anomaly is treated as a reset: one full interval');
+        $this->assertLessThan(1.0, $elapsed, 'wait must be clamped to the interval, not the stamp anomaly');
+        $reanchored = $stamp->getValue($api);
+        $this->assertGreaterThanOrEqual($start, $reanchored, 'stamp re-anchored on the current monotonic clock');
+        $this->assertLessThanOrEqual(LastfmApi::monotonicSeconds(), $reanchored, 'stamp no longer carries the anomaly');
     }
 
     /**
-     * LFM-3: pin the clamp arithmetic of the pure wait helper — the result is
-     * always within [0, interval] whatever the clock did.
+     * LFM-3: pin the clamp arithmetic of the pure wait helper over monotonic
+     * stamps — the result is always within [0, interval] whatever the stamps
+     * carry. Under `hrtime` the "stamp ahead of now" rows are unreachable in
+     * production; they pin the belt.
      *
      * @return iterable<string, array{0: ?float, 1: float, 2: float, 3: float}>
      */
@@ -515,8 +521,8 @@ final class LastfmApiHttpTest extends TestCase
         yield 'exactly due'               => [1000.0, 1000.2, 0.2, 0.0];
         yield 'inside the window'         => [1000.0, 1000.05, 0.2, 0.15];
         yield 'same instant'              => [1000.0, 1000.0, 0.2, 0.2];
-        yield 'clock stepped back 1h'     => [1000.0, -2600.0, 0.2, 0.2];
-        yield 'clock stepped back a hair' => [1000.0, 999.99, 0.2, 0.2];
+        yield 'stamp one hour ahead'      => [1000.0, -2600.0, 0.2, 0.2];
+        yield 'stamp a hair ahead'        => [1000.0, 999.99, 0.2, 0.2];
         yield 'non-finite stamp'          => [INF, 1000.0, 0.2, 0.2];
     }
 
