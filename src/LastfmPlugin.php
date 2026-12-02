@@ -304,6 +304,23 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
     private const HTTP_MAX_WAIT_SECONDS = 12.0;
 
     /**
+     * Memoized per-class coroutine-context probes (phlix-lastfm-035) — see
+     * {@see self::coroutineContextProbe()}.
+     *
+     * @var array<string, callable(): bool>
+     */
+    private static array $coroutineProbes = [];
+
+    /**
+     * Memoized push/pop ReflectionMethod pair for the coroutine channel
+     * rendezvous, keyed by channel class (phlix-lastfm-035) — see
+     * {@see self::defaultRendezvous()}.
+     *
+     * @var array<string, array{0: \ReflectionMethod, 1: \ReflectionMethod}>
+     */
+    private static array $channelMethods = [];
+
+    /**
      * Build an async HTTP runner backed by workerman/http-client.
      *
      * This runner integrates with the Workerman event loop instead of
@@ -326,6 +343,15 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
             return LastfmApi::defaultHttp();
         }
 
+        // phlix-lastfm-001: a Swoole build that exposes NEITHER coroutine-
+        // entry API (no inCoroutine, no getCid) makes the context
+        // permanently undetectable — every scrobble will take the blocking
+        // stream fallback. That is a loud enable-time condition, stated
+        // once here, never a silent per-dispatch exception.
+        if (self::coroutineEntryApiShape('Swoole\\Coroutine') === 'none') {
+            $this->logger->warning('Last.fm: Swoole is loaded but exposes neither Coroutine::inCoroutine nor Coroutine::getCid — coroutine context is undetectable, scrobbles will use the blocking stream fallback');
+        }
+
         /** @var \Workerman\Http\Client $client */
         $client = new \Workerman\Http\Client(self::asyncClientOptions());
 
@@ -334,7 +360,7 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
         // yielding. Outside a coroutine the blocking stream runner is the
         // only honest choice — the gate routes accordingly and warns once.
         return self::contextGatedRunner(
-            self::buildCooperativeRunner($client),
+            self::buildCooperativeRunner($client, self::HTTP_MAX_WAIT_SECONDS, null, $this->logger),
             LastfmApi::defaultHttp(),
             static fn (): bool => self::cooperativeContextAvailable(),
             $this->logger,
@@ -387,13 +413,96 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      */
     public static function cooperativeContextAvailable(): bool
     {
-        if (!class_exists('Swoole\\Coroutine')) {
-            return false;
+        return (self::coroutineContextProbe('Swoole\\Coroutine'))();
+    }
+
+    /**
+     * Which coroutine-entry API a loaded class exposes (phlix-lastfm-001):
+     * `absent` (class not loaded at all), `inCoroutine` (Swoole <= 5's
+     * dedicated predicate), `getCid` (Swoole >= 6, where inCoroutine was
+     * REMOVED and the live coroutine id is the supported entry check), or
+     * `none` (loaded but exposing neither — no reliable verdict possible).
+     *
+     * Declared with a plain string parameter on purpose: every guard the
+     * probes run below must be evaluated against an opaque value, so the
+     * existence verdicts stay genuinely unknown to static analysis in BOTH
+     * venues this file must clear — CI (no swoole reflection) and estate
+     * hosts (swoole loaded). Callers pass the literal class name.
+     */
+    public static function coroutineEntryApiShape(string $class): string
+    {
+        if (!class_exists($class)) {
+            return 'absent';
         }
 
-        // Reflection form (not a literal static call): swoole is optional at
-        // runtime and absent from static-analysis venues without its stubs.
-        return (new \ReflectionMethod('Swoole\\Coroutine', 'inCoroutine'))->invoke(null) === true;
+        if (method_exists($class, 'inCoroutine')) {
+            return 'inCoroutine';
+        }
+
+        if (method_exists($class, 'getCid')) {
+            return 'getCid';
+        }
+
+        return 'none';
+    }
+
+    /**
+     * Memoized per-class "am I inside a coroutine right now?" probe.
+     *
+     * phlix-lastfm-001 (CRITICAL): the probe used to guard only
+     * class_exists() and then reflect `Coroutine::inCoroutine` — an API
+     * Swoole 6.x REMOVED. On every Swoole-6 host (the entire estate) that
+     * raised ReflectionException per dispatch, swallowed by
+     * LastfmApi::dispatch, silently degrading every scrobble to a status-0
+     * transport failure. Resolving the entry API through
+     * {@see self::coroutineEntryApiShape()} first turns the crash into a
+     * guarded probe; a build exposing NEITHER API conservatively answers
+     * false (never throws) so dispatch routes through the blocking fallback
+     * the gate warns about, and createAsyncHttpRunner() announces that
+     * shape once at enable time.
+     *
+     * phlix-lastfm-035: only the HOW (the ReflectionMethod behind each
+     * shape) is memoized per class; the answer is re-read on every call, so
+     * the probe stays per-call honest. Exposed as a seam so the contract is
+     * pinned on class stubs without the extension (phlix-lastfm-009).
+     *
+     * Reflection form (not literal static calls): swoole is optional at
+     * runtime and absent from static-analysis venues without its stubs.
+     */
+    public static function coroutineContextProbe(string $class): callable
+    {
+        $cached = self::$coroutineProbes[$class] ?? null;
+
+        if ($cached !== null) {
+            return $cached;
+        }
+
+        $shape = self::coroutineEntryApiShape($class);
+
+        if ($shape === 'inCoroutine') {
+            // Swoole <= 5: the dedicated predicate.
+            $inCoroutine = new \ReflectionMethod($class, 'inCoroutine');
+
+            return self::$coroutineProbes[$class] = static fn (): bool => $inCoroutine->invoke(null) === true;
+        }
+
+        if ($shape === 'getCid') {
+            // Swoole >= 6: inCoroutine is gone. The coroutine id answers
+            // >= 0 inside a coroutine and -1 outside one (measured on the
+            // estate's Swoole 6.3.0: first live cid is 1).
+            $getCid = new \ReflectionMethod($class, 'getCid');
+
+            return self::$coroutineProbes[$class] = static function () use ($getCid): bool {
+                $cid = $getCid->invoke(null);
+
+                return is_int($cid) && $cid >= 0;
+            };
+        }
+
+        // 'absent' (no swoole venue) or 'none' (Swoole build with no known
+        // entry API): assume no coroutine context. Conservative false (the
+        // gate warns once and falls back) beats a per-dispatch exception.
+        return self::$coroutineProbes[$class] = static fn (): bool => false;
     }
 
     /**
@@ -453,6 +562,7 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * client double without an event loop or a live network.
      *
      * @param callable(float): array{0: callable(): void, 1: callable(): bool}|null $rendezvousFactory
+     * @param LoggerInterface|null $logger records the transport Throwable behind a zero-status outcome (phlix-lastfm-030); null keeps the silent test venue behavior
      *
      * @return callable(string $url, string $body, array<string, string> $headers): array{status: int, body: string, headers: array<array-key, mixed>}
      */
@@ -460,10 +570,11 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
         \Workerman\Http\Client $client,
         float $maxWaitSeconds = self::HTTP_MAX_WAIT_SECONDS,
         ?callable $rendezvousFactory = null,
+        ?LoggerInterface $logger = null,
     ): callable {
         $rendezvousFactory ??= static fn (float $timeout): array => self::defaultRendezvous($timeout);
 
-        return static function (string $url, string $body, array $headers) use ($client, $maxWaitSeconds, $rendezvousFactory): array {
+        return static function (string $url, string $body, array $headers) use ($client, $maxWaitSeconds, $rendezvousFactory, $logger): array {
             /** @var array{status: int, body: string, headers: array<array-key, mixed>} $captured */
             $captured = ['status' => 0, 'body' => '', 'headers' => []];
             [$signal, $await] = $rendezvousFactory($maxWaitSeconds);
@@ -491,9 +602,18 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
                         }
                         $notify();
                     },
-                    'error'   => static function () use ($notify): void {
+                    'error'   => static function (\Throwable $error) use ($notify, $url, $logger): void {
                         // Transport/DNS error — leave status 0 so the caller
                         // treats it the same as a network-level failure.
+                        // phlix-lastfm-030: the cause rides into the log
+                        // next to the zero-status outcome (bounded message,
+                        // same discipline as LastfmApi::dispatch) instead
+                        // of being swallowed namelessly with the callback.
+                        $logger?->warning('Last.fm async HTTP transport failed', [
+                            'exception' => get_class($error),
+                            'error'     => LogSafety::boundedMessage($error),
+                            'url'       => $url,
+                        ]);
                         $notify();
                     },
                 ]);
@@ -526,19 +646,23 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
             $channelClass = 'Swoole\\Coroutine\\Channel';
             $channel = new $channelClass(1);
 
-            // Reflection closures (phpstan models getClosure() on a bound
-            // instance as non-null): the Channel class is invisible to static
-            // analysis here (swoole optional), and its methods are guaranteed
-            // present whenever the coroutine context probe passed above.
-            $pusher = (new \ReflectionMethod($channel, 'push'))->getClosure($channel);
-            $popper = (new \ReflectionMethod($channel, 'pop'))->getClosure($channel);
+            // Reflection form (not literal static calls): the Channel class
+            // is invisible to static analysis here (swoole optional), and
+            // push/pop are guaranteed present whenever the coroutine-context
+            // probe passed above. The Method pair is memoized per class
+            // (phlix-lastfm-035) and bound per rendezvous via invoke(), so
+            // no scrobble rebuilds reflection.
+            [$pushMethod, $popMethod] = self::$channelMethods[$channelClass] ??= [
+                new \ReflectionMethod($channelClass, 'push'),
+                new \ReflectionMethod($channelClass, 'pop'),
+            ];
 
             return [
-                static function () use ($pusher): void {
-                    $pusher(true);
+                static function () use ($pushMethod, $channel): void {
+                    $pushMethod->invoke($channel, true);
                 },
-                static function () use ($popper, $timeout): bool {
-                    return $popper($timeout) === true;
+                static function () use ($popMethod, $channel, $timeout): bool {
+                    return $popMethod->invoke($channel, $timeout) === true;
                 },
             ];
         }

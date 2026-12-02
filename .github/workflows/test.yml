@@ -69,6 +69,36 @@ jobs:
       - name: Run PHPStan
         run: vendor/bin/phpstan analyse src --level=9
 
+  # phlix-lastfm-009 — the entire cooperative (Swoole) half of this plugin
+  # existed with ZERO execution coverage: every leg above loads PHP WITHOUT
+  # the extension, which is precisely how phlix-lastfm-001's per-dispatch
+  # ReflectionException (Swoole 6.x removed Coroutine::inCoroutine) shipped
+  # green while silently degrading every scrobble on the estate's Swoole-6
+  # hosts. This leg loads real Swoole so the coroutine-context probe, the
+  # Channel rendezvous, and the gated async arm run for their verdict here,
+  # not only on estate hosts. PHPStan stays in the extension-less leg on
+  # purpose: that is the venue the src/ dynamic-reflection posture must
+  # analyze clean against.
+  phpunit-swoole:
+    name: PHPUnit (PHP 8.4 + Swoole)
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup PHP 8.4 with Swoole
+        uses: shivammathur/setup-php@4424c9aab975b57bd706ee5a39c6b4334d6e4f60
+        with:
+          php-version: '8.4'
+          extensions: swoole
+          coverage: pcov
+          tools: composer:v2
+
+      - name: Install dependencies
+        run: composer install --prefer-dist --no-progress --no-interaction
+
+      - name: Run PHPUnit
+        run: vendor/bin/phpunit --colors=always
+
   # S246 — this repository had NO security audit gate at all. On 2026-08-06 a
   # HIGH advisory (CVE-2026-67434, OS command injection, GHSA-hmqg-cxww-wqhq)
   # landed against squizlabs/php_codesniffer and nothing here would ever have

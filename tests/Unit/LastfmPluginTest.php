@@ -281,9 +281,13 @@ final class LastfmPluginTest extends TestCase
         self::assertLessThan(0.5, $elapsed, 'timed-out rendezvous must never spin toward the wall');
     }
 
-    public function testCooperativeContextAvailableIsFalseWithoutSwoole(): void
+    public function testCooperativeContextAvailableIsFalseOutsideACoroutine(): void
     {
-        // Deterministic in this venue: no swoole extension => no context.
+        // Deterministic in EVERY venue: without swoole the probe answers via
+        // class_exists; with swoole loaded (estate hosts, the swoole CI leg)
+        // the probe answers via Coroutine::getCid() == -1 outside a
+        // coroutine. Both paths must yield false — never an exception
+        // (phlix-lastfm-001 was exactly that crash on Swoole 6 hosts).
         self::assertFalse(LastfmPlugin::cooperativeContextAvailable());
     }
 
@@ -344,8 +348,9 @@ final class LastfmPluginTest extends TestCase
 
     public function testDefaultRendezvousOutsideCoroutineFailsFastWithoutSpin(): void
     {
-        // Venue law (no swoole here): the default holder reports unsettled
-        // until the signal fires - it never blocks and never fakes success.
+        // Deterministic in every venue: this test runs OUTSIDE a coroutine,
+        // so the default holder reports unsettled until the signal fires -
+        // it never blocks and never fakes success.
         /** @var \Workerman\Http\Client&\PHPUnit\Framework\MockObject\MockObject $client */
         $client = $this->createMock(\Workerman\Http\Client::class);
         $client->method('request')->willReturnCallback(function (string $url, array $options): void {
@@ -360,6 +365,211 @@ final class LastfmPluginTest extends TestCase
 
         self::assertSame(['status' => 0, 'body' => '', 'headers' => []], $result);
         self::assertLessThan(0.5, $elapsed);
+    }
+
+    public function testCoroutineProbeGuardsMethodExistenceBeforeReflection(): void
+    {
+        // phlix-lastfm-001 conviction (the CRITICAL): Swoole 6.x REMOVED
+        // Coroutine::inCoroutine. The pre-fix probe guarded only
+        // class_exists() and reflected the dead method straight away — on
+        // every estate host that raised ReflectionException per dispatch,
+        // was swallowed by LastfmApi::dispatch, and silently degraded all
+        // scrobbles to status 0. A class that exists but exposes NEITHER
+        // entry API must probe FALSE, never throw.
+        $probe = LastfmPlugin::coroutineContextProbe(StubSwooleNoCoroutineApi::class);
+
+        self::assertFalse($probe());
+    }
+
+    public function testCoroutineProbeUsesInCoroutineWhenTheBuildHasIt(): void
+    {
+        // Swoole <= 5 contract: the dedicated predicate decides.
+        $probe = LastfmPlugin::coroutineContextProbe(StubSwooleInCoroutineApi::class);
+
+        self::assertTrue($probe());
+    }
+
+    public function testCoroutineProbeFallsBackToGetCidWhenInCoroutineIsGone(): void
+    {
+        // Swoole 6 contract (measured on the estate: 6.3.0): the coroutine
+        // id answers >= 0 inside a coroutine and -1 outside one. The probe
+        // memoizes only the HOW — the answer is re-read per call, so this
+        // single flip of the stub proves both arms of the live check.
+        $probe = LastfmPlugin::coroutineContextProbe(StubSwooleCidApi::class);
+
+        StubSwooleCidApi::$cid = 1;
+        self::assertTrue($probe(), 'a live coroutine id (>= 0) means coroutine context');
+
+        StubSwooleCidApi::$cid = -1;
+        self::assertFalse($probe(), 'getCid() === -1 means outside any coroutine');
+    }
+
+    public function testCoroutineProbeIsFalseForAMissingClass(): void
+    {
+        // The no-swoole venue: class_exists() decides, no reflection built.
+        self::assertFalse(LastfmPlugin::coroutineContextProbe('Totally\\Absent\\Coroutine_Class')());
+    }
+
+    public function testCoroutineEntryApiShapePinsAllFourArms(): void
+    {
+        // The full entry-API contract (phlix-lastfm-001/009): each swoole
+        // generation maps to its supported check, and the 'none' shape —
+        // what createAsyncHttpRunner() announces once at enable time — is
+        // reachable and pinned here without any real extension.
+        self::assertSame('absent', LastfmPlugin::coroutineEntryApiShape('Totally\\Absent\\Coroutine_Class'));
+        self::assertSame('inCoroutine', LastfmPlugin::coroutineEntryApiShape(StubSwooleInCoroutineApi::class));
+        self::assertSame('getCid', LastfmPlugin::coroutineEntryApiShape(StubSwooleCidApi::class));
+        self::assertSame('none', LastfmPlugin::coroutineEntryApiShape(StubSwooleNoCoroutineApi::class));
+
+        // 'none' probes conservatively false (blocking fallback + warning),
+        // never an exception: the 001 conviction above.
+        self::assertFalse(LastfmPlugin::coroutineContextProbe(StubSwooleNoCoroutineApi::class)());
+    }
+
+    public function testEnableTimeDiagnosticForTheLegacyRunApiIsReachable(): void
+    {
+        // The literal 'Swoole\Coroutine' site must classify through the same
+        // shape resolver (no inline method_exists literals — both static
+        // analysis venues stay honest). On this host the class is loaded and
+        // exposes getCid, so the shape is 'getCid' and the enable-time
+        // warning arm stays silent; a 'none' verdict would fire it.
+        $shape = LastfmPlugin::coroutineEntryApiShape('Swoole\\Coroutine');
+        $expected = class_exists('Swoole\\Coroutine', false)
+            ? (method_exists('Swoole\\Coroutine', 'inCoroutine') ? 'inCoroutine' : 'getCid')
+            : 'absent';
+
+        self::assertSame($expected, $shape);
+    }
+
+    public function testCoroutineProbeIsMemoizedPerClass(): void
+    {
+        // phlix-lastfm-035: the per-dispatch reflection churn is gone — the
+        // second call for the same class returns the identical memoized
+        // probe instance without rebuilding reflection.
+        $first = LastfmPlugin::coroutineContextProbe(StubSwooleCidApi::class);
+        $second = LastfmPlugin::coroutineContextProbe(StubSwooleCidApi::class);
+
+        self::assertSame($first, $second);
+    }
+
+    public function testTransportErrorCauseReachesTheOutcomeLogContext(): void
+    {
+        // phlix-lastfm-030: the vendor error callback previously accepted no
+        // Throwable, so the actual transport failure (DNS, TLS, refused
+        // connection) vanished while the caller only ever saw the opaque
+        // status-0 shape. The cause must now ride into the warning next to
+        // the zero-status outcome — bounded the same way as
+        // LastfmApi::dispatch's runner-throw branch (exception class +
+        // LogSafety::boundedMessage), which is the repo's SSOT for
+        // forwarding a Throwable's message into log context.
+        $cause = new \RuntimeException('dns: Host not found for api.last.fm');
+
+        /** @var \Workerman\Http\Client&\PHPUnit\Framework\MockObject\MockObject $client */
+        $client = $this->createMock(\Workerman\Http\Client::class);
+        $client->method('request')->willReturnCallback(function (string $url, array $options) use ($cause): void {
+            /** @var callable $error */
+            $error = $options['error'];
+            $error($cause);
+        });
+
+        /** @var LoggerInterface&\PHPUnit\Framework\MockObject\MockObject $logger */
+        $logger = $this->createMock(LoggerInterface::class);
+        $logged = null;
+        $logger->expects(self::once())
+            ->method('warning')
+            ->with(
+                'Last.fm async HTTP transport failed',
+                self::callback(static function (array $context) use (&$logged): bool {
+                    $logged = $context;
+
+                    return isset($context['exception'], $context['error'], $context['url'])
+                        && $context['exception'] === \RuntimeException::class
+                        && str_contains($context['error'], 'Host not found')
+                        && $context['url'] === 'https://example.com/transport-probe';
+                }),
+            );
+
+        $runner = LastfmPlugin::buildCooperativeRunner($client, 1.0, null, $logger);
+        $result = $runner('https://example.com/transport-probe', 'body', []);
+
+        self::assertSame(0, $result['status'], 'a logged transport error still yields the zero-status outcome');
+
+        // The callback contract: the vendor hands the error callback its
+        // Throwable — the closure signature must receive it (pre-fix it
+        // took no parameter at all, which silently discarded the cause).
+        self::assertIsArray($logged);
+        self::assertStringContainsString('Host not found', (string) $logged['error']);
+    }
+
+    public function testSilentRunnerKeepsLoggerFreeBehavior(): void
+    {
+        // The null-logger default (every pre-existing call site and the
+        // boot-safety venue) must swallow nothing NEW: zero-status result,
+        // no logging at all.
+        /** @var \Workerman\Http\Client&\PHPUnit\Framework\MockObject\MockObject $client */
+        $client = $this->createMock(\Workerman\Http\Client::class);
+        $client->method('request')->willReturnCallback(function (string $url, array $options): void {
+            /** @var callable $error */
+            $error = $options['error'];
+            $error(new \RuntimeException('dns fail'));
+        });
+
+        /** @var LoggerInterface&\PHPUnit\Framework\MockObject\MockObject $logger */
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects(self::never())->method('warning');
+
+        $runner = LastfmPlugin::buildCooperativeRunner($client, 1.0, null);
+        self::assertSame(0, $runner('https://example.com', 'body', [])['status']);
+    }
+
+    public function testCooperativeContextProbeRunsInsideLiveSwooleCoroutine(): void
+    {
+        // phlix-lastfm-009: the cooperative arms had ZERO execution
+        // coverage — every other CI leg loads PHP without swoole. This test
+        // executes them where the extension exists (the swoole CI leg and
+        // estate hosts); elsewhere it skips with the named reason so the gap
+        // stays visible, never silent.
+        if (!class_exists('Swoole\\Coroutine')) {
+            self::markTestSkipped('phlix-lastfm-009: venue has no swoole; the "PHPUnit (PHP 8.4 + Swoole)" CI leg executes this body.');
+        }
+
+        $insideProbe = null;
+        \Swoole\Coroutine\run(static function () use (&$insideProbe): void {
+            $insideProbe = LastfmPlugin::cooperativeContextAvailable();
+        });
+
+        self::assertTrue($insideProbe, 'inside a live coroutine the getCid-backed probe must answer true');
+        self::assertFalse(LastfmPlugin::cooperativeContextAvailable(), 'after the coroutine ends the probe must answer false again');
+    }
+
+    public function testDefaultRendezvousParksOnRealSwooleChannelInsideCoroutine(): void
+    {
+        // Exercises the REAL Channel push/pop pair (the memoized reflection
+        // of phlix-lastfm-035 included) end-to-end: the mocked client
+        // resolves inline, the rendezvous must hand the captured response
+        // back through a live swoole channel, not the synchronous holder.
+        if (!class_exists('Swoole\\Coroutine')) {
+            self::markTestSkipped('phlix-lastfm-009: venue has no swoole; the "PHPUnit (PHP 8.4 + Swoole)" CI leg executes this body.');
+        }
+
+        /** @var \Workerman\Http\Client&\PHPUnit\Framework\MockObject\MockObject $client */
+        $client = $this->createMock(\Workerman\Http\Client::class);
+        $client->method('request')->willReturnCallback(function (string $url, array $options): void {
+            /** @var callable $success */
+            $success = $options['success'];
+            $success(new \Workerman\Http\Response(200, [], 'swoole-ok'));
+        });
+
+        $runner = LastfmPlugin::buildCooperativeRunner($client);
+
+        $result = null;
+        \Swoole\Coroutine\run(static function () use ($runner, &$result): void {
+            $result = $runner('https://example.com', 'body', []);
+        });
+
+        self::assertIsArray($result);
+        self::assertSame(200, $result['status']);
+        self::assertSame('swoole-ok', $result['body']);
     }
 
     public function testContextGatedRunnerUsesAsyncPathInsideCoroutine(): void
@@ -505,5 +715,41 @@ final class SimpleTestContainer implements ContainerInterface
             return in_array($id, $this->hasIds, true);
         }
         return array_key_exists($id, $this->services);
+    }
+}
+
+/**
+ * Class stub pinning the phlix-lastfm-001 contract: the coroutine-context
+ * probe must guard method_exists() before reflecting anything — a class
+ * that exists but offers no coroutine-entry API answers false, never
+ * ReflectionException (the shape every Swoole 6.x host hit in production).
+ */
+final class StubSwooleNoCoroutineApi
+{
+    /** Nothing to see here: deliberately neither inCoroutine nor getCid. */
+}
+
+/** Swoole <= 5 shape: the dedicated inCoroutine predicate is the source. */
+final class StubSwooleInCoroutineApi
+{
+    public static function inCoroutine(): bool
+    {
+        return true;
+    }
+}
+
+/**
+ * Swoole >= 6 shape (measured estate-wide: 6.3.0): inCoroutine is gone,
+ * getCid answers the live coroutine id. Mutable so one probe instance can
+ * prove both arms — only the reflection HOW is memoized, the answer is
+ * re-read every call.
+ */
+final class StubSwooleCidApi
+{
+    public static int $cid = -1;
+
+    public static function getCid(): int
+    {
+        return self::$cid;
     }
 }
