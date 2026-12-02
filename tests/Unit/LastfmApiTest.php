@@ -29,40 +29,35 @@ final class LastfmApiTest extends TestCase
      * Worked example from the Last.fm Web Service authentication docs:
      * the api_sig is the MD5 of the alphabetically-sorted concatenation
      * of (key . value) for every parameter except `format`/`callback`,
-     * followed by the shared secret.
+     * followed by the shared secret. Fixtures and the external golden live
+     * in {@see LastfmSignatureVectorsTest} (S-lastfm-22) so this test and
+     * the host twin check against one anchor, not against each other.
      */
     public function testBuildApiSigMatchesLastfmWorkedExample(): void
     {
-        $api = new LastfmApi('xxxxxxxxxx', 'mysecret');
+        $vector = LastfmSignatureVectorsTest::VECTORS['docs_worked_example'];
 
-        // Parameters from the Last.fm docs sample (sorted: api_key, method, token).
-        $params = [
-            'method'  => 'auth.getSession',
-            'api_key' => 'xxxxxxxxxx',
-            'token'   => 'xxxxxxxxxxxxxxx',
-        ];
+        $api = new LastfmApi($vector['api_key'], $vector['secret']);
 
         // The seam exposes steps 1-3 (sorted key.value concatenation, no
         // secret); the documented signature is the MD5 of that input with
         // the secret folded on at the end, which signParams() does over
         // this same seam (phlix-lastfm-029 sealed the signer itself).
-        $input = $api->signatureInputForTests($params);
-        $this->assertSame(
-            'api_keyxxxxxxxxxxmethodauth.getSessiontokenxxxxxxxxxxxxxxx',
-            $input,
-        );
-        $expected = md5('api_keyxxxxxxxxxxmethodauth.getSessiontokenxxxxxxxxxxxxxxxmysecret');
-        $this->assertSame($expected, md5($input . 'mysecret'));
+        $input = $api->signatureInputForTests($vector['params']);
+        $this->assertSame($vector['input'], $input);
+        // Golden hex from md5sum provenance — a real external anchor, not
+        // the vacuous md5(X) == md5(X) this assertion used to be.
+        $this->assertSame($vector['sig'], md5($input . $vector['secret']));
     }
 
     public function testBuildApiSigSkipsFormatAndCallback(): void
     {
-        $api = new LastfmApi('k', 's');
-        $params = ['method' => 'm', 'api_key' => 'k', 'format' => 'json', 'callback' => 'cb', 'extra' => 'e'];
-        $input = $api->signatureInputForTests($params);
-        $this->assertSame('api_keykextraemethodm', $input);
-        $expected = md5('api_keykextraemethodms');
-        $this->assertSame($expected, md5($input . 's'));
+        $vector = LastfmSignatureVectorsTest::VECTORS['format_and_callback_dropped'];
+
+        $api = new LastfmApi($vector['api_key'], $vector['secret']);
+        $input = $api->signatureInputForTests($vector['params']);
+        $this->assertSame($vector['input'], $input);
+        $this->assertSame($vector['sig'], md5($input . $vector['secret']));
     }
 
     public function testGetSessionReturnsSessionKeyAndUsernameOnSuccess(): void

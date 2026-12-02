@@ -28,8 +28,21 @@ use Psr\Log\NullLogger;
  * alphabetically-sorted concatenation of all request parameters
  * (excluding `format`, `callback`, and any pre-existing `api_sig`), with
  * their values appended, and the shared secret tacked on at the end. The
- * MD5 of that UTF-8 byte string becomes the `api_sig` parameter. See the
- * worked example in {@see self::signatureInputForTests()}'s tests.
+ * MD5 of that UTF-8 byte string becomes the `api_sig` parameter.
+ *
+ * The algorithm is anchored by golden vectors — externally computed
+ * input/api_sig pairs (md5sum provenance, not derived from either PHP
+ * implementation) — in `tests/Unit/LastfmSignatureVectorsTest.php`. The
+ * host twin builds the same signature as the public `buildApiSig()` in
+ * phlix-server `src/Server/Integrations/Lastfm/LastfmApi.php`; the vectors
+ * test reads that file directly (S-20-style cross-repo check, skipping on
+ * plugin-only CI checkouts) so the two independent signers are pinned to
+ * one anchor. Divergence between the copies is a live risk — they already
+ * drifted once in DOCUMENTATION (the twin's step-1 prose omitted the
+ * `api_sig` drop its own code performs) — and lifting the signer into
+ * phlix-shared or adding a dedicated cross-repo parity guard is a deferred
+ * owner/architect decision. Change either implementation only with the
+ * vectors' unanimous consent.
  *
  * The class is intentionally framework-agnostic — it uses a pluggable
  * HTTP runner callable so test doubles can swap in a custom implementation
@@ -360,6 +373,11 @@ class LastfmApi
      * the narrower {@see self::signatureInputForTests()} seam, which
      * exposes only the secret-free parameter half of the input.
      *
+     * The five steps are pinned — for this class AND the phlix-server
+     * `buildApiSig()` twin — by the golden vectors in
+     * `tests/Unit/LastfmSignatureVectorsTest.php`; see the class
+     * docblock's Signature section for the divergence/enforcement story.
+     *
      * @param array<string, string> $params Parameter set destined for the API.
      *
      * @return string Lower-case hex-encoded MD5 of the signature input.
@@ -379,10 +397,12 @@ class LastfmApi
      * appended. The seam is deliberately weaker than the old public
      * signer: it proves the production normalization while yielding
      * neither the secret nor a forgeable signature (the parameters it
-     * reflects are the caller's own). {@see LastfmApiTest} appends its own
-     * literal test secret and MD5s the result to reproduce the documented
-     * signature end-to-end; the real signed dispatches are pinned
-     * separately over the wire shape.
+     * reflects are the caller's own). {@see LastfmApiTest} and the golden
+     * vectors in `tests/Unit/LastfmSignatureVectorsTest.php` append their
+     * own literal test secrets and MD5 the results to reproduce documented
+     * signatures end-to-end — the vectors file additionally cross-checks
+     * this normalization against the phlix-server `buildApiSig()` twin; the
+     * real signed dispatches are pinned separately over the wire shape.
      *
      * @internal Public solely for {@see LastfmApiTest}; not part of the
      *           consumer contract.
