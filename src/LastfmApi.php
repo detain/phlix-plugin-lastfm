@@ -557,16 +557,25 @@ class LastfmApi
      * terminal — replaying it would fail identically. Retry-After (seconds
      * form) is attached only to transient verdicts.
      *
+     * Any 3xx answer is TERMINAL by law (phlix-lastfm-032) and outranks the
+     * envelope rule: Last.fm does not redirect authenticated POSTs, so a
+     * redirect means a hostile or repointed endpoint trying to bounce the
+     * credential-bearing form onto another origin. Re-queueing it would
+     * re-dispatch toward that origin, and a 3xx smuggled an error-29 body
+     * would otherwise buy itself the transient verdict via the envelope law.
+     *
      * @param array{status: int, decoded: array<string,mixed>|null, headers: array<array-key, mixed>} $response
      */
     private static function failureOutcome(array $response): LastfmOutcome
     {
         $decoded = $response['decoded'];
         $status = $response['status'];
+        $isRedirect = $status >= 300 && $status < 400;
 
         if ($decoded !== null && isset($decoded['error'])) {
             $code = self::envelopeCode($decoded);
-            $transient = $code === self::RATE_LIMIT_ENVELOPE_CODE || $status === 429 || $status >= 500;
+            $transient = !$isRedirect
+                && ($code === self::RATE_LIMIT_ENVELOPE_CODE || $status === 429 || $status >= 500);
             return LastfmOutcome::failure(
                 $code,
                 self::envelopeMessage($decoded),
@@ -575,7 +584,7 @@ class LastfmApi
             );
         }
 
-        $transient = $status === 0 || $status === 429 || $status >= 500;
+        $transient = !$isRedirect && ($status === 0 || $status === 429 || $status >= 500);
         return LastfmOutcome::failure(
             null,
             null,
@@ -749,20 +758,31 @@ class LastfmApi
      * verified identity already tracks the endpoint. Under PHP's safe
      * defaults this is no behavior change.
      *
-     * @return array{http: array{method: string, header: string, content: string, timeout: int, ignore_errors: bool}, ssl: array{verify_peer: bool, verify_peer_name: bool, allow_self_signed: bool}}
+     * @return array{http: array{method: string, header: string, content: string, timeout: int, ignore_errors: bool, follow_location: int, max_redirects: int}, ssl: array{verify_peer: bool, verify_peer_name: bool, allow_self_signed: bool}}
      */
     public static function defaultHttpContextOptions(string $headerLines, string $body): array
     {
         return [
             'http' => [
-                'method'        => 'POST',
-                'header'        => $headerLines,
-                'content'       => $body,
-                'timeout'       => 10,
+                'method'          => 'POST',
+                'header'          => $headerLines,
+                'content'         => $body,
+                'timeout'         => 10,
                 // Without this the wrapper treats >= 400 as a failed
                 // READ (false, empty body): the 403 carrying envelope 29
                 // would lose its transient verdict to the classifier.
-                'ignore_errors' => true,
+                'ignore_errors'   => true,
+                // The wrapper follows redirects by default (up to ~20 per
+                // PHP docs). Last.fm never redirects these authenticated
+                // POSTs, so any 3xx means a repointed or hostile endpoint:
+                // following it would escape the strict TLS subtree below
+                // and hand the credential-bearing form to another origin.
+                // follow_location=0 is the authoritative no-follow switch;
+                // max_redirects=0 is the redundant belt so neither option
+                // can silently re-open following. The surfaced 3xx reaches
+                // failureOutcome, which rules it terminal (phlix-lastfm-032).
+                'follow_location' => 0,
+                'max_redirects'   => 0,
             ],
             'ssl' => [
                 'verify_peer'       => true,

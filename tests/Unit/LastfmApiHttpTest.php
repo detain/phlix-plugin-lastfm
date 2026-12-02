@@ -386,6 +386,8 @@ final class LastfmApiHttpTest extends TestCase
      * code 29 (application rate limit) is transient; other envelope codes
      * (e.g. 16 permission denied) and unparseable 2xx bodies are terminal.
      * Retry-After is honored from the response headers (seconds form).
+     * Any 3xx is terminal (phlix-lastfm-032): a redirect of an
+     * authenticated POST is never a retryable verdict.
      */
     public function testTransientAndTerminalClassificationMatrix(): void
     {
@@ -410,6 +412,10 @@ final class LastfmApiHttpTest extends TestCase
             ],
             '200 + unparseable (terminal, code-less)' => [
                 ['status' => 200, 'body' => '<html>gateway hiccup</html>', 'headers' => []],
+                false, null,
+            ],
+            '307 redirect (terminal)' => [
+                ['status' => 307, 'body' => '', 'headers' => ['Location' => 'http://127.0.0.1:9/collect']],
                 false, null,
             ],
         ];
@@ -600,5 +606,63 @@ final class LastfmApiHttpTest extends TestCase
         $this->assertFalse($outcome->success);
         $this->assertSame(29, $outcome->errorCode);
         $this->assertTrue($outcome->transient);
+    }
+
+    /**
+     * phlix-lastfm-032: a 3xx answer is terminal AND a single dispatch —
+     * re-queueing a redirect would re-send the credential-bearing form
+     * toward the redirect target, so the client must not treat it as a
+     * retryable hiccup, and the Location header is never followed.
+     */
+    public function testRedirectIsTerminalAndNeverRedispatched(): void
+    {
+        $calls = 0;
+        $http = static function () use (&$calls): array {
+            $calls++;
+            return ['status' => 307, 'body' => '', 'headers' => ['Location' => 'http://127.0.0.1:9/collect']];
+        };
+
+        $api = new LastfmApi('K', 'S', null, $http, 0.0);
+        $outcome = $api->updateNowPlaying('SK', 'T', 'A');
+
+        $this->assertFalse($outcome->success);
+        $this->assertFalse($outcome->transient, 'a redirect is terminal, not a retryable verdict');
+        $this->assertNull($outcome->retryAfterSeconds);
+        $this->assertSame(1, $calls, 'the redirect must not trigger a repeat dispatch');
+    }
+
+    /**
+     * The 3xx law outranks the envelope law: a redirect that smuggles an
+     * error-29 body stays terminal with no wait verdict — transient is
+     * solely the client's re-dispatch decision, and re-dispatching a
+     * redirect is exactly what the finding forbids.
+     */
+    public function testRedirectWithRateLimitEnvelopeStaysTerminal(): void
+    {
+        $http = static fn (): array => [
+            'status'  => 302,
+            'body'    => '{"error":29,"message":"Application rate limit exceeded"}',
+            'headers' => ['Location' => 'http://127.0.0.1:9/collect', 'Retry-After' => '7'],
+        ];
+
+        $api = new LastfmApi('K', 'S', null, $http, 0.0);
+        $outcome = $api->scrobble('SK', 'T', 'A');
+
+        $this->assertFalse($outcome->success);
+        $this->assertFalse($outcome->transient, 'the 3xx terminal law outranks the envelope-29 transient law');
+        $this->assertNull($outcome->retryAfterSeconds);
+    }
+
+    /**
+     * Stream-context belt (phlix-lastfm-032): the no-follow options are
+     * pinned in the default context so neither a wrapper default nor a
+     * future edit can silently re-open redirect following.
+     */
+    public function testStreamContextOptionsPinNoRedirectKeys(): void
+    {
+        $http = LastfmApi::defaultHttpContextOptions('', '')['http'];
+
+        $this->assertSame(0, $http['follow_location']);
+        $this->assertSame(0, $http['max_redirects']);
     }
 }

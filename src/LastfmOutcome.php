@@ -51,7 +51,10 @@ final class LastfmOutcome
      * @param int|null    $ignored      Scrobble verdict: `@attr` ignored count (null = not reported).
      * @param string|null $ignoreReason Per-scrobble ignore reason (banned/duplicate/…) when reported.
      * @param bool        $transient    The failure is retryable (transport drop,
-     *                                  429/>=500, or envelope rate-limit 29) rather than terminal.
+     *                                  429/>=500, or envelope rate-limit 29) rather than
+     *                                  terminal. Any 3xx redirect is terminal by law
+     *                                  (phlix-lastfm-032): the client never follows or
+     *                                  re-queues redirects of authenticated POSTs.
      * @param int|null    $retryAfterSeconds Seconds the server asked us to wait (Retry-After
      *                                  header, seconds form), when it said so.
      */
