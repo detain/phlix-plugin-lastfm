@@ -71,6 +71,29 @@ a Last.fm API key is a public client identifier — the web-auth flow embeds it
 in the browser-facing authorization URL by design — whereas the shared secret
 is signing material that never leaves the server and is masked in the admin UI.
 
+### Session-row lifecycle (no foreign keys, by decision)
+
+`lastfm_sessions.user_id` links to the host `users` table without a
+database-enforced foreign key. That mirrors the host: its 023 and 089
+migrations create the table with no FK, and the plugin's DDL is compared
+against that host shape by `tests/Unit/LastfmMigrationsParityTest` — an FK
+added on the plugin side alone would fork the exact schema the parity guard
+pins. (The estate's FK usage is selective rather than absent: identity-domain
+tables carry foreign keys; plugin-mirrored integration tables like this one
+do not.)
+
+Row removal is therefore owned by code, not the storage engine:
+
+- **Disconnect** deletes the row on both paths — the host's
+  `LastfmSessionRepository::delete()` when an admin disconnects the account,
+  and the plugin's invalid-session self-heal when Last.fm rejects a stored
+  key.
+- **User deletion** is the one path that can leave an orphan: the host
+  deletes users with a single-table `DELETE FROM users`, so a session row of
+  a deleted user may outlive it. The orphan is inert — no read ever consults
+  `lastfm_sessions` without a live `user_id` — and sweeping such rows is a
+  host-side cleanup duty, not something this plugin does to the host's table.
+
 ## Development
 
 ```bash

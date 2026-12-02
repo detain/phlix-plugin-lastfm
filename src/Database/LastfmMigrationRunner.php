@@ -71,7 +71,27 @@ final class LastfmMigrationRunner
      *
      * Table ownership: the plugin keeps shipping this DDL (self-contained
      * installs) while the host's migrations create the mirrored shape —
-     * the pre-check is what makes the two paths coexist quietly.
+     * the pre-check is what makes the two paths coexist quietly, and
+     * `tests/Unit/LastfmMigrationsParityTest` is the executable guard that
+     * keeps the mirrored shape honest: it replays every shipped migration's
+     * `up()` through a recording connection and compares the DDL the plugin
+     * would actually issue — shared column definitions, the primary key,
+     * secondary-index shapes, and ENGINE/CHARSET/COLLATE — against the
+     * host's latest create for each mirrored table, with the host-only
+     * `username` divergence on an explicit allow-list. (S-lastfm-19 did
+     * that cross-check by hand and deferred the pin; this guard-test is the
+     * deferred leg, so the parity claim can never rot silently.)
+     *
+     * User-link integrity: `user_id` carries no database-enforced foreign
+     * key, by decision — the host's 023/089 DDL declares none, and one
+     * bolted onto the plugin copy would fork exactly the schema the parity
+     * guard pins. Disconnect deletes the row on both code paths (the host's
+     * `LastfmSessionRepository::delete()` on admin disconnect; the plugin's
+     * invalid-session self-heal on API rejection), so orphan rows arise
+     * only from host-side user deletion; they are inert — nothing reads a
+     * session row without a live `user_id` lookup — and their cleanup is a
+     * host-side duty. README's "Session-row lifecycle" carries the
+     * operator-facing statement of this posture.
      */
     public function run(): void
     {

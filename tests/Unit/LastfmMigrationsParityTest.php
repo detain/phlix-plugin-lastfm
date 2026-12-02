@@ -1,0 +1,616 @@
+<?php
+
+/**
+ * Unit::LastfmMigrationsParityTest.
+ *
+ * Executable cross-repo DDL parity guard (S-19's claimed manual cross-check,
+ * made permanent). Replays every migration the plugin ships through its real
+ * `up()` against a recording connection, then compares the DDL the plugin
+ * would actually issue with the host's latest `CREATE TABLE` for the same
+ * table (phlix-server migration 089 today): shared column definitions, the
+ * primary key, shared secondary-index shapes, and ENGINE/CHARSET/COLLATE.
+ *
+ * The two shapes do NOT agree on everything, and that is by decision:
+ *  - the host create carries a `username` column and its index that the
+ *    plugin retired from its own DDL (no live path populates them; host
+ *    removal is a host-side change). Those ride an explicit allow-list —
+ *    any NEW divergence, and any stale allow-list entry, fails here.
+ *  - column COMMENTs are deliberately excluded from the comparison: the
+ *    repo's American register ("authorized") and the host 089's British
+ *    prose ("authorised") differ on purpose. LastfmMigrationRunnerTest
+ *    pins the plugin side of that spelling separately.
+ *
+ * Discovery is glob-driven on both sides, so a future plugin table either
+ * gains a host mirror (auto-compared) or must be registered in
+ * NON_MIRRORED_TABLES with a reason; a host ALTER landing AFTER the create
+ * authority fails loudly as "the host moved, re-anchor".
+ *
+ * On a plugin-only CI checkout there is no phlix-server tree to read, and
+ * the arms honestly skip (same estate skip-discipline as
+ * LastfmSignatureVectorsTest's host-twin arm); the value is local and
+ * estate-wide runs.
+ *
+ * @copyright 2026 Joe Huss <detain@interserver.net>
+ * @license   MIT
+ */
+
+declare(strict_types=1);
+
+namespace Phlix\Tests\Unit\Plugins\Scrobbler\Lastfm;
+
+use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
+use PHPUnit\Framework\Attributes\CoversClass;
+use Phlix\Plugins\Scrobbler\Lastfm\Database\LastfmMigrationRunner;
+use Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable;
+use Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\MigrationInterface;
+use PHPUnit\Framework\TestCase;
+
+#[CoversClass(LastfmMigrationRunner::class)]
+#[CoversClass(CreateLastfmSessionsTable::class)]
+#[AllowMockObjectsWithoutExpectations]
+final class LastfmMigrationsParityTest extends TestCase
+{
+    /**
+     * Columns the host create carries that the plugin DDL does not.
+     * Exact-set law: a new divergence fails, a stale entry fails.
+     *
+     * @var array<string, list<string>>
+     */
+    private const HOST_ONLY_COLUMNS = [
+        'lastfm_sessions' => ['username'],
+    ];
+
+    /**
+     * Secondary indexes the host create carries that the plugin DDL does not.
+     *
+     * @var array<string, list<string>>
+     */
+    private const HOST_ONLY_KEYS = [
+        'lastfm_sessions' => ['idx_lastfm_sessions_username'],
+    ];
+
+    /**
+     * Plugin tables intentionally without a host mirror. Empty today: every
+     * table this plugin ships is host-mirrored. A new unmirrored table must
+     * land here with a reason (the roster duty is routed to S-03).
+     *
+     * @var list<string>
+     */
+    private const NON_MIRRORED_TABLES = [];
+
+    private function serverMigrationsDir(): string
+    {
+        $dir = dirname(__DIR__, 3) . '/phlix-server/migrations';
+        if (!is_dir($dir)) {
+            $this->markTestSkipped('host checkout absent — plugin-only CI checkout');
+        }
+
+        return $dir;
+    }
+
+    public function testPluginMigrationReplayDiscoversMirroredTables(): void
+    {
+        $creates = $this->pluginCreates();
+
+        self::assertArrayHasKey(
+            'lastfm_sessions',
+            $creates,
+            'the plugin must still ship the host-mirrored lastfm_sessions DDL',
+        );
+    }
+
+    public function testHostCreateAuthorityIsMigration089ForLastfmSessions(): void
+    {
+        $host = $this->hostCreateFor('lastfm_sessions');
+
+        self::assertNotNull($host, 'the host must still create lastfm_sessions');
+        self::assertSame(
+            89,
+            $host['number'],
+            "the host create authority for lastfm_sessions moved to {$host['number']} — re-anchor this guard's expectations",
+        );
+        self::assertSame('089_lastfm_sessions_username_align.sql', basename($host['file']));
+    }
+
+    public function testSharedColumnDefinitionsAgreeWithHostCreate(): void
+    {
+        foreach ($this->mirroredPairs() as $table => [$plugin, $host]) {
+            $shared = array_intersect_key($plugin['columns'], $host['columns']);
+            self::assertNotEmpty($shared, "no shared columns survived on $table");
+
+            foreach ($shared as $column => $definition) {
+                self::assertSame(
+                    $host['columns'][$column],
+                    $definition,
+                    "column `$column` of $table diverged from the host create (comments excluded; everything else must agree)",
+                );
+            }
+        }
+    }
+
+    public function testDivergenceFromHostShapeIsExactlyTheDeclaredAllowList(): void
+    {
+        foreach ($this->mirroredPairs() as $table => [$plugin, $host]) {
+            $allowedColumns = self::HOST_ONLY_COLUMNS[$table] ?? [];
+            sort($allowedColumns);
+            $hostOnlyColumns = array_keys(array_diff_key($host['columns'], $plugin['columns']));
+            sort($hostOnlyColumns);
+            self::assertSame(
+                $allowedColumns,
+                $hostOnlyColumns,
+                "host-only columns of $table are not the declared allow-list — either a new divergence landed or an entry went stale",
+            );
+
+            $pluginOnlyColumns = array_keys(array_diff_key($plugin['columns'], $host['columns']));
+            sort($pluginOnlyColumns);
+            self::assertSame(
+                [],
+                $pluginOnlyColumns,
+                "the plugin DDL carries columns the host create lacks on $table — the plugin follows the host shape, not the other way around",
+            );
+
+            $allowedKeys = self::HOST_ONLY_KEYS[$table] ?? [];
+            sort($allowedKeys);
+            $hostOnlyKeys = array_keys(array_diff_key($host['keys'], $plugin['keys']));
+            sort($hostOnlyKeys);
+            self::assertSame($allowedKeys, $hostOnlyKeys, "host-only indexes of $table are not the declared allow-list");
+
+            $pluginOnlyKeys = array_keys(array_diff_key($plugin['keys'], $host['keys']));
+            sort($pluginOnlyKeys);
+            self::assertSame([], $pluginOnlyKeys, "the plugin DDL carries indexes the host create lacks on $table");
+        }
+    }
+
+    public function testPrimaryKeyAndSharedIndexShapesAgree(): void
+    {
+        foreach ($this->mirroredPairs() as $table => [$plugin, $host]) {
+            self::assertSame($host['primary'], $plugin['primary'], "PRIMARY KEY of $table diverged from the host create");
+
+            foreach (array_intersect_key($plugin['keys'], $host['keys']) as $name => $columns) {
+                self::assertSame(
+                    $host['keys'][$name],
+                    $columns,
+                    "index `$name` of $table diverged from the host create",
+                );
+            }
+        }
+    }
+
+    public function testTableStorageOptionsAgree(): void
+    {
+        foreach ($this->mirroredPairs() as $table => [$plugin, $host]) {
+            foreach (['engine', 'charset', 'collate'] as $option) {
+                self::assertArrayHasKey($option, $host['options'], "host create for $table does not declare $option");
+                self::assertArrayHasKey($option, $plugin['options'], "plugin DDL for $table does not declare $option");
+                self::assertSame(
+                    $host['options'][$option],
+                    $plugin['options'][$option],
+                    "$option of $table diverged from the host create",
+                );
+            }
+        }
+    }
+
+    public function testPluginShapeCarriesNoRetiredDisplayColumn(): void
+    {
+        $creates = $this->pluginCreates();
+        $host = $this->hostCreateFor('lastfm_sessions');
+
+        self::assertNotNull($host);
+        self::assertArrayHasKey(
+            'username',
+            $host['parsed']['columns'],
+            'the host still carries username on fresh creates — its removal is a host-side change, not this guard\'s to assume',
+        );
+        self::assertArrayNotHasKey(
+            'username',
+            $creates['lastfm_sessions']['columns'],
+            'the retired display column must never return to the plugin DDL',
+        );
+        self::assertArrayNotHasKey(
+            'idx_lastfm_sessions_username',
+            $creates['lastfm_sessions']['keys'],
+            'the retired display index must never return to the plugin DDL',
+        );
+    }
+
+    public function testParityAlterRebuildsExactlyTheHostUserIdColumnDefinition(): void
+    {
+        $host = $this->hostCreateFor('lastfm_sessions');
+        self::assertNotNull($host);
+
+        $queries = [];
+        $conn = $this->createMock(\Workerman\MySQL\Connection::class);
+        $conn->method('query')->willReturnCallback(function (string $sql) use (&$queries): array {
+            $queries[] = $sql;
+            if (preg_match('/SHOW\s+TABLES/i', $sql)) {
+                return [['Tables_in_phlix' => 'lastfm_sessions']];
+            }
+            if (preg_match('/information_schema/i', $sql)) {
+                return [['COLUMN_TYPE' => 'char(36)']];
+            }
+            return [];
+        });
+
+        (new LastfmMigrationRunner($conn))->run();
+
+        $alters = array_values(array_filter($queries, static fn (string $sql): bool => (bool) preg_match('/ALTER\s+TABLE/i', $sql)));
+        self::assertCount(1, $alters, 'the CHAR(36) probe must issue exactly one parity ALTER');
+
+        $normalized = $this->normalize($this->stripSqlComments($alters[0]));
+        self::assertSame(
+            1,
+            preg_match('/^alter table lastfm_sessions modify ([a-z0-9_]+) (.+)$/', $normalized, $m),
+            'unexpected parity ALTER shape: ' . $normalized,
+        );
+
+        self::assertSame(
+            'user_id',
+            $m[1],
+            'the parity ALTER must revise the user_id column and nothing else',
+        );
+        self::assertSame(
+            $host['parsed']['columns']['user_id'],
+            $m[2],
+            'the parity ALTER must rebuild user_id to exactly the host create definition',
+        );
+    }
+
+    public function testEveryPluginTableHasAHostMirrorOrIsRegisteredUnmirrored(): void
+    {
+        // mirroredPairs() enforces the roster: an unregistered plugin table
+        // without a host CREATE fails there with the S-03 routing note.
+        $pairs = $this->mirroredPairs();
+
+        self::assertArrayHasKey(
+            'lastfm_sessions',
+            $pairs,
+            'the compared set must contain lastfm_sessions for as long as this plugin mirrors it',
+        );
+    }
+
+    /**
+     * Replay every shipped migration's up() through a recording connection.
+     *
+     * @return array<string, array{table:string, columns:array<string,string>, primary:list<string>, keys:array<string,list<string>>, options:array<string,string>}> keyed by table name
+     */
+    private function pluginCreates(): array
+    {
+        $queries = [];
+        $conn = $this->createMock(\Workerman\MySQL\Connection::class);
+        $conn->method('query')->willReturnCallback(function (string $sql) use (&$queries): array {
+            $queries[] = $sql;
+            return [];
+        });
+
+        foreach ($this->pluginMigrationClasses() as $class) {
+            $migration = new $class();
+            self::assertInstanceOf(MigrationInterface::class, $migration);
+            $migration->up($conn);
+        }
+
+        $creates = [];
+        foreach ($queries as $sql) {
+            if (preg_match('/CREATE\s+TABLE/i', $sql)) {
+                $parsed = $this->parseCreate($sql);
+                $creates[$parsed['table']] = $parsed;
+            }
+        }
+
+        return $creates;
+    }
+
+    /**
+     * @return list<class-string<MigrationInterface>>
+     */
+    private function pluginMigrationClasses(): array
+    {
+        $dir = dirname(__DIR__, 2) . '/src/Database/Migrations';
+        $classes = [];
+        foreach ((glob($dir . '/*.php') ?: []) as $file) {
+            $fqcn = 'Phlix\\Plugins\\Scrobbler\\Lastfm\\Database\\Migrations\\' . basename($file, '.php');
+            if (!class_exists($fqcn)) {
+                continue; // the interface itself (and co-located non-classes)
+            }
+
+            $reflection = new \ReflectionClass($fqcn);
+            if (!$reflection->implementsInterface(MigrationInterface::class)) {
+                self::fail("$fqcn lives in the migrations directory but is not a MigrationInterface — re-anchor the replay roster");
+            }
+            $constructor = $reflection->getConstructor();
+            if (!$reflection->isInstantiable() || ($constructor !== null && $constructor->getNumberOfRequiredParameters() > 0)) {
+                self::fail("$fqcn cannot be replayed argless — the parity guard assumes constructor-free migrations");
+            }
+            /** @var class-string<MigrationInterface> $fqcn */
+            $classes[] = $fqcn;
+        }
+
+        self::assertNotEmpty($classes, 'no migrations discovered under src/Database/Migrations');
+
+        return $classes;
+    }
+
+    /**
+     * Locate the host's latest CREATE for a table and prove nothing touched
+     * it afterwards.
+     *
+     * @return ?array{file:string, number:int, parsed:array<string,mixed>}
+     */
+    private function hostCreateFor(string $table): ?array
+    {
+        $dir = $this->serverMigrationsDir();
+        $files = array_merge(glob($dir . '/*.sql') ?: [], glob($dir . '/*.php') ?: []);
+
+        $creates = [];
+        $alters = [];
+        foreach ($files as $file) {
+            $base = basename($file);
+            $text = $this->stripSqlComments((string) file_get_contents($file));
+            $createCount = $this->countStatementsTargeting($text, '/CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?`?([A-Za-z0-9_]+)`?/i', $table);
+            $alterCount = $this->countStatementsTargeting($text, '/ALTER\s+TABLE\s+`?([A-Za-z0-9_]+)`?/i', $table);
+
+            if (!preg_match('/^(\d+)/', $base, $n)) {
+                if ($createCount > 0 || $alterCount > 0) {
+                    self::fail("$base touches $table but is not number-prefixed — re-anchor host migration discovery");
+                }
+                continue;
+            }
+            $number = (int) $n[1];
+            if ($createCount > 0) {
+                $creates[$number][] = $file;
+            }
+            if ($alterCount > 0) {
+                $alters[$number][] = $file;
+            }
+        }
+
+        if ($creates === []) {
+            return null;
+        }
+
+        $latest = max(array_keys($creates));
+        if (count($creates[$latest]) > 1) {
+            self::fail(
+                'duplicate host create authority for ' . $table . ': '
+                . implode(', ', array_map('basename', $creates[$latest])),
+            );
+        }
+
+        $lateFiles = [];
+        foreach ($alters as $number => $filesAtNumber) {
+            if ($number > $latest) {
+                foreach ($filesAtNumber as $lateFile) {
+                    $lateFiles[] = basename($lateFile);
+                }
+            }
+        }
+        if ($lateFiles !== []) {
+            self::fail(
+                'the host schema moved: ' . implode(', ', $lateFiles)
+                . " alters $table after create authority $latest — re-anchor this guard against the new shape",
+            );
+        }
+
+        $file = $creates[$latest][0];
+
+        return [
+            'file' => $file,
+            'number' => $latest,
+            'parsed' => $this->parseCreate((string) file_get_contents($file), $table),
+        ];
+    }
+
+    /**
+     * Plugin table => [pluginParsed, hostParsed] for every mirrored table.
+     * The roster check lives here: a plugin table with no host CREATE and
+     * no NON_MIRRORED_TABLES registration fails loudly.
+     *
+     * @return array<string, array{0: array<string,mixed>, 1: array<string,mixed>}>
+     */
+    private function mirroredPairs(): array
+    {
+        $out = [];
+        foreach ($this->pluginCreates() as $table => $parsed) {
+            if (in_array($table, self::NON_MIRRORED_TABLES, true)) {
+                continue;
+            }
+
+            $host = $this->hostCreateFor($table);
+            self::assertNotNull(
+                $host,
+                "plugin table '$table' has no host CREATE mirror — add the host migration or register the table in NON_MIRRORED_TABLES with a reason (roster duty routed to S-03)",
+            );
+
+            $out[$table] = [$parsed, $host['parsed']];
+        }
+
+        return $out;
+    }
+
+    /**
+     * @return array{table:string, columns:array<string,string>, primary:list<string>, keys:array<string,list<string>>, options:array<string,string>}
+     */
+    private function parseCreate(string $sql, ?string $expect = null): array
+    {
+        $clean = $this->stripSqlComments($sql);
+
+        $matches = [];
+        if (!preg_match_all('/CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?`?([A-Za-z0-9_]+)`?\s*\(/i', $clean, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+            self::fail('no CREATE TABLE with a column list found in: ' . substr($clean, 0, 160));
+        }
+
+        $statement = null;
+        foreach ($matches as $match) {
+            if ($expect === null || $match[1][0] === $expect) {
+                $statement = $match;
+                break;
+            }
+        }
+        if ($statement === null) {
+            self::fail("no CREATE for expected table '$expect' found in DDL");
+        }
+
+        $table = $statement[1][0];
+        $openPos = $statement[0][1] + strlen($statement[0][0]) - 1;
+        $body = $this->parenBody($clean, $openPos);
+        $tail = substr($clean, $openPos + strlen($body) + 2);
+        $semi = strpos($tail, ';');
+        if ($semi !== false) {
+            $tail = substr($tail, 0, $semi);
+        }
+
+        $columns = [];
+        $primary = [];
+        $keys = [];
+        foreach ($this->splitTopLevel($body) as $part) {
+            $normalized = $this->normalize($part);
+            if ($normalized === '') {
+                continue;
+            }
+
+            if (preg_match('/^primary key\s*\((.*)\)$/', $normalized, $m)) {
+                $primary = $this->columnList($m[1]);
+            } elseif (preg_match('/^(?:unique\s+)?(?:key|index)\s+([a-z0-9_]+)\s*\((.*)\)$/', $normalized, $m)) {
+                $keys[$m[1]] = $this->columnList($m[2]);
+            } elseif (preg_match('/^(constraint|foreign\s+key|fulltext|spatial|check)\b/', $normalized)) {
+                self::fail("unexpected DDL element '$normalized' — the parity parser must be extended deliberately");
+            } else {
+                $space = strpos($normalized, ' ');
+                if ($space === false) {
+                    self::fail("cannot classify DDL element '$normalized'");
+                }
+                $columns[substr($normalized, 0, $space)] = substr($normalized, $space + 1);
+            }
+        }
+
+        $options = [];
+        foreach (['engine', 'charset', 'collate'] as $option) {
+            if (preg_match('/\b' . $option . '\s*=\s*([A-Za-z0-9_]+)/i', $tail, $m)) {
+                $options[$option] = strtolower($m[1]);
+            }
+        }
+
+        return ['table' => $table, 'columns' => $columns, 'primary' => $primary, 'keys' => $keys, 'options' => $options];
+    }
+
+    private function countStatementsTargeting(string $text, string $pattern, string $table): int
+    {
+        $names = [];
+        if (!preg_match_all($pattern, $text, $names)) {
+            return 0;
+        }
+
+        return count(array_filter($names[1], static fn (string $name): bool => $name === $table));
+    }
+
+    /**
+     * Content between the '(' at $open and its matching ')'.
+     */
+    private function parenBody(string $sql, int $open): string
+    {
+        $depth = 0;
+        $inString = false;
+        for ($i = $open, $length = strlen($sql); $i < $length; $i++) {
+            $char = $sql[$i];
+            if ($inString) {
+                if ($char === '\\') {
+                    $i++;
+                    continue;
+                }
+                if ($char === "'") {
+                    $inString = false;
+                }
+                continue;
+            }
+            if ($char === "'") {
+                $inString = true;
+                continue;
+            }
+            if ($char === '(') {
+                $depth++;
+            } elseif ($char === ')') {
+                $depth--;
+                if ($depth === 0) {
+                    return substr($sql, $open + 1, $i - $open - 1);
+                }
+            }
+        }
+
+        self::fail('unbalanced parentheses in DDL: ' . substr($sql, $open, 160));
+    }
+
+    /**
+     * Split a definition list at depth-0 commas (quote-aware).
+     *
+     * @return list<string>
+     */
+    private function splitTopLevel(string $list): array
+    {
+        $parts = [];
+        $buffer = '';
+        $depth = 0;
+        $inString = false;
+        for ($i = 0, $length = strlen($list); $i < $length; $i++) {
+            $char = $list[$i];
+            if ($inString) {
+                if ($char === '\\') {
+                    $buffer .= $char . ($list[$i + 1] ?? '');
+                    $i++;
+                    continue;
+                }
+                if ($char === "'") {
+                    $inString = false;
+                }
+                $buffer .= $char;
+                continue;
+            }
+            if ($char === "'") {
+                $inString = true;
+                $buffer .= $char;
+                continue;
+            }
+            if ($char === '(') {
+                $depth++;
+            } elseif ($char === ')') {
+                $depth--;
+            } elseif ($char === ',' && $depth === 0) {
+                $parts[] = trim($buffer);
+                $buffer = '';
+                continue;
+            }
+            $buffer .= $char;
+        }
+        if (trim($buffer) !== '') {
+            $parts[] = trim($buffer);
+        }
+
+        return $parts;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function columnList(string $raw): array
+    {
+        return array_values(array_map('trim', explode(',', $raw)));
+    }
+
+    /**
+     * Remove column/table COMMENT clauses (their prose may contain parens)
+     * and SQL/PHP/Shell line and block comments (089's header narrates DDL
+     * keywords in prose; stripping keeps the scan honest).
+     */
+    private function stripSqlComments(string $sql): string
+    {
+        $sql = preg_replace("/COMMENT\\s+'(?:''|\\\\.|[^'\\\\])*'/i", ' ', $sql) ?? $sql;
+        $sql = preg_replace('/--[^\n]*/', ' ', $sql) ?? $sql;
+        $sql = preg_replace('/\/\*.*?\*\//s', ' ', $sql) ?? $sql;
+
+        return $sql;
+    }
+
+    private function normalize(string $definition): string
+    {
+        return strtolower(trim(preg_replace('/\s+/', ' ', str_replace('`', '', $definition)) ?? ''));
+    }
+}
