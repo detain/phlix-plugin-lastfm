@@ -159,6 +159,46 @@ final class LastfmApiTest extends TestCase
         $this->assertNull($api->getSession('TOKEN'));
     }
 
+    /**
+     * The widened rejection (phlix-lastfm-026): C1 8-bit controls and
+     * Unicode format characters are LEGAL UTF-8 and sailed through the old
+     * byte-only C0 check — an invisible CSI smuggles terminal escapes and a
+     * zero-width forges a visually-identical username into the VARCHAR(64)
+     * row. They now convict via the shared LogSafety class.
+     */
+    public function testGetSessionRejectsC1AndFormatCharactersInSessionFields(): void
+    {
+        $cases = [
+            'C1 CSI in username' => ['key' => 'SESSION_KEY', 'name' => "rj\u{009B}a"],
+            'C1 OSC in key' => ['key' => "SESSION\u{009D}_KEY", 'name' => 'rj'],
+            'zero-width space in username' => ['key' => 'SESSION_KEY', 'name' => "rj\u{200B}a"],
+            'BOM in username' => ['key' => 'SESSION_KEY', 'name' => "\u{FEFF}rj"],
+        ];
+        foreach ($cases as $label => $session) {
+            $api = $this->apiWith(200, (string) json_encode(['session' => $session]));
+            $this->assertNull($api->getSession('TOKEN'), $label);
+        }
+    }
+
+    /**
+     * The acceptance side of the widened check (regression law): it must
+     * convict controls and format characters, NOT multi-byte text — accented,
+     * CJK, Cyrillic and supplementary-plane names are legitimate code points
+     * outside C0/C1/DEL/Cf and must survive normalization untouched.
+     */
+    public function testGetSessionAcceptsLegitMultiByteUsernames(): void
+    {
+        $names = ['José', 'Björk', '山田太郎', "Никита\u{1F3A4}"];
+        foreach ($names as $name) {
+            $api = $this->apiWith(200, (string) json_encode([
+                'session' => ['key' => 'SESSION_KEY', 'name' => $name],
+            ]));
+            $session = $api->getSession('TOKEN');
+            $this->assertNotNull($session, "legit multi-byte username refused: {$name}");
+            $this->assertSame($name, $session['username']);
+        }
+    }
+
     public function testGetSessionTrimsSurroundingWhitespace(): void
     {
         $api = $this->apiWith(200, json_encode([

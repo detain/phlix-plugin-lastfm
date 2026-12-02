@@ -12,6 +12,7 @@ declare(strict_types=1);
 namespace Phlix\Tests\Unit\Plugins\Scrobbler\Lastfm;
 
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Phlix\Plugins\Scrobbler\Lastfm\LogSafety;
 
@@ -84,5 +85,55 @@ final class LogSafetyTest extends TestCase
         );
         $this->assertSame('short ok', LogSafety::scrubbed('short ok'));
         $this->assertSame(1, preg_match('//u', LogSafety::scrubbed(str_repeat('あ', 300))));
+    }
+
+    /**
+     * Dataset rows for the widened scrub class (phlix-lastfm-026): the C1
+     * 8-bit controls CSI (U+009B) and OSC (U+009D) arrive as LEGAL UTF-8
+     * (0xC2 0x9B / 0xC2 0x9D) and sailed through the old byte-only C0 strip,
+     * handing terminal-emitting consumers a live escape introducer. Unicode
+     * format characters join them: invisible in display, they forge
+     * visually-identical strings.
+     */
+    public static function provideInvisibleControls(): array
+    {
+        return [
+            'C1 CSI' => ["banned\u{009B}evil", 'banned evil'],
+            'C1 OSC' => ["banned\u{009D}evil", 'banned evil'],
+            'C1 range edges' => ["x\u{0080}\u{009F}y", 'x  y'],
+            'soft hyphen (Cf)' => ["a\u{00AD}b", 'a b'],
+            'zero-width joiner (Cf)' => ["a\u{200D}b", 'a b'],
+            'BOM (Cf)' => ["a\u{FEFF}b", 'a b'],
+        ];
+    }
+
+    #[DataProvider('provideInvisibleControls')]
+    public function testScrubbedNeutralizesC1AndFormatCharacters(string $raw, string $expected): void
+    {
+        $this->assertSame($expected, LogSafety::scrubbed($raw));
+    }
+
+    /**
+     * The boundary predicate shared with LastfmApi::normalizeSessionField:
+     * convicts the widened class, keeps convicting the old C0/DEL class even
+     * amid malformed UTF-8 (byte leg), and stays silent on legitimate text —
+     * malformed bytes that are not controls belong to UTF-8 validation, not
+     * to this check (phlix-lastfm-027 scope).
+     */
+    public function testContainsControlOrFormatCharacterTwoSided(): void
+    {
+        $this->assertTrue(LogSafety::containsControlOrFormatCharacter("rj\u{009B}a"));
+        $this->assertTrue(LogSafety::containsControlOrFormatCharacter("rj\u{200B}a"));
+        $this->assertTrue(LogSafety::containsControlOrFormatCharacter("\x00"));
+        $this->assertTrue(LogSafety::containsControlOrFormatCharacter("\x7F"));
+        // Byte leg holds even when surrounding bytes are invalid UTF-8:
+        $this->assertTrue(LogSafety::containsControlOrFormatCharacter("\xFF\x01a"));
+        $this->assertTrue(LogSafety::containsControlOrFormatCharacter("a\x1F\xC2"));
+
+        // Legitimate multi-byte text is not control or format:
+        $this->assertFalse(LogSafety::containsControlOrFormatCharacter('Björk 山田太郎'));
+        $this->assertFalse(LogSafety::containsControlOrFormatCharacter("plain \xC2\xB5 micro"));
+        // Malformed-but-non-control bytes are honestly not convictions:
+        $this->assertFalse(LogSafety::containsControlOrFormatCharacter("\xFF"));
     }
 }

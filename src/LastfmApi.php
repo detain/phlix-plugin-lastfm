@@ -200,12 +200,23 @@ class LastfmApi
 
     /**
      * Parse a session field arriving from the wire into the shape the
-     * VARCHAR(64) columns accept — trimmed, non-empty, ≤64 bytes, free of
-     * ASCII control characters — or refuse it (null) at the boundary.
+     * VARCHAR(64) columns accept — trimmed, non-empty, ≤64 bytes, and
+     * rejected outright if it carries a C0, DEL, C1, or Unicode format
+     * (\p{Cf}) character — or refuse it (null) at the boundary. Detection
+     * is delegated to {@see LogSafety::containsControlOrFormatCharacter()},
+     * the same character class {@see LogSafety::scrubbed()} neutralizes in
+     * response text (phlix-lastfm-026).
      *
      * The byte cap is deliberately stricter than the column's character
-     * count: oversized or control-laden values from a hostile/compromised
-     * response never reach storage, independent of the server's sql_mode.
+     * count. The guarantees this boundary holds are exactly trim, the byte
+     * cap, and the widened control/format rejection; it does NOT validate
+     * UTF-8 well-formedness, so a malformed byte sequence (e.g. 0xFF 0xFE)
+     * passes and, were it ever written on a strict character-set sql_mode,
+     * the server would reject it with `Incorrect string value`
+     * (phlix-lastfm-027 — the old wording claimed sql_mode independence
+     * outright; that claim was false). Latent only: the plugin-side
+     * persisted write is host-mirrored reference code with zero runtime
+     * callers — the live writer is the host.
      */
     private static function normalizeSessionField(mixed $value): ?string
     {
@@ -216,7 +227,7 @@ class LastfmApi
         if ($trimmed === '' || strlen($trimmed) > self::MAX_SESSION_FIELD_BYTES) {
             return null;
         }
-        if (preg_match('/[\x00-\x1F\x7F]/', $trimmed) === 1) {
+        if (LogSafety::containsControlOrFormatCharacter($trimmed)) {
             return null;
         }
         return $trimmed;

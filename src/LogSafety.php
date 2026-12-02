@@ -73,10 +73,26 @@ final class LogSafety
     public const MAX_RESPONSE_STRING_BYTES = 256;
 
     /**
+     * The control/format character class in code-point semantics: C0, DEL,
+     * the C1 8-bit controls (U+0080-U+009F — CSI/OSC arrive as LEGAL UTF-8,
+     * where the historical byte-only C0 strip let them through), and every
+     * Unicode format character (\p{Cf}: soft hyphen, zero-width joiners,
+     * bidi isolates, BOM — invisible in display, forging visually identical
+     * strings). The /u flag means this pattern only runs on well-formed
+     * UTF-8: {@see self::scrubbed()} normalizes first, and
+     * {@see self::containsControlOrFormatCharacter()} carries a byte-mode
+     * C0/DEL leg so a control character can never hide behind malformed
+     * bytes. Shared by the scrub below and the wire-boundary rejection in
+     * LastfmApi::normalizeSessionField (phlix-lastfm-026) — one helper, one
+     * character class.
+     */
+    private const CONTROL_AND_FORMAT_PATTERN = '/[\x{00}-\x{1F}\x{7F}-\x{9F}\p{Cf}]/u';
+
+    /**
      * A response-sourced string (envelope message, ignore reason) made safe
-     * for outcomes and log context: ASCII control characters (incl. CR/LF and
-     * DEL) are replaced with a space, invalid UTF-8 is dropped, and the text
-     * is capped on a character boundary with a truncation marker.
+     * for outcomes and log context: C0, DEL, C1 and Unicode format (\p{Cf})
+     * characters are replaced with a space, invalid UTF-8 is dropped, and
+     * the text is capped on a character boundary with a truncation marker.
      *
      * @throws \InvalidArgumentException when `$maxBytes` is not positive.
      */
@@ -88,10 +104,16 @@ final class LogSafety
             );
         }
 
-        $clean = preg_replace('/[\x00-\x1F\x7F]/', ' ', $raw) ?? '';
+        // Normalize before scrubbing (the reverse of the old order, with the
+        // same outcome: C0 bytes are valid single-byte UTF-8 so they survive
+        // normalization to meet the replacement, and mb's byte-drops never
+        // create one): the widened class is code-point based and cannot
+        // match inside a malformed sequence.
+        $clean = $raw;
         if (preg_match('//u', $clean) !== 1) {
             $clean = mb_convert_encoding($clean, 'UTF-8', 'UTF-8');
         }
+        $clean = preg_replace(self::CONTROL_AND_FORMAT_PATTERN, ' ', $clean) ?? '';
         if (strlen($clean) <= $maxBytes) {
             return $clean;
         }
@@ -102,5 +124,26 @@ final class LogSafety
         }
 
         return $kept . '... [truncated from ' . strlen($clean) . ' bytes]';
+    }
+
+    /**
+     * Whether the value carries any control or format character the class
+     * above exists to defuse: C0, DEL, the C1 8-bit controls, or a Unicode
+     * format character.
+     *
+     * Malformed UTF-8 safe: the C0/DEL leg matches in byte semantics — a
+     * byte below 0x20 or 0x7F is always its own code point in UTF-8 and can
+     * never be a continuation byte — so a control character cannot hide
+     * behind surrounding invalid bytes; the code-point leg simply does not
+     * match malformed input (preg returns false), which is honest: a lone
+     * 0xFF is neither a control nor a format character.
+     */
+    public static function containsControlOrFormatCharacter(string $value): bool
+    {
+        if (preg_match('/[\x00-\x1F\x7F]/', $value) === 1) {
+            return true;
+        }
+
+        return preg_match(self::CONTROL_AND_FORMAT_PATTERN, $value) === 1;
     }
 }
