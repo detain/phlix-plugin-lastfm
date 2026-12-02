@@ -201,16 +201,27 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * Build a DEFERRED, idempotent schema-ensure hook.
      *
      * The returned closure is handed to the {@see LastfmScrobbler}, which
-     * invokes it (guarded, at most once) on the FIRST playback event it
-     * processes — NOT at boot/enable. This is the boot-safety split:
-     * `onEnable()` must do zero I/O, so migrations can no longer run there.
+     * invokes it (guarded until it succeeds once) on the FIRST playback
+     * event it processes — NOT at boot/enable. This is the boot-safety
+     * split: `onEnable()` must do zero I/O, so migrations can no longer
+     * run there.
      *
      * When invoked, the closure resolves a {@see LastfmMigrationRunner}
      * from the container and calls {@see LastfmMigrationRunner::run()}. The
-     * migration itself is `CREATE TABLE IF NOT EXISTS`, so it is safe to
-     * call repeatedly (idempotent) and safe under the concurrent workers
-     * that each ensure on their own first event. If the runner is not
-     * registered (e.g. test environments) the hook is a silent no-op.
+     * migration itself is `CREATE TABLE IF NOT EXISTS` behind a SHOW TABLES
+     * pre-check, so it is safe to call repeatedly (idempotent) and safe
+     * under the concurrent workers that each ensure on their own first
+     * event. If the runner is not registered (e.g. test environments) the
+     * hook is a silent no-op — that is the "schema managed elsewhere"
+     * verdict, so it counts as ensured.
+     *
+     * Failure posture (LFM-13): a runner/container throw is logged for
+     * context and RE-THROWN. Swallowing it here would let the scrobbler
+     * mark the schema ensured after a failed run — every later DB access
+     * would then hit the missing table with the one-shot guard already
+     * pinned. Re-throwing keeps the guard unset so the next playback event
+     * retries; the throw is contained by the scrobbler's handler boundary,
+     * so the worst case is one dropped event plus its warning line.
      *
      * @return callable(): void
      */
@@ -226,12 +237,14 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
                 /** @var LastfmMigrationRunner $runner */
                 $runner = $container->get(LastfmMigrationRunner::class);
                 $runner->run();
-                $logger->debug('Last.fm migrations completed (deferred, first-use)');
             } catch (\Throwable $e) {
-                $logger->warning('Last.fm migration runner threw', [
-                    'error' => LogSafety::boundedMessage($e),
-                ]);
+                $logger->warning(
+                    'Last.fm migration runner failed — schema ensure stays pending for the next event',
+                    ['error' => LogSafety::boundedMessage($e)]
+                );
+                throw $e;
             }
+            $logger->debug('Last.fm migrations completed (deferred, first-use)');
         };
     }
 

@@ -779,9 +779,87 @@ final class LastfmScrobblerTest extends TestCase
 
     /**
      * @param callable(string): ?array{title: string, artist: string, album: ?string, duration_seconds: ?int} $resolveTrack
+     * @param (callable(): void)|null $ensurer Deferred schema-ensure hook (LFM-13 tests).
      */
-    private function buildScrobbler(callable $resolveTrack, ?\Psr\Log\LoggerInterface $logger = null): LastfmScrobbler
+    private function buildScrobbler(
+        callable $resolveTrack,
+        ?\Psr\Log\LoggerInterface $logger = null,
+        ?callable $ensurer = null,
+    ): LastfmScrobbler {
+        return new LastfmScrobbler($this->api, $this->sessions, $resolveTrack, $logger, $ensurer);
+    }
+
+    /**
+     * LFM-13: the one-shot guard is set only after the ensure hook SUCCEEDS.
+     * A runner that throws must leave the flag false so the next playback
+     * event retries — and once a retry succeeds, the guard pins and later
+     * events stop calling the hook.
+     */
+    public function testThrowingSchemaEnsurerKeepsFlagPendingAndRetriesOnNextEvent(): void
     {
-        return new LastfmScrobbler($this->api, $this->sessions, $resolveTrack, $logger);
+        $this->sessions->method('findByUserId')->willReturn(null);
+
+        $calls = 0;
+        $ensurer = function () use (&$calls): void {
+            $calls++;
+            if ($calls === 1) {
+                throw new \RuntimeException('migration runner exploded: MySQL server has gone away');
+            }
+        };
+
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        $scrobbler = $this->buildScrobbler(
+            static fn (string $_id) => null,
+            $this->warningCollector($warnings),
+            $ensurer,
+        );
+
+        $flag = new \ReflectionProperty(LastfmScrobbler::class, 'schemaEnsured');
+
+        // Event 1: the hook throws; the handler boundary contains it into
+        // one warning line, and the guard must STILL be false.
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('sess', 'u1', 'media-1', 'device', 0));
+        self::assertSame(1, $calls, 'first event triggers the deferred ensure');
+        self::assertFalse($flag->getValue($scrobbler), 'a failed ensure must not mark the schema ensured');
+        self::assertCount(1, $warnings);
+        self::assertSame('Last.fm playback hook failed', $warnings[0]['message']);
+        self::assertStringContainsString('gone away', (string) $warnings[0]['context']['error']);
+
+        // Event 2: the retry succeeds (closure no longer throws) → the
+        // guard pins, and the rest of the handler runs normally.
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('sess', 'u1', 'media-1', 'device', 0));
+        self::assertSame(2, $calls, 'a later event retries the ensure after a failure');
+        self::assertTrue($flag->getValue($scrobbler), 'a successful ensure marks the guard');
+
+        // Event 3+: the guard holds — the hook is never called again.
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('sess', 'u1', 'media-1', 'device', 0));
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+        self::assertSame(2, $calls, 'after success the hook runs at most once per instance');
+        self::assertCount(1, $warnings, 'the retried event must not add another warning');
+    }
+
+    /**
+     * LFM-13 twin pin: a successful first ensure never re-runs, and the
+     * null-hook posture (schema managed elsewhere) marks ensured on the
+     * spot without calling anything.
+     */
+    public function testSuccessfulSchemaEnsurerRunsExactlyOnce(): void
+    {
+        $this->sessions->method('findByUserId')->willReturn(null);
+        $calls = 0;
+        $scrobbler = $this->buildScrobbler(
+            static fn (string $_id) => null,
+            null,
+            function () use (&$calls): void {
+                $calls++;
+            },
+        );
+
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('sess', 'u1', 'media-1', 'device', 0));
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+
+        self::assertSame(1, $calls, 'the (idempotent) migration fires only on the first event');
+        self::assertTrue((new \ReflectionProperty(LastfmScrobbler::class, 'schemaEnsured'))->getValue($scrobbler));
     }
 }

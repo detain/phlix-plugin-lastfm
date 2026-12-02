@@ -144,7 +144,7 @@ class LastfmScrobbler
      */
     private $ensureSchema;
 
-    /** One-shot guard so the deferred schema-ensure runs at most once. */
+    /** One-shot guard: the deferred schema-ensure runs again only until it succeeds once. */
     private bool $schemaEnsured = false;
 
     /**
@@ -171,23 +171,31 @@ class LastfmScrobbler
     }
 
     /**
-     * Run the deferred schema-ensure hook exactly once, on first use.
+     * Run the deferred schema-ensure hook once, on first SUCCESS.
      *
      * Called at the top of each event handler BEFORE any DB access. The
      * one-shot guard ({@see self::$schemaEnsured}) makes repeated calls a
      * no-op, so a busy worker triggers the (idempotent) migration only on
      * the first playback event it processes — never at boot, never per
      * event.
+     *
+     * The guard is set only after the hook returns: a hook that throws
+     * (e.g. the migration runner hitting a dead connection) leaves the
+     * flag false, so the NEXT event retries the ensure instead of
+     * permanently pinning an un-migrated schema. The throw itself is
+     * contained by the handler boundary ({@see self::onPlaybackStarted()}
+     * / {@see self::onPlaybackStopped()}) — one failed event is dropped
+     * with a warning, never a crash, and never a silent "ensured" lie.
      */
     private function ensureSchema(): void
     {
         if ($this->schemaEnsured) {
             return;
         }
-        $this->schemaEnsured = true;
         if ($this->ensureSchema !== null) {
             ($this->ensureSchema)();
         }
+        $this->schemaEnsured = true;
     }
 
     /**
