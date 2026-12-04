@@ -77,8 +77,11 @@ use Psr\Log\NullLogger;
  * {@see self::BREAKER_COOLDOWN_SECONDS}; the gate touches no queue entry
  * and marks no pair, so everything in flight simply waits for the window.
  *
- * Drain budget law (021): every stop event's drain runs under TWIN budgets
- * — at most {@see self::MAX_DRAIN_PER_EVENT} dispatches and at most
+ * Drain budget law (021, tightened by 004): the replay portion of a stop
+ * event runs only AFTER the session gate (an unconnected user's stop pays
+ * for nobody else's retries) and under TWIN budgets — at most
+ * {@see self::MAX_DRAIN_PER_EVENT} dispatch (the count budget is ONE per
+ * event, so a single dispatch is the whole replay share) and at most
  * {@see self::MAX_DRAIN_SECONDS} of monotonic time, whichever bound is hit
  * first. Once the window is spent the drain admits nothing further:
  * in-process jobs stay queued with their attempts untouched and durable
@@ -88,6 +91,27 @@ use Psr\Log\NullLogger;
  * because per-item `ignored` verdicts break the one-outcome-per-job retry
  * and backoff state machine built in S-03, whose durable queue also removes
  * the pressure that motivated batching.
+ *
+ * Request-path economy law (004/022/033): the stop handler pays the
+ * cheapest verdict FIRST — the pair dedupe rides on the in-process marker
+ * maps or the durable claim row and runs before any session lookup or
+ * track resolution, so a repeat stop for a decided (or still-outstanding)
+ * pair returns on a single state check instead of ~4 DB round-trips
+ * (033). The session read is memoized NEGATIVELY for
+ * {@see self::NEGATIVE_SESSION_CACHE_SECONDS} (022): an unconnected user
+ * costs at most one SELECT per window, and a mid-window "connect" flip
+ * self-heals on the next event after expiry — a purge deletes through the
+ * same door and clears the entry immediately. Positive results are never
+ * cached (a rotated key must stay visible to the rotation-race guard,
+ * which reads raw by law). Track metadata resolves through a bounded LRU
+ * memo shared by the start and stop paths (022). Honest cost of hoisting
+ * the verdict: a same-pair repeat stop now returns BEFORE the gated
+ * replay, deferring other users' queued submissions to the next event
+ * that passes the dedupe — accepted deliberately: 033's cheap early
+ * return outranks one event's replay share, and the durable queue (S-03)
+ * keeps nothing waiting on this path. The remaining off-request-path
+ * leg — fire-and-forget dispatch so no verdict is awaited on the request
+ * at all — continues in S-lastfm-04b.
  *
  * @package Phlix\Plugins\Scrobbler\Lastfm
  * @since 1.1.0
@@ -165,25 +189,29 @@ class LastfmScrobbler
     public const MAX_SCROBBLE_ATTEMPTS = 3;
 
     /**
-     * Replay COUNT budget per stop event — keeps one event from blocking the
-     * worker. Paired with the {@see self::MAX_DRAIN_SECONDS} time budget
-     * (021): one event drains at most this many dispatches AND no longer than
-     * the window — whichever bound is hit first ends the drain.
+     * Replay COUNT budget per stop event. Tightened to ONE under 004: the
+     * drain now runs after the session gate and serves at most a single
+     * queued submission per event, so no stop request ever pays for a
+     * batch of other users' retries. Paired with the
+     * {@see self::MAX_DRAIN_SECONDS} time budget (021): the window still
+     * bounds that one admission's tail (an in-flight replay that started
+     * inside it completes; later events re-enter under a fresh window).
      */
-    private const MAX_DRAIN_PER_EVENT = 5;
+    private const MAX_DRAIN_PER_EVENT = 1;
 
     /**
      * Total-time budget for the drain portion of ONE stop event, in seconds
      * measured on the monotonic clock ({@see LastfmApi::monotonicSeconds()},
      * the same hrtime seam as queue maturity and the breaker window, so a
      * wall-clock step can neither cut the window short nor stretch it).
-     * The count budget caps how much work an event admits; this caps how
-     * long it may take: during a slow-timeout brownout five sequential
-     * requests (the host HTTP timeout is 10 s each) would otherwise wedge
-     * the resident worker for nearly a minute per stop event. The deadline
-     * gates dispatch ADMISSION only — an in-flight submission is never
-     * abandoned and its verdict still lands — so the absolute worst case
-     * per event is one in-flight request plus this window.
+     * The count budget (004: one admission) caps how much work an event
+     * admits; this caps how long even a single admitted replay chain may
+     * take: during a slow-timeout brownout sequential requests (the host
+     * HTTP timeout is 10 s each) would otherwise wedge the resident worker
+     * per stop event. The deadline gates dispatch ADMISSION only — an
+     * in-flight submission is never abandoned and its verdict still lands —
+     * so the absolute worst case per event is one in-flight request plus
+     * this window.
      */
     public const MAX_DRAIN_SECONDS = 2.0;
 
@@ -198,10 +226,11 @@ class LastfmScrobbler
     /**
      * Consecutive transient scrobble outcomes (live or drained, either
      * queue mode; an accepted or terminal answer resets the streak) that
-     * open the per-process circuit breaker. Sized against the drain
-     * budget: one fully failing stop event trips it, so a brownout costs
-     * each worker at most one attempt burst instead of one per event per
-     * queued job against the shared api_key.
+     * open the per-process circuit breaker. Under the 004 single-admission
+     * drain a brownout costs one wasted attempt per gated stop event, so
+     * the fifth consecutive failure arrives as five gated events (or any
+     * live/drain mix) — while an unprotected drain would spend the whole
+     * queued backlog against the shared api_key on a single event.
      */
     public const BREAKER_FAILURE_THRESHOLD = 5;
 
@@ -221,6 +250,39 @@ class LastfmScrobbler
      * never undercut.
      */
     public const BACKOFF_JITTER_MAX_MULTIPLIER = 1.25;
+
+    /**
+     * How long an OBSERVED-ABSENT session lookup answers from cache (022).
+     * Every playback event used to pay a `findByUserId` SELECT even for
+     * users who never connected; within this window their absence is
+     * answered from memory. The cache is negative-only: positives always
+     * read fresh, so a key rotation stays visible to the rotation-race
+     * guard. A "connect" flip made mid-window therefore self-heals on the
+     * first event after expiry — worst case the
+     * NEGATIVE_SESSION_CACHE_SECONDS window — and any session purge
+     * clears the entry immediately (the invalidation door of 022's NOTE).
+     * Measured on the monotonic clock, the same seam as maturity/breaker.
+     */
+    public const NEGATIVE_SESSION_CACHE_SECONDS = 60.0;
+
+    /**
+     * Ceiling of the negative session cache, LRU-evicted past the cap
+     * (same shape as {@see self::MAX_START_CACHE}): the entry map can only
+     * grow with distinct user ids, so a multi-tenant host stays bounded.
+     */
+    public const MAX_NEGATIVE_SESSION_CACHE = 256;
+
+    /**
+     * Ceiling of the track-metadata memo (022). The host resolver hits
+     * `ItemRepository::findById` — a media_items SELECT plus tag queries —
+     * on EVERY start and stop for the same item; the memo collapses that
+     * to one resolve per item until eviction. Only SUCCESSFUL resolutions
+     * are memoized (an item ingested after a miss must resolve normally),
+     * and a metadata edit becoming visible within one eviction cycle is
+     * accepted — scrobbles dedupe by timestamp, so a stale title costs at
+     * most one cosmetic retry window.
+     */
+    public const MAX_TRACK_CACHE = 128;
 
     /**
      * Pending scrobbles whose live attempt hit a TRANSIENT failure.
@@ -263,6 +325,29 @@ class LastfmScrobbler
      * scripted API callback — the pacing-test law, never wall time.
      */
     private float $drainDeadlineAt = 0.0;
+
+    /**
+     * Users whose session read returned null inside the negative-cache
+     * window (022): `user_id` => monotonic instant
+     * ({@see LastfmApi::monotonicSeconds()}) until which the absence is
+     * served from memory. LRU: a re-null re-inserts at the young end,
+     * eviction past {@see self::MAX_NEGATIVE_SESSION_CACHE} drops the
+     * absence; any non-null read and any purge delete drop the entry.
+     * Pure-seam tests fake the clock by re-stamping this property.
+     *
+     * @var array<string, float>
+     */
+    private array $negativeSessionsUntil = [];
+
+    /**
+     * Track metadata memo (022): `mediaItemId` => the resolver's successful
+     * row, LRU-touched on every hit, capped at {@see self::MAX_TRACK_CACHE}
+     * (eviction drops the least-recently-used item). Null resolutions are
+     * NOT memoized — a later-ingested item must resolve normally.
+     *
+     * @var array<string, array{title: string|null, artist: string|null, album: ?string, duration_seconds: ?int}>
+     */
+    private array $trackMemo = [];
 
     private LoggerInterface $logger;
 
@@ -357,6 +442,79 @@ class LastfmScrobbler
     }
 
     /**
+     * Pure-seam negative-cache law (022): an absence observed until
+     * `$expiresAt` still answers at any instant strictly BEFORE it, and
+     * stops answering AT the expiry instant — the connected-user flip
+     * self-heals inside the documented window, never past it.
+     */
+    private static function negativeSessionCached(?float $expiresAt, float $now): bool
+    {
+        return $expiresAt !== null && $now < $expiresAt;
+    }
+
+    /**
+     * Session read for the event paths (022): the raw
+     * {@see LastfmSessionRepository::findByUserId()} behind a negative-only
+     * memo. A null answer is remembered for
+     * {@see self::NEGATIVE_SESSION_CACHE_SECONDS} so unconnected users cost
+     * at most one SELECT per window (both the now-playing path and the
+     * stop handler's eligibility gate ride on it — the drain and the live
+     * submission hang off the same gate); a non-null answer is returned
+     * UNcached and also drops any stale negative entry, which is how a
+     * mid-window "connect" flips back to live reads after at most the TTL.
+     * Purges clear the entry directly (see {@see self::$negativeSessionsUntil}).
+     *
+     * @return array{user_id: string, session_key: string, connected_at: string}|null
+     */
+    private function sessionFor(string $userId): ?array
+    {
+        $now = LastfmApi::monotonicSeconds();
+        if (self::negativeSessionCached($this->negativeSessionsUntil[$userId] ?? null, $now)) {
+            return null;
+        }
+
+        $session = $this->sessions->findByUserId($userId);
+        unset($this->negativeSessionsUntil[$userId]);
+        if ($session === null) {
+            $this->negativeSessionsUntil[$userId] = $now + self::NEGATIVE_SESSION_CACHE_SECONDS;
+            while (count($this->negativeSessionsUntil) > self::MAX_NEGATIVE_SESSION_CACHE) {
+                array_shift($this->negativeSessionsUntil);
+            }
+        }
+        return $session;
+    }
+
+    /**
+     * Track metadata through the bounded LRU memo (022): the host resolver
+     * runs `ItemRepository::findById` — one media_items SELECT plus tag
+     * queries — and both playback events ask per pair; the memo collapses
+     * repeated lookups of the same item to one resolve. Misses cache
+     * nothing (a not-yet-ingested item must resolve when it arrives);
+     * hits re-insert at the young end so eviction drops the
+     * least-recently-played row.
+     *
+     * @return array{title: string|null, artist: string|null, album: ?string, duration_seconds: ?int}|null
+     */
+    private function lookupTrack(string $mediaItemId): ?array
+    {
+        if (array_key_exists($mediaItemId, $this->trackMemo)) {
+            $row = $this->trackMemo[$mediaItemId];
+            unset($this->trackMemo[$mediaItemId]);
+            $this->trackMemo[$mediaItemId] = $row;
+            return $row;
+        }
+
+        $track = ($this->resolveTrack)($mediaItemId);
+        if ($track !== null) {
+            $this->trackMemo[$mediaItemId] = $track;
+            while (count($this->trackMemo) > self::MAX_TRACK_CACHE) {
+                array_shift($this->trackMemo);
+            }
+        }
+        return $track;
+    }
+
+    /**
      * Handle `phlix.playback.started` — sends Now Playing if the user has
      * a Last.fm session.
      *
@@ -405,11 +563,11 @@ class LastfmScrobbler
                 ]);
             }
         }
-        $session = $this->sessions->findByUserId($event->userId);
+        $session = $this->sessionFor($event->userId);
         if ($session === null) {
             return;
         }
-        $track = ($this->resolveTrack)($event->mediaItemId);
+        $track = $this->lookupTrack($event->mediaItemId);
         if ($track === null) {
             return;
         }
@@ -538,34 +696,17 @@ class LastfmScrobbler
             return;
         }
         $this->ensureSchema();
-        // Replay due transients first — the queue rides on real stop
-        // events, so no timer/worker is needed (scrobbles carry explicit
-        // timestamps; Last.fm dedups, late arrival is spec-legal).
-        if ($this->state === null) {
-            $this->drainRetryQueue();
-        } else {
-            $this->drainDurableClaims();
-        }
-        $session = $this->sessions->findByUserId($event->userId);
-        if ($session === null) {
-            return;
-        }
 
-        $track = ($this->resolveTrack)($event->mediaItemId);
-        if ($track === null) {
-            return;
-        }
-        $title = is_string($track['title'] ?? null) ? $track['title'] : null;
-        $artist = is_string($track['artist'] ?? null) ? $track['artist'] : null;
-        if ($title === null || $artist === null) {
-            return;
-        }
-
-        $duration = is_int($track['duration_seconds'] ?? null) ? $track['duration_seconds'] : null;
-        $album = is_string($track['album'] ?? null) ? $track['album'] : null;
-        // Listened time, not playhead position: subtract where this session
-        // started. An unknown start (never recorded here, nowhere durable)
-        // refuses rather than crediting the raw playhead.
+        // Hoisted verdict (033): the pair dedupe rides ONLY on the state
+        // this check itself needs — the durable claim row or the in-process
+        // marker maps — and runs before the session SELECT and the track
+        // resolver. A repeat stop for a decided (or still-outstanding) pair
+        // therefore returns on one cheap check instead of paying ~4 DB
+        // round-trips for a submission that can never happen. Honest cost:
+        // such a repeat stop also returns BEFORE the replay leg below,
+        // deferring other users' queued submissions to the next event that
+        // passes the dedupe — accepted because the durable queue (S-03)
+        // keeps nothing waiting on this path.
         $pairKey = $event->sessionId . '|' . $event->mediaItemId;
         $store = $this->state;
 
@@ -609,6 +750,45 @@ class LastfmScrobbler
                 return;
             }
         }
+
+        // Session eligibility gate, memoized negative (022): an unconnected
+        // user's stop answers from the cache after the first miss inside
+        // the window, and pays for NOTHING on a miss — no replay leg, no
+        // live dispatch, no track resolve.
+        $session = $this->sessionFor($event->userId);
+        if ($session === null) {
+            return;
+        }
+
+        // Replay due transients AFTER the eligibility gate (004: one user's
+        // stop must never serve another user's retries on the request path
+        // before we even know this user can scrobble). The queue still rides
+        // on real stop events — no timer/worker is needed (scrobbles carry
+        // explicit timestamps; Last.fm dedups, late arrival is spec-legal) —
+        // but each event admits at most MAX_DRAIN_PER_EVENT replay under the
+        // twin count + total-time budgets. A degraded store ($store === null
+        // from the claim read above) runs this event's in-process law only.
+        if ($store === null) {
+            $this->drainRetryQueue();
+        } else {
+            $this->drainDurableClaims();
+        }
+
+        $track = $this->lookupTrack($event->mediaItemId);
+        if ($track === null) {
+            return;
+        }
+        $title = is_string($track['title'] ?? null) ? $track['title'] : null;
+        $artist = is_string($track['artist'] ?? null) ? $track['artist'] : null;
+        if ($title === null || $artist === null) {
+            return;
+        }
+
+        $duration = is_int($track['duration_seconds'] ?? null) ? $track['duration_seconds'] : null;
+        $album = is_string($track['album'] ?? null) ? $track['album'] : null;
+        // Listened time, not playhead position: subtract where this session
+        // started. An unknown start (never recorded here, nowhere durable)
+        // refuses rather than crediting the raw playhead.
 
         $startTicks = 0;
         $startKnown = false;
@@ -1312,6 +1492,9 @@ class LastfmScrobbler
             if ($staleSnapshotKey !== null) {
                 $stored = null;
                 try {
+                    // RAW read on purpose: the rotation-race guard must see
+                    // the live row, never a cached answer — this call site
+                    // bypasses sessionFor() and stays cache-bypassing by law.
                     $stored = $this->sessions->findByUserId($userId);
                 } catch (\Throwable) {
                     $stored = null;
@@ -1321,6 +1504,10 @@ class LastfmScrobbler
                 }
             }
             $this->sessions->delete($userId, $staleSnapshotKey);
+            // 022 invalidation door: a purge deletes the session, so any
+            // remembered absence for this user must die with it — the next
+            // event re-reads and sees the (post-reconnect) truth at once.
+            unset($this->negativeSessionsUntil[$userId]);
             $this->dropQueuedForUser($userId);
             $this->logger->warning('Last.fm session cleared — the API rejected the stored session key; reconnect required', [
                 'user_id'    => $userId,

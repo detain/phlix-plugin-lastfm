@@ -187,6 +187,15 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * Returns an empty array when the plugin failed to enable, ensuring
      * the loader subscribes nothing.
      *
+     * Request-path posture (004): the host dispatches these synchronously
+     * inside the playback request. A stop event therefore performs no
+     * session SELECT or track resolve for a pair with an already-decided
+     * verdict, and its replay leg runs only after the session gate admits
+     * the event's own user — admitting at most one queued submission under
+     * the count + total-time drain windows. The remainder of the finding —
+     * dispatching off the request entirely so no verdict is awaited here —
+     * continues in S-lastfm-04b.
+     *
      * @return array<class-string, callable>
      */
     public function subscribedEvents(): array

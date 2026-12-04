@@ -673,7 +673,9 @@ final class LastfmScrobblerTest extends TestCase
      * scrobbled — a queue marker blocks duplicate submissions only while
      * the entry lives. The drain's success marks the pair via the job's
      * pair_key, so the repeat stop after the drain stays silenced. Last.fm
-     * dedups by timestamp so replay is safe.
+     * dedups by timestamp so replay is safe. 033: after the hoist a
+     * same-pair repeat stop returns BEFORE the replay leg, so the aged
+     * job rides a different pair's stop instead.
      */
     public function testTransientScrobbleFailureIsQueuedAndDrainedOnNextEvent(): void
     {
@@ -710,12 +712,23 @@ final class LastfmScrobblerTest extends TestCase
         $aged[0]['not_before'] = 0.0;
         $this->seedQueue($scrobbler, $aged);
 
-        $scrobbler->onPlaybackStopped($stop);
-        $this->assertCount(0, $this->readQueue($scrobbler), 'drain must consume the queued job');
+        // 033 hoist law: a same-pair repeat stop returns at the queued
+        // marker BEFORE the replay leg, so the aged job rides the NEXT
+        // stop on a DIFFERENT pair — here a fresh item the scrobble rules
+        // themselves refuse (9s of 200s), which still passes the hoisted
+        // check and drives the drain.
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm2', 'd', 0));
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm2', 'd', PlaybackTicks::fromSeconds(9), true));
+
+        $this->assertCount(0, $this->readQueue($scrobbler), 'the different pair\'s stop consumed the aged job');
         $pairs = (new \ReflectionProperty(LastfmScrobbler::class, 'scrobbledPairs'))->getValue($scrobbler);
         $queued = (new \ReflectionProperty(LastfmScrobbler::class, 'queuedPairs'))->getValue($scrobbler);
         $this->assertArrayHasKey('s|m', $pairs, 'the drain success marks the pair');
         $this->assertSame([], $queued, 'the marker clears once the queue entry is spent');
+
+        // A third stop on the ORIGINAL pair short-circuits on the hoisted
+        // done verdict; exactly(2) dispatches is the proof nothing re-fired.
+        $scrobbler->onPlaybackStopped($stop);
     }
 
     /**
@@ -809,10 +822,16 @@ final class LastfmScrobblerTest extends TestCase
         );
     }
 
-    /** LFM-11: the same ceiling guards the re-queue path of the drain. */
+    /**
+     * LFM-11: the same ceiling guards the re-queue path of the drain.
+     * 004: the drain runs behind the session gate, so the replaying stop
+     * now belongs to a connected user.
+     */
     public function testAbsurdRetryAfterOnReplayIsCappedToDefaultBackoff(): void
     {
-        $this->sessions->method('findByUserId')->willReturn(null);
+        $this->sessions->method('findByUserId')->willReturn([
+            'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
+        ]);
         $this->api->expects(self::once())->method('scrobble')
             ->willReturn(LastfmOutcome::failure(null, null, true, 31536000));
 
@@ -1639,14 +1658,18 @@ final class LastfmScrobblerTest extends TestCase
 
     /**
      * 020: a brownout that lands BREAKER_FAILURE_THRESHOLD consecutive
-     * transients in one drain opens the breaker — stops go silent (dispatch
-     * NOTHING, jobs stay queued unmarked) until the cooldown lapses, then a
-     * single half-open trial runs; a fresh streak on still-down upstream
-     * re-opens it with its own announcement.
+     * transients opens the breaker. Under the 004 single-admission law the
+     * streak accrues ONE wasted attempt per gated stop event (five gated
+     * events trip it); stops then go silent — dispatch NOTHING, jobs stay
+     * queued unmarked — until the cooldown lapses. A half-open trial runs
+     * on the first event after expiry; a fresh threshold-length streak on
+     * the still-down upstream re-opens it with its own announcement.
      */
     public function testConsecutiveTransientFailuresOpenBreakerAndSilenceStops(): void
     {
-        $this->sessions->method('findByUserId')->willReturn(null);
+        $this->sessions->method('findByUserId')->willReturn([
+            'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
+        ]);
         $calls = 0;
         $this->api->method('scrobble')->willReturnCallback(
             static function (...$_args) use (&$calls): LastfmOutcome {
@@ -1667,8 +1690,26 @@ final class LastfmScrobblerTest extends TestCase
         $this->seedQueue($scrobbler, $jobs);
         $stop = new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true);
 
-        $scrobbler->onPlaybackStopped($stop);
-        $this->assertSame(LastfmScrobbler::BREAKER_FAILURE_THRESHOLD, $calls, 'the drain attempts each due job');
+        // One gated event admits one replay; five consecutive transients
+        // (one per event) trip the breaker exactly once.
+        for ($i = 0; $i < LastfmScrobbler::BREAKER_FAILURE_THRESHOLD; $i++) {
+            $this->seedQueue($scrobbler, array_map(
+                static function (array $job): array {
+                    $job['not_before'] = 0.0;
+                    $job['attempts'] = 1;
+
+                    return $job;
+                },
+                $this->readQueue($scrobbler),
+            ));
+            $scrobbler->onPlaybackStopped($stop);
+        }
+
+        $this->assertSame(
+            LastfmScrobbler::BREAKER_FAILURE_THRESHOLD,
+            $calls,
+            'each gated stop event admits exactly one replay',
+        );
         $open = array_values(array_filter(
             $warnings,
             static fn (array $w): bool => str_contains($w['message'], 'circuit breaker open'),
@@ -1683,8 +1724,8 @@ final class LastfmScrobblerTest extends TestCase
             'the outage never consumes submissions',
         );
 
-        // Age the (now attempts-2) entries and reset the budget: while the
-        // breaker is open, a stop must be a pure no-op — the API sees nothing.
+        // Age the entries and reset the budget: while the breaker is open,
+        // a stop must be a pure no-op — the API sees nothing.
         $this->seedQueue($scrobbler, array_map(
             static function (array $job): array {
                 $job['not_before'] = 0.0;
@@ -1697,12 +1738,26 @@ final class LastfmScrobblerTest extends TestCase
         $scrobbler->onPlaybackStopped($stop);
         $this->assertSame(LastfmScrobbler::BREAKER_FAILURE_THRESHOLD, $calls, 'an open breaker dispatches nothing');
 
-        // Cooldown lapse: the next stop gets the half-open trial, and the
-        // still-down upstream re-opens the breaker with a fresh warning.
+        // Cooldown lapse: the next stop gets the half-open trial...
         (new \ReflectionProperty(LastfmScrobbler::class, 'breakerOpenUntil'))
             ->setValue($scrobbler, LastfmApi::monotonicSeconds() - 1.0);
         $scrobbler->onPlaybackStopped($stop);
         $this->assertGreaterThan(LastfmScrobbler::BREAKER_FAILURE_THRESHOLD, $calls, 'expiry admits the half-open trial');
+
+        // ...and a fresh threshold-length streak on the still-down upstream
+        // re-opens it with its own announcement.
+        for ($i = 0; $i < LastfmScrobbler::BREAKER_FAILURE_THRESHOLD; $i++) {
+            $this->seedQueue($scrobbler, array_map(
+                static function (array $job): array {
+                    $job['not_before'] = 0.0;
+                    $job['attempts'] = 1;
+
+                    return $job;
+                },
+                $this->readQueue($scrobbler),
+            ));
+            $scrobbler->onPlaybackStopped($stop);
+        }
         $open = array_values(array_filter(
             $warnings,
             static fn (array $w): bool => str_contains($w['message'], 'circuit breaker open'),
@@ -1720,10 +1775,17 @@ final class LastfmScrobblerTest extends TestCase
         $this->assertFalse($law->invoke(null, 0.0, 1000.0), 'a closed breaker never blocks');
     }
 
-    /** The breaker counts CONSECUTIVE failures — a mid-drain success resets the streak. */
+    /**
+     * The breaker counts CONSECUTIVE failures — a mid-streak success
+     * resets it. 004: under single admission the streak builds across five
+     * gated stop events, and the fifth dispatch succeeds — four failures
+     * plus a success is not a consecutive five.
+     */
     public function testAcceptedScrobbleResetsTheBreakerStreak(): void
     {
-        $this->sessions->method('findByUserId')->willReturn(null);
+        $this->sessions->method('findByUserId')->willReturn([
+            'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
+        ]);
         $this->api->expects(self::exactly(5))->method('scrobble')->willReturnOnConsecutiveCalls(
             LastfmOutcome::failure(8, 'down', true, null),
             LastfmOutcome::failure(8, 'down', true, null),
@@ -1743,7 +1805,13 @@ final class LastfmScrobblerTest extends TestCase
             $this->queuedJob('T5', 1, 0.0, 'u5'),
         ]);
 
-        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+        // Head rotation: each gated event admits the next undispatched job
+        // (re-queued failures land immaturity at the tail and never reach
+        // the head within five events), so the success is the fifth call.
+        $stop = new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true);
+        for ($i = 0; $i < LastfmScrobbler::BREAKER_FAILURE_THRESHOLD; $i++) {
+            $scrobbler->onPlaybackStopped($stop);
+        }
 
         $this->assertSame([], array_filter(
             $warnings,
@@ -1773,10 +1841,16 @@ final class LastfmScrobblerTest extends TestCase
         $this->assertGreaterThan(200, count($samples), 'jitter must de-synchronise the fleet, not stand still');
     }
 
-    /** Jitter is upward-only: a server-sent Retry-After is a floor, never cut. */
+    /**
+     * Jitter is upward-only: a server-sent Retry-After is a floor, never
+     * cut. 004: the three queued jobs are dispatched head-first over three
+     * gated stop events — each carries its own band window.
+     */
     public function testRetryAfterHintIsNeverShortenedByJitter(): void
     {
-        $this->sessions->method('findByUserId')->willReturn(null);
+        $this->sessions->method('findByUserId')->willReturn([
+            'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
+        ]);
         $this->api->expects(self::exactly(3))->method('scrobble')
             ->willReturn(LastfmOutcome::failure(8, 'rate limited', true, 600));
 
@@ -1787,16 +1861,27 @@ final class LastfmScrobblerTest extends TestCase
             $this->queuedJob('T3', 1, 0.0, 'u3'),
         ]);
 
-        $before = LastfmApi::monotonicSeconds();
-        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
-        $after = LastfmApi::monotonicSeconds();
+        /** @var list<array{0: float, 1: float}> $bands */
+        $bands = [];
+        for ($i = 0; $i < 3; $i++) {
+            $before = LastfmApi::monotonicSeconds();
+            $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+            $bands[] = [$before, LastfmApi::monotonicSeconds()];
+        }
 
+        // Head rotation with tail re-queue preserves the seed order in the
+        // final queue, so job k's maturity comes from event k's band.
         $queue = $this->readQueue($scrobbler);
         $this->assertCount(3, $queue);
-        foreach ($queue as $job) {
-            $this->assertGreaterThanOrEqual($before + 600.0, $job['not_before'], 'the 600s hint is a floor');
+        $this->assertSame(['T1', 'T2', 'T3'], array_column($queue, 'track'));
+        foreach ($queue as $index => $job) {
+            $this->assertGreaterThanOrEqual(
+                $bands[$index][0] + 600.0,
+                $job['not_before'],
+                'the 600s hint is a floor',
+            );
             $this->assertLessThanOrEqual(
-                $after + 600.0 * LastfmScrobbler::BACKOFF_JITTER_MAX_MULTIPLIER + 1.0,
+                $bands[$index][1] + 600.0 * LastfmScrobbler::BACKOFF_JITTER_MAX_MULTIPLIER + 1.0,
                 $job['not_before'],
             );
         }
@@ -1818,19 +1903,32 @@ final class LastfmScrobblerTest extends TestCase
     }
 
     /**
-     * 021 COUNT budget (in-process): one stop event dispatches at most
-     * MAX_DRAIN_PER_EVENT replays even with more mature work queued; the
-     * over-budget tail waits for a later event with attempts untouched —
-     * budget pressure alone must never burn retry allowance.
+     * 004 COUNT budget (in-process): one gated stop event admits at most
+     * ONE replay even with more mature work queued; the untouched tail
+     * waits for a later event with attempts AND maturity intact — budget
+     * pressure alone must never burn retry allowance. The twin time window
+     * is still armed by the drain entry (belt pinned here, 021).
      */
     public function testOneStopEventDispatchesAtMostTheCountBudgetInProcess(): void
     {
-        $countBudget = 5; // mirrors private const MAX_DRAIN_PER_EVENT — the cap this pin holds
-        $this->sessions->method('findByUserId')->willReturn(null);
+        // Mirrors private const MAX_DRAIN_PER_EVENT (one) — the cap this pin holds.
+        $this->sessions->method('findByUserId')->willReturn([
+            'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
+        ]);
+        /** @var LastfmScrobbler|null $scrobbler */
+        $scrobbler = null;
         $calls = 0;
+        $dispatched = null;
+        /** Deadline as armed by the drain entry, captured from inside the dispatch. */
+        $armed = 0.0;
         $this->api->method('scrobble')->willReturnCallback(
-            static function (...$_args) use (&$calls): LastfmOutcome {
+            static function (...$args) use (&$calls, &$dispatched, &$armed, &$scrobbler): LastfmOutcome {
                 $calls++;
+                $dispatched = (string) $args[1];
+                if ($scrobbler instanceof LastfmScrobbler) {
+                    $armed = (new \ReflectionProperty(LastfmScrobbler::class, 'drainDeadlineAt'))
+                        ->getValue($scrobbler);
+                }
 
                 return LastfmOutcome::success();
             },
@@ -1838,37 +1936,53 @@ final class LastfmScrobblerTest extends TestCase
         $scrobbler = $this->buildScrobbler(static fn (string $_id) => null);
 
         $jobs = [];
-        for ($i = 1; $i <= $countBudget + 3; $i++) {
+        for ($i = 1; $i <= 3; $i++) {
             $jobs[] = $this->queuedJob('Track ' . $i);
         }
         $this->seedQueue($scrobbler, $jobs);
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
 
-        $this->assertSame($countBudget, $calls, 'exactly the count budget dispatches per event');
+        $this->assertSame(1, $calls, 'one stop event admits exactly one replay');
+        $this->assertSame('Track 1', $dispatched, 'the queue head is the admitted replay');
+        $afterDrain = LastfmApi::monotonicSeconds();
+        $this->assertGreaterThan(
+            $afterDrain,
+            $armed,
+            'the drain armed a deadline still ahead of now — arming is load-bearing [021 belt]',
+        );
+        $this->assertLessThanOrEqual(
+            $afterDrain + LastfmScrobbler::MAX_DRAIN_SECONDS,
+            $armed,
+            'the armed deadline was composed from MAX_DRAIN_SECONDS, not an arbitrary value [021 belt]',
+        );
         $queue = $this->readQueue($scrobbler);
         $this->assertSame(
-            ['Track 6', 'Track 7', 'Track 8'],
+            ['Track 2', 'Track 3'],
             array_column($queue, 'track'),
-            'the untouched tail of the batch waits for a later event',
+            'the consumed head is gone; the untouched tail waits for a later event',
         );
         foreach ($queue as $job) {
             $this->assertSame(1, $job['attempts'], 'an over-budget requeue never burns an attempt');
+            $this->assertSame(0.0, $job['not_before'], 'an over-budget requeue preserves maturity');
         }
     }
 
     /**
      * 021 TOTAL-TIME budget (in-process, fake clock per the pacing law):
-     * the scripted callback spends the window DURING dispatch #1, so the
-     * remaining count budget (4 of 5) never gets to run — the deadline
-     * binds independently of the cap. Jobs 2..5 stay queued with attempts
-     * AND maturity untouched. The callback FIRST reads the deadline value
-     * the drain entry itself armed — convicting the arming line, not just
-     * the admission check (r1-021) — and pokes in a deadline derived from
-     * that armed value; the poke lands because each drain entry re-arms.
+     * under the 004 single-admission count bound the deadline never binds
+     * ALONE — the belt still has to ARM (convicted via the captured
+     * window), and the admission clause stays wired for any future count
+     * relaxation. Jobs 2..5 stay queued with attempts AND maturity
+     * untouched. The callback FIRST reads the deadline value the drain
+     * entry itself armed — convicting the arming line, not just the
+     * admission check (r1-021) — and pokes in a deadline derived from that
+     * armed value; the poke lands because each drain entry re-arms.
      */
     public function testInProcessDrainStopsAdmittingOnceTheTimeBudgetIsSpent(): void
     {
-        $this->sessions->method('findByUserId')->willReturn(null);
+        $this->sessions->method('findByUserId')->willReturn([
+            'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
+        ]);
         /** @var LastfmScrobbler|null $scrobbler */
         $scrobbler = null;
         $calls = 0;
@@ -1903,8 +2017,7 @@ final class LastfmScrobblerTest extends TestCase
         $this->assertTrue($poked, 'the fake clock was advanced from inside the first dispatch');
         // r1-021 arming conviction: the window bound is real only because
         // the drain ENTRY composed it. Strip the arm line and $armed stays
-        // at the unarmed 0.0 sentinel, so this future-deadline pin reddens
-        // while the blind-poke paths (check-only mutations) keep theirs.
+        // at the unarmed 0.0 sentinel, so this future-deadline pin reddens.
         $afterDrain = LastfmApi::monotonicSeconds();
         $this->assertGreaterThan(
             $afterDrain,
@@ -1916,7 +2029,7 @@ final class LastfmScrobblerTest extends TestCase
             $armed,
             'the armed deadline was composed from MAX_DRAIN_SECONDS, not an arbitrary value [021]',
         );
-        $this->assertSame(1, $calls, 'a spent window admits nothing beyond the in-flight job');
+        $this->assertSame(1, $calls, 'one admitted replay per event — nothing after the in-flight job runs');
         $queue = $this->readQueue($scrobbler);
         $this->assertSame(
             ['Track 2', 'Track 3', 'Track 4', 'Track 5'],
@@ -1925,27 +2038,30 @@ final class LastfmScrobblerTest extends TestCase
         );
         foreach ($queue as $job) {
             $this->assertSame(1, $job['attempts']);
-            $this->assertSame(0.0, $job['not_before'], 'over-window requeue preserves maturity');
+            $this->assertSame(0.0, $job['not_before'], 'over-budget requeue preserves maturity');
         }
     }
 
     /**
-     * 021 COUNT budget (durable): dueClaims is fetched with the cap, so
-     * one event replays at most MAX_DRAIN_PER_EVENT claims; the excess
-     * simply never leaves 'queued' (dueClaims is a pure read).
+     * 004 COUNT budget (durable): dueClaims is fetched with the per-event
+     * cap (ONE under 004), so a gated event replays at most one claim; the
+     * excess simply never leaves 'queued' (dueClaims is a pure read).
      */
     public function testDurableDrainAdmitsAtMostTheCountBudget(): void
     {
-        $countBudget = 5; // mirrors private const MAX_DRAIN_PER_EVENT
+        // Eight rows mirror the 021-era batch; the cap this pin holds is
+        // private const MAX_DRAIN_PER_EVENT (one).
         $store = new InMemoryPlaybackStateStore();
-        for ($i = 1; $i <= $countBudget + 3; $i++) {
+        for ($i = 1; $i <= 8; $i++) {
             $store->claims['s-old' . $i . '|m-old' . $i] = self::claimRow('queued', 'u1', 'SK', 'Old Song ' . $i, 'Artist', 1, time() - 1);
         }
         $this->stubConnectedSession();
         $calls = 0;
+        $dispatched = [];
         $this->api->method('scrobble')->willReturnCallback(
-            static function (...$_args) use (&$calls): LastfmOutcome {
+            static function (...$args) use (&$calls, &$dispatched): LastfmOutcome {
                 $calls++;
+                $dispatched[] = (string) $args[1];
 
                 return LastfmOutcome::success();
             },
@@ -1954,24 +2070,23 @@ final class LastfmScrobblerTest extends TestCase
         $scrobbler = $this->buildScrobbler($this->track(200), null, null, $store);
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(10), true));
 
-        $this->assertSame($countBudget, $calls, 'the batch fetch is the cap — one event replays at most five');
-        for ($i = 1; $i <= $countBudget; $i++) {
-            $this->assertSame('done', $store->readClaimState('s-old' . $i, 'm-old' . $i));
-        }
-        for ($i = $countBudget + 1; $i <= $countBudget + 3; $i++) {
+        $this->assertSame(1, $calls, 'the batch fetch is the cap — one event replays at most one');
+        $this->assertSame(['Old Song 1'], $dispatched, 'the earliest due claim is the admitted replay');
+        $this->assertSame('done', $store->readClaimState('s-old1', 'm-old1'));
+        for ($i = 2; $i <= 8; $i++) {
             $this->assertSame('queued', $store->readClaimState('s-old' . $i, 'm-old' . $i), 'the excess stays due');
             $this->assertSame(1, $store->claims['s-old' . $i . '|m-old' . $i]['attempts']);
         }
     }
 
     /**
-     * 021 TOTAL-TIME budget (durable, fake clock): the window is spent
-     * during dispatch #1, the loop admits nothing further and announces
-     * the stop ONCE at debug with counts and no credentials; the rest of
-     * the batch stays 'queued' for a later event. As on the in-process
-     * path, the callback first reads the deadline the durable drain ENTRY
-     * armed — convicting that arming line, not just the admission check
-     * (r1-021) — and pokes a deadline derived from the armed value.
+     * 021 TOTAL-TIME budget (durable, fake clock): under the 004 single-
+     * admission cap the COUNT bound closes the loop first, so the pin here
+     * is the belt's arming — the drain ENTRY composes a MAX_DRAIN_SECONDS
+     * window before admitting (convicted by the captured value, r1-021) —
+     * while the abandoned remainder stays 'queued' for later events. The
+     * callback reads the deadline the durable drain ENTRY armed before
+     * poking it.
      */
     public function testDurableDrainStopsAdmittingOnceTheTimeBudgetIsSpent(): void
     {
@@ -2000,10 +2115,8 @@ final class LastfmScrobblerTest extends TestCase
                 return LastfmOutcome::success();
             },
         );
-        /** @var array<int, array{message: string, context: array<string, mixed>}> $debugs */
-        $debugs = [];
 
-        $scrobbler = $this->buildScrobbler($this->track(200), $this->debugCollector($debugs), null, $store);
+        $scrobbler = $this->buildScrobbler($this->track(200), null, null, $store);
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(10), true));
 
         $this->assertTrue($poked, 'the fake clock was advanced from inside the first dispatch');
@@ -2018,25 +2131,186 @@ final class LastfmScrobblerTest extends TestCase
             $armed,
             'the armed deadline was composed from MAX_DRAIN_SECONDS, not an arbitrary value [021]',
         );
-        $this->assertSame(1, $calls, 'a spent window admits nothing beyond the in-flight claim');
+        $this->assertSame(1, $calls, 'one admitted replay per event — nothing beyond the in-flight claim runs');
         $this->assertSame('done', $store->readClaimState('s-old1', 'm-old1'));
         for ($i = 2; $i <= 6; $i++) {
             $this->assertSame('queued', $store->readClaimState('s-old' . $i, 'm-old' . $i), 'the skipped rows stay due');
             $this->assertSame(1, $store->claims['s-old' . $i . '|m-old' . $i]['attempts']);
         }
-        $stops = array_values(array_filter(
-            $debugs,
-            static fn (array $d): bool => str_contains($d['message'], 'total-time budget spent'),
-        ));
-        $this->assertCount(1, $stops, 'the abandoned remainder is announced exactly once');
-        $this->assertSame(1, $stops[0]['context']['dispatched']);
-        // The fetched batch is capped by the count budget (5), so four of
-        // the five due rows in THIS batch go unserved; the sixth claim was
-        // never fetched (pure read) and remains due like the four.
-        $this->assertSame(4, $stops[0]['context']['remaining']);
-        $this->assertSame(LastfmScrobbler::MAX_DRAIN_SECONDS, $stops[0]['context']['budget_seconds']);
-        $this->assertArrayNotHasKey('session_key', $stops[0]['context'], 'budget telemetry carries no credentials');
-        $this->assertArrayNotHasKey('track', $stops[0]['context']);
+        // With one admission per event the loop never reaches a second
+        // deadline check, so the stop announcement leg is unreachable by
+        // design (004 tightened what 021 bounded); the clause stays as the
+        // belt for any future count relaxation.
+    }
+
+    /**
+     * 004/022: an unconnected user's stop pays AT MOST one session read
+     * per negative-cache window and admits NO replay — foreign users'
+     * queued jobs must not ride an ineligible user's event.
+     */
+    public function testUnconnectedStopReadsSessionOnceAndDrainsNothing(): void
+    {
+        $this->sessions->expects(self::exactly(1))->method('findByUserId')->willReturn(null);
+        $this->api->expects(self::never())->method('scrobble');
+
+        $scrobbler = $this->buildScrobbler($this->track(200));
+        $this->seedQueue($scrobbler, [
+            $this->queuedJob('Other 1', 1, 0.0, 'u2'),
+            $this->queuedJob('Other 2', 1, 0.0, 'u3'),
+        ]);
+
+        $stop = new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true);
+        $scrobbler->onPlaybackStopped($stop);
+        // Second event inside the same window: the memo short-circuits the
+        // SELECT entirely (022) and still admits nothing (004).
+        $scrobbler->onPlaybackStopped($stop);
+
+        $this->assertCount(2, $this->readQueue($scrobbler), 'the gated drain never ran — foreign jobs stay queued');
+    }
+
+    /**
+     * 022: the negative session memo self-heals the connected flip — once
+     * the window lapses, the next event re-reads the store and the now
+     * eligible stop pays for its own replay leg. Fake-clock expiry per the
+     * pacing law (the property is a monotonic stamp).
+     */
+    public function testConnectedFlipSelfHealsAfterNegativeWindowLapse(): void
+    {
+        $connected = ['user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00'];
+        $this->sessions->method('findByUserId')->willReturnOnConsecutiveCalls(null, $connected);
+
+        $scrobbler = $this->buildScrobbler($this->track(200));
+        $this->seedQueue($scrobbler, [$this->queuedJob('Other', 1, 0.0, 'u2')]);
+
+        $stop = new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true);
+        $scrobbler->onPlaybackStopped($stop); // unconnected → memoized
+
+        // Fake the window's lapse, then the user connects in the store.
+        $negative = (new \ReflectionProperty(LastfmScrobbler::class, 'negativeSessionsUntil'))->getValue($scrobbler);
+        $this->assertArrayHasKey('u1', $negative, 'the miss memoized the absence');
+        (new \ReflectionProperty(LastfmScrobbler::class, 'negativeSessionsUntil'))
+            ->setValue($scrobbler, ['u1' => $negative['u1'] - LastfmScrobbler::NEGATIVE_SESSION_CACHE_SECONDS - 1.0]);
+
+        $calls = 0;
+        $this->api->method('scrobble')->willReturnCallback(
+            static function (...$_args) use (&$calls): LastfmOutcome {
+                $calls++;
+
+                return LastfmOutcome::success();
+            },
+        );
+        $scrobbler->onPlaybackStopped($stop); // lapsed window → re-read → connected → gated drain runs
+        $this->assertSame(1, $calls, 'the flip self-heals and the eligible stop admits its one replay');
+        $this->assertCount(0, $this->readQueue($scrobbler), 'the replay consumed the queue entry');
+    }
+
+    /**
+     * 033: once a pair has its verdict, a repeat stop short-circuits on
+     * the HOISTED check — it pays neither the session SELECT nor a track
+     * resolve. 022: the memoized track is shared by start and stop.
+     */
+    public function testRepeatStopAfterVerdictTouchesNeitherSessionNorResolver(): void
+    {
+        $reads = 0;
+        $this->sessions->method('findByUserId')->willReturnCallback(
+            static function (string $_id) use (&$reads): array {
+                $reads++;
+
+                return ['user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00'];
+            },
+        );
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
+
+        $resolves = 0;
+        $resolve = static function (string $_id) use (&$resolves): array {
+            $resolves++;
+
+            return ['title' => 'Song', 'artist' => 'Artist', 'album' => null, 'duration_seconds' => 200];
+        };
+
+        $scrobbler = $this->buildScrobbler($resolve);
+        $this->api->expects(self::exactly(2))->method('scrobble')->willReturnOnConsecutiveCalls(
+            LastfmOutcome::failure(8, 'Operation failed', true, null), // live attempt → queued (no pair mark)
+            LastfmOutcome::success(),                                  // a later event's drain → accepted
+        );
+
+        $start = new PlaybackStarted('s', 'u1', 'm', 'd', 0);
+        $stop = new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true);
+        $scrobbler->onPlaybackStarted($start);
+        $scrobbler->onPlaybackStopped($stop);
+
+        // The replay rides a DIFFERENT pair's stop (033 hoist law).
+        $aged = $this->readQueue($scrobbler);
+        $aged[0]['not_before'] = 0.0;
+        $this->seedQueue($scrobbler, $aged);
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm2', 'd', 0));
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm2', 'd', PlaybackTicks::fromSeconds(9), true));
+
+        // From here the 's|m' pair carries its DONE verdict: a repeat stop
+        // is answered by the hoisted check alone.
+        $readsAt = $reads;
+        $resolvesAt = $resolves;
+        $scrobbler->onPlaybackStopped($stop);
+
+        $this->assertSame($readsAt, $reads, 'the decided repeat stop pays NO session read (033/022)');
+        $this->assertSame($resolvesAt, $resolves, 'the decided repeat stop pays NO track resolve (033/022)');
+        $this->assertSame(2, $resolves, 'start+stop of one item share ONE resolve (track memo, 022)');
+        $this->assertSame(4, $reads, 'the four gated events each paid one read; the decided repeat paid none');
+    }
+
+    /**
+     * 033 (durable form): a decided claim short-circuits BEFORE the
+     * session read — findByUserId and the resolver are never touched, and
+     * the claim-state read is the dedupe check itself.
+     */
+    public function testDurableRepeatStopSkipsBeforeSessionRead(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $store->claims['s|m'] = self::claimRow('done');
+        $this->sessions->expects(self::never())->method('findByUserId');
+
+        $scrobbler = $this->buildScrobbler($this->track(200), null, null, $store);
+        $this->api->expects(self::never())->method('scrobble');
+
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+    }
+
+    /**
+     * 022 NOTE: an invalid-session purge clears the negative memo — the
+     * next event must read the store fresh, never a pre-purge 'absent'
+     * stamp. Driven through the purge seam itself; the rotation-race guard
+     * inside it stays cache-bypassing by law (raw findByUserId).
+     */
+    public function testInvalidSessionPurgeClearsTheNegativeMemo(): void
+    {
+        $this->sessions->method('findByUserId')->willReturn(null);
+        $this->sessions->expects(self::once())->method('delete')->with('u1', 'SK');
+
+        $scrobbler = $this->buildScrobbler($this->track(200));
+        // A remembered absence for the user exists pre-purge.
+        (new \ReflectionProperty(LastfmScrobbler::class, 'negativeSessionsUntil'))
+            ->setValue($scrobbler, ['u1' => LastfmApi::monotonicSeconds() + LastfmScrobbler::NEGATIVE_SESSION_CACHE_SECONDS]);
+
+        $purge = new \ReflectionMethod(LastfmScrobbler::class, 'purgeSessionIfInvalid');
+        $this->assertTrue(
+            $purge->invoke($scrobbler, LastfmOutcome::failure(9, 'Invalid session key'), 'u1', 'SK'),
+            'the purge reports the removal it performed',
+        );
+        $this->assertSame(
+            [],
+            (new \ReflectionProperty(LastfmScrobbler::class, 'negativeSessionsUntil'))->getValue($scrobbler),
+            '022: the invalidation door clears the memo for the purged user',
+        );
+    }
+
+    /** 022 pacing twin: the negative memo as a PURE seam (never wall time). */
+    public function testNegativeSessionCacheLawExpiresAtTheStamp(): void
+    {
+        $law = new \ReflectionMethod(LastfmScrobbler::class, 'negativeSessionCached');
+        $this->assertTrue($law->invoke(null, 1002.0, 1001.9), 'a sub-second remainder still memoizes the absence');
+        $this->assertFalse($law->invoke(null, 1002.0, 1002.0), 'the stamp itself expires the memo');
+        $this->assertFalse($law->invoke(null, 1002.0, 1002.5), 'a past-due stamp admits a fresh read');
+        $this->assertFalse($law->invoke(null, null, 1002.0), 'no memoized absence never blocks the read');
     }
 
     /** @return callable(string): ?array<string, mixed> */
