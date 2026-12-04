@@ -7,8 +7,35 @@
     <testsuites>
         <testsuite name="Unit">
             <directory>tests</directory>
+            <!--
+                S-lastfm-12: every existing test lives under tests/Unit, so
+                this exclude is lossless — it only stops the new real-MySQL
+                files from being discovered twice (once through tests/, once
+                through the Integration suite below).
+            -->
+            <exclude>tests/Integration</exclude>
+        </testsuite>
+        <!--
+            S-lastfm-12 (finding phlix-lastfm-012): real-MySQL execution of
+            the final migration set, the S-11 named binds and the row-alias
+            upsert. The suite guards itself estate-style: no server listening
+            -> honest skip naming host:port (the plugin CI checkout, which
+            runs the bare default invocation with no MySQL service, takes
+            this road); reachable-but-unusable -> loud red, never a skip.
+        -->
+        <testsuite name="Integration">
+            <directory>tests/Integration</directory>
         </testsuite>
     </testsuites>
+    <!-- Committed DB_* defaults mirror the phlix-server integration block
+         (estate venue idiom); the suite creates only its own
+         phlix_exec_l12_* scratch databases and drops them after. -->
+    <php>
+        <env name="DB_HOST" value="127.0.0.1"/>
+        <env name="DB_PORT" value="3306"/>
+        <env name="DB_USER" value="root"/>
+        <env name="DB_PASSWORD" value="root"/>
+    </php>
     <source>
         <include>
             <directory>src</directory>
