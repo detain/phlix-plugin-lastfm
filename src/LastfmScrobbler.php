@@ -77,6 +77,18 @@ use Psr\Log\NullLogger;
  * {@see self::BREAKER_COOLDOWN_SECONDS}; the gate touches no queue entry
  * and marks no pair, so everything in flight simply waits for the window.
  *
+ * Drain budget law (021): every stop event's drain runs under TWIN budgets
+ * — at most {@see self::MAX_DRAIN_PER_EVENT} dispatches and at most
+ * {@see self::MAX_DRAIN_SECONDS} of monotonic time, whichever bound is hit
+ * first. Once the window is spent the drain admits nothing further:
+ * in-process jobs stay queued with their attempts untouched and durable
+ * rows simply remain due for a later event. A slow-failing upstream can
+ * therefore never wedge the event worker beyond one in-flight request plus
+ * the window; a batch-POST drain (the finding's literal ask) was rejected
+ * because per-item `ignored` verdicts break the one-outcome-per-job retry
+ * and backoff state machine built in S-03, whose durable queue also removes
+ * the pressure that motivated batching.
+ *
  * @package Phlix\Plugins\Scrobbler\Lastfm
  * @since 1.1.0
  */
@@ -152,8 +164,28 @@ class LastfmScrobbler
      */
     public const MAX_SCROBBLE_ATTEMPTS = 3;
 
-    /** Replay budget per stop event — keeps one event from blocking the worker. */
+    /**
+     * Replay COUNT budget per stop event — keeps one event from blocking the
+     * worker. Paired with the {@see self::MAX_DRAIN_SECONDS} time budget
+     * (021): one event drains at most this many dispatches AND no longer than
+     * the window — whichever bound is hit first ends the drain.
+     */
     private const MAX_DRAIN_PER_EVENT = 5;
+
+    /**
+     * Total-time budget for the drain portion of ONE stop event, in seconds
+     * measured on the monotonic clock ({@see LastfmApi::monotonicSeconds()},
+     * the same hrtime seam as queue maturity and the breaker window, so a
+     * wall-clock step can neither cut the window short nor stretch it).
+     * The count budget caps how much work an event admits; this caps how
+     * long it may take: during a slow-timeout brownout five sequential
+     * requests (the host HTTP timeout is 10 s each) would otherwise wedge
+     * the resident worker for nearly a minute per stop event. The deadline
+     * gates dispatch ADMISSION only — an in-flight submission is never
+     * abandoned and its verdict still lands — so the absolute worst case
+     * per event is one in-flight request plus this window.
+     */
+    public const MAX_DRAIN_SECONDS = 2.0;
 
     /**
      * Floor applied to EVERY re-queue — including the first one (020) —
@@ -220,6 +252,17 @@ class LastfmScrobbler
      * early nor freeze it shut.
      */
     private float $breakerOpenUntil = 0.0;
+
+    /**
+     * Monotonic instant ({@see LastfmApi::monotonicSeconds()}) at which the
+     * CURRENT stop event's drain has spent its total-time budget (021).
+     * Re-armed at each drain entry and read before every dispatch; the 0.0
+     * value is an unarmed sentinel (structurally never reached mid-drain).
+     * Pure-seam tests observe the deadline with fake clock values and the
+     * loop integration fakes it by re-stamping this property from within the
+     * scripted API callback — the pacing-test law, never wall time.
+     */
+    private float $drainDeadlineAt = 0.0;
 
     private LoggerInterface $logger;
 
@@ -869,6 +912,17 @@ class LastfmScrobbler
     }
 
     /**
+     * Pure total-time deadline seam (021), pacing-test twin of
+     * {@see self::breakerBlocks()}: the drain window is spent once the
+     * monotonic now REACHES the armed deadline instant; a 0.0 value is the
+     * unarmed sentinel and never reads as spent.
+     */
+    private static function drainDeadlineReached(float $deadlineAt, float $now): bool
+    {
+        return $deadlineAt > 0.0 && $now >= $deadlineAt;
+    }
+
+    /**
      * Feed one typed scrobble verdict into the breaker (020): a transient
      * failure extends the streak, anything the API ANSWERED with (accepted
      * or terminal, including a dead session) proves the endpoint is alive
@@ -906,9 +960,12 @@ class LastfmScrobbler
     /**
      * Replay due entries of the transient retry queue (in-process mode).
      *
-     * Budgeted ({@see self::MAX_DRAIN_PER_EVENT} per event) so a long
+     * Budgeted on twin budgets per event (021): at most
+     * {@see self::MAX_DRAIN_PER_EVENT} dispatches AND at most
+     * {@see self::MAX_DRAIN_SECONDS} of monotonic time, so a long or SLOW
      * outage cannot turn one stop event into a blocking burst; immature
-     * jobs (Retry-After not elapsed) stay put. Runs inside the
+     * jobs (Retry-After not elapsed) and any work past either bound stay
+     * queued untouched. Runs inside the
      * `Throwable` containment boundary of the stop handler.
      */
     private function drainRetryQueue(): void
@@ -919,6 +976,7 @@ class LastfmScrobbler
         $pending = $this->scrobbleRetryQueue;
         $this->scrobbleRetryQueue = [];
         $budget = self::MAX_DRAIN_PER_EVENT;
+        $this->drainDeadlineAt = LastfmApi::monotonicSeconds() + self::MAX_DRAIN_SECONDS;
         $now = LastfmApi::monotonicSeconds();
         // Users whose session was purged by an EARLIER job in this swapped-out
         // batch (phlix-lastfm-014): dropQueuedForUser only sees the live
@@ -940,7 +998,13 @@ class LastfmScrobbler
                 ]);
                 continue;
             }
-            if ($budget <= 0 || $job['not_before'] > $now) {
+            if (
+                $budget <= 0
+                || self::drainDeadlineReached($this->drainDeadlineAt, LastfmApi::monotonicSeconds())
+                || $job['not_before'] > $now
+            ) {
+                // Over either budget (or not yet mature): the job waits for
+                // a later event with attempts and maturity untouched.
                 $this->scrobbleRetryQueue[] = $job;
                 continue;
             }
@@ -1005,6 +1069,10 @@ class LastfmScrobbler
      * Replay due claims from the durable queue (store mode).
      *
      * Rows survive worker death and restarts — any worker drains them.
+     * Twin budgets per event (021): the batch is capped at
+     * {@see self::MAX_DRAIN_PER_EVENT} due claims and the loop admits no
+     * dispatch once the {@see self::MAX_DRAIN_SECONDS} window is spent —
+     * the rest of the batch simply stays due.
      * Attempt semantics mirror {@see self::drainRetryQueue()}; the submit
      * tuple (session-key snapshot, timestamp) persisted at queueing time
      * makes the replay Last.fm-dedup-identical. A throw anywhere leaves
@@ -1018,19 +1086,31 @@ class LastfmScrobbler
             return;
         }
         try {
+            $this->drainDeadlineAt = LastfmApi::monotonicSeconds() + self::MAX_DRAIN_SECONDS;
             $due = $store->dueClaims(self::MAX_DRAIN_PER_EVENT);
             // Same mid-batch law as the in-process drain (phlix-lastfm-014):
             // once a user's session is purged, their remaining due claims
             // this batch are doomed — skip dispatch, the purge already
             // wiped the user's claims via deleteClaimsForUser.
             $purgedDuringDrain = [];
-            foreach ($due as $job) {
+            foreach ($due as $index => $job) {
                 if (isset($purgedDuringDrain[$job['user_id']])) {
                     $this->logger->debug('Last.fm durable claim skipped: session purged mid-drain', [
                         'user_id'       => $job['user_id'],
                         'media_item_id' => $job['media_item_id'],
                     ]);
                     continue;
+                }
+                if (self::drainDeadlineReached($this->drainDeadlineAt, LastfmApi::monotonicSeconds())) {
+                    // Window spent: the rest of the batch is NOT lost —
+                    // dueClaims is a pure read, so every skipped row stays
+                    // 'queued' and a later stop event re-fetches it.
+                    $this->logger->debug('Last.fm durable claim drain stopped: total-time budget spent', [
+                        'dispatched'     => $index,
+                        'remaining'      => count($due) - $index,
+                        'budget_seconds' => self::MAX_DRAIN_SECONDS,
+                    ]);
+                    break;
                 }
                 $outcome = $this->api->scrobble(
                     $job['session_key'],

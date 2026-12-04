@@ -1802,6 +1802,203 @@ final class LastfmScrobblerTest extends TestCase
         }
     }
 
+    /**
+     * 021 pacing twin of the breaker-window law: the total-time drain
+     * deadline as a PURE seam — the window is spent when the monotonic
+     * now REACHES the armed instant; the 0.0 sentinel never reads as
+     * spent (never wall time).
+     */
+    public function testDrainDeadlineLawIsSpentOnReachingTheArmedInstant(): void
+    {
+        $law = new \ReflectionMethod(LastfmScrobbler::class, 'drainDeadlineReached');
+        $this->assertTrue($law->invoke(null, 1002.0, 1002.0), 'the armed instant itself spends the window');
+        $this->assertTrue($law->invoke(null, 1002.0, 1002.5), 'a past-due now spends the window');
+        $this->assertFalse($law->invoke(null, 1002.0, 1001.9), 'a sub-second remainder still admits');
+        $this->assertFalse($law->invoke(null, 0.0, 1002.0), 'the unarmed sentinel never stops the drain');
+    }
+
+    /**
+     * 021 COUNT budget (in-process): one stop event dispatches at most
+     * MAX_DRAIN_PER_EVENT replays even with more mature work queued; the
+     * over-budget tail waits for a later event with attempts untouched —
+     * budget pressure alone must never burn retry allowance.
+     */
+    public function testOneStopEventDispatchesAtMostTheCountBudgetInProcess(): void
+    {
+        $countBudget = 5; // mirrors private const MAX_DRAIN_PER_EVENT — the cap this pin holds
+        $this->sessions->method('findByUserId')->willReturn(null);
+        $calls = 0;
+        $this->api->method('scrobble')->willReturnCallback(
+            static function (...$_args) use (&$calls): LastfmOutcome {
+                $calls++;
+
+                return LastfmOutcome::success();
+            },
+        );
+        $scrobbler = $this->buildScrobbler(static fn (string $_id) => null);
+
+        $jobs = [];
+        for ($i = 1; $i <= $countBudget + 3; $i++) {
+            $jobs[] = $this->queuedJob('Track ' . $i);
+        }
+        $this->seedQueue($scrobbler, $jobs);
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+
+        $this->assertSame($countBudget, $calls, 'exactly the count budget dispatches per event');
+        $queue = $this->readQueue($scrobbler);
+        $this->assertSame(
+            ['Track 6', 'Track 7', 'Track 8'],
+            array_column($queue, 'track'),
+            'the untouched tail of the batch waits for a later event',
+        );
+        foreach ($queue as $job) {
+            $this->assertSame(1, $job['attempts'], 'an over-budget requeue never burns an attempt');
+        }
+    }
+
+    /**
+     * 021 TOTAL-TIME budget (in-process, fake clock per the pacing law):
+     * the scripted callback spends the window DURING dispatch #1, so the
+     * remaining count budget (4 of 5) never gets to run — the deadline
+     * binds independently of the cap. Jobs 2..5 stay queued with attempts
+     * AND maturity untouched; the poke lands from inside the callback
+     * because each drain entry re-arms the deadline.
+     */
+    public function testInProcessDrainStopsAdmittingOnceTheTimeBudgetIsSpent(): void
+    {
+        $this->sessions->method('findByUserId')->willReturn(null);
+        /** @var LastfmScrobbler|null $scrobbler */
+        $scrobbler = null;
+        $calls = 0;
+        $poked = false;
+        $this->api->method('scrobble')->willReturnCallback(
+            static function (...$_args) use (&$calls, &$poked, &$scrobbler): LastfmOutcome {
+                $calls++;
+                if (!$poked && $scrobbler instanceof LastfmScrobbler) {
+                    $poked = true;
+                    (new \ReflectionProperty(LastfmScrobbler::class, 'drainDeadlineAt'))
+                        ->setValue($scrobbler, LastfmApi::monotonicSeconds() - 1.0);
+                }
+
+                return LastfmOutcome::success();
+            },
+        );
+        $scrobbler = $this->buildScrobbler(static fn (string $_id) => null);
+
+        $this->seedQueue($scrobbler, [
+            $this->queuedJob('Track 1'),
+            $this->queuedJob('Track 2'),
+            $this->queuedJob('Track 3'),
+            $this->queuedJob('Track 4'),
+            $this->queuedJob('Track 5'),
+        ]);
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+
+        $this->assertTrue($poked, 'the fake clock was advanced from inside the first dispatch');
+        $this->assertSame(1, $calls, 'a spent window admits nothing beyond the in-flight job');
+        $queue = $this->readQueue($scrobbler);
+        $this->assertSame(
+            ['Track 2', 'Track 3', 'Track 4', 'Track 5'],
+            array_column($queue, 'track'),
+            'everything after the in-flight job requeues untouched',
+        );
+        foreach ($queue as $job) {
+            $this->assertSame(1, $job['attempts']);
+            $this->assertSame(0.0, $job['not_before'], 'over-window requeue preserves maturity');
+        }
+    }
+
+    /**
+     * 021 COUNT budget (durable): dueClaims is fetched with the cap, so
+     * one event replays at most MAX_DRAIN_PER_EVENT claims; the excess
+     * simply never leaves 'queued' (dueClaims is a pure read).
+     */
+    public function testDurableDrainAdmitsAtMostTheCountBudget(): void
+    {
+        $countBudget = 5; // mirrors private const MAX_DRAIN_PER_EVENT
+        $store = new InMemoryPlaybackStateStore();
+        for ($i = 1; $i <= $countBudget + 3; $i++) {
+            $store->claims['s-old' . $i . '|m-old' . $i] = self::claimRow('queued', 'u1', 'SK', 'Old Song ' . $i, 'Artist', 1, time() - 1);
+        }
+        $this->stubConnectedSession();
+        $calls = 0;
+        $this->api->method('scrobble')->willReturnCallback(
+            static function (...$_args) use (&$calls): LastfmOutcome {
+                $calls++;
+
+                return LastfmOutcome::success();
+            },
+        );
+
+        $scrobbler = $this->buildScrobbler($this->track(200), null, null, $store);
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(10), true));
+
+        $this->assertSame($countBudget, $calls, 'the batch fetch is the cap — one event replays at most five');
+        for ($i = 1; $i <= $countBudget; $i++) {
+            $this->assertSame('done', $store->readClaimState('s-old' . $i, 'm-old' . $i));
+        }
+        for ($i = $countBudget + 1; $i <= $countBudget + 3; $i++) {
+            $this->assertSame('queued', $store->readClaimState('s-old' . $i, 'm-old' . $i), 'the excess stays due');
+            $this->assertSame(1, $store->claims['s-old' . $i . '|m-old' . $i]['attempts']);
+        }
+    }
+
+    /**
+     * 021 TOTAL-TIME budget (durable, fake clock): the window is spent
+     * during dispatch #1, the loop admits nothing further and announces
+     * the stop ONCE at debug with counts and no credentials; the rest of
+     * the batch stays 'queued' for a later event.
+     */
+    public function testDurableDrainStopsAdmittingOnceTheTimeBudgetIsSpent(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        for ($i = 1; $i <= 6; $i++) {
+            $store->claims['s-old' . $i . '|m-old' . $i] = self::claimRow('queued', 'u1', 'SK', 'Old Song ' . $i, 'Artist', 1, time() - 1);
+        }
+        $this->stubConnectedSession();
+        /** @var LastfmScrobbler|null $scrobbler */
+        $scrobbler = null;
+        $calls = 0;
+        $poked = false;
+        $this->api->method('scrobble')->willReturnCallback(
+            static function (...$_args) use (&$calls, &$poked, &$scrobbler): LastfmOutcome {
+                $calls++;
+                if (!$poked && $scrobbler instanceof LastfmScrobbler) {
+                    $poked = true;
+                    (new \ReflectionProperty(LastfmScrobbler::class, 'drainDeadlineAt'))
+                        ->setValue($scrobbler, LastfmApi::monotonicSeconds() - 1.0);
+                }
+
+                return LastfmOutcome::success();
+            },
+        );
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $debugs */
+        $debugs = [];
+
+        $scrobbler = $this->buildScrobbler($this->track(200), $this->debugCollector($debugs), null, $store);
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(10), true));
+
+        $this->assertSame(1, $calls, 'a spent window admits nothing beyond the in-flight claim');
+        $this->assertSame('done', $store->readClaimState('s-old1', 'm-old1'));
+        for ($i = 2; $i <= 6; $i++) {
+            $this->assertSame('queued', $store->readClaimState('s-old' . $i, 'm-old' . $i), 'the skipped rows stay due');
+            $this->assertSame(1, $store->claims['s-old' . $i . '|m-old' . $i]['attempts']);
+        }
+        $stops = array_values(array_filter(
+            $debugs,
+            static fn (array $d): bool => str_contains($d['message'], 'total-time budget spent'),
+        ));
+        $this->assertCount(1, $stops, 'the abandoned remainder is announced exactly once');
+        $this->assertSame(1, $stops[0]['context']['dispatched']);
+        // The fetched batch is capped by the count budget (5), so four of
+        // the five due rows in THIS batch go unserved; the sixth claim was
+        // never fetched (pure read) and remains due like the four.
+        $this->assertSame(4, $stops[0]['context']['remaining']);
+        $this->assertSame(LastfmScrobbler::MAX_DRAIN_SECONDS, $stops[0]['context']['budget_seconds']);
+        $this->assertArrayNotHasKey('session_key', $stops[0]['context'], 'budget telemetry carries no credentials');
+        $this->assertArrayNotHasKey('track', $stops[0]['context']);
+    }
+
     /** @return callable(string): ?array<string, mixed> */
     private function track(int $duration): callable
     {
