@@ -36,6 +36,12 @@
         <env name="DB_USER" value="root"/>
         <env name="DB_PASSWORD" value="root"/>
     </php>
+    <!-- phlix-lastfm-040 (S-lastfm-23): this <source> census is the exact
+         denominator of the CI coverage floor. The "Enforce coverage floor"
+         step in .github/workflows/test.yml reads the cobertura line-rate
+         reported through the coverage block below, so changes here move the
+         floor: extend this census deliberately and raise COVERAGE_FLOOR in
+         the workflow in the same change. -->
     <source>
         <include>
             <directory>src</directory>

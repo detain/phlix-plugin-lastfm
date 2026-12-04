@@ -28,6 +28,56 @@ jobs:
       - name: Run PHPUnit
         run: vendor/bin/phpunit --colors=always
 
+      # phlix-lastfm-040 (S-lastfm-23) - ENFORCE THE COVERAGE FLOOR.
+      #
+      # Every leg above can stay green while src/ drifts unexercised: a
+      # deleted test, a mis-aimed cover attribute, or a path orphaned by a
+      # refactor all read as success on their own surfaces. This step turns
+      # the coverage number into a load-bearing contract. The floor is a
+      # guard, not a chase target: add tests when this goes red, never
+      # lower the number.
+      #
+      # Floor derivation (measured, not invented) at tip
+      # 83a60d618b00042b6b827e9f6030211c74b364ee, pcov on, swoole absent,
+      # no MySQL - the Integration suite takes its honest skip road in
+      # every CI shape. Two clean-tree venue readings:
+      #   plugin-only checkout (what CI actually runs: the migration-parity
+      #     and host-twin legs skip there exactly as here): 922/1265 =
+      #     line-rate 0.72885
+      #   estate host checkout present (../phlix-server): 921/1261 =
+      #     line-rate 0.73037
+      # FLOOR = MEASURED - 0.01 = 0.72 (rounded down) clears both. The
+      # matrix runs this step on 8.3 and 8.4 alike; both legs share src/
+      # and tests byte-for-byte, so one floor governs both.
+      #
+      # Sibling legs stay in their lanes: the phpunit-swoole job runs
+      # different arms (phlix-lastfm-009) and must not alter what this
+      # floors, and the composer-audit job below keeps its slice-from-
+      # `composer-audit:`-to-EOF guard law - this step sits outside it.
+      # coverage.xml is a transient tool artifact: generated, read here,
+      # gitignored (.gitignore:2); nothing commits it.
+      - name: Enforce coverage floor
+        env:
+          COVERAGE_FLOOR: '0.72'
+        run: |
+          set -euo pipefail
+          if [ ! -f coverage.xml ]; then
+            echo "::error::coverage.xml missing - floor unmeasurable (pcov + cobertura report required)"
+            exit 1
+          fi
+          rate="$(sed -n 's#.*<coverage[^>]*line-rate="\([0-9.]*\)".*#\1#p' coverage.xml | head -n1)"
+          if [ -z "$rate" ]; then
+            echo "::error::no line-rate on coverage root - refusing to pass on an unmeasurable premise"
+            exit 1
+          fi
+          echo "line coverage ${rate} (floor ${COVERAGE_FLOOR})"
+          if awk -v r="$rate" -v f="$COVERAGE_FLOOR" 'BEGIN { exit (r+0 < f+0) }'; then
+            echo "coverage floor holds: ${rate} >= ${COVERAGE_FLOOR}"
+          else
+            echo "::error::coverage ${rate} below floor ${COVERAGE_FLOOR} (phlix-lastfm-040) - restore tests, do not lower the floor"
+            exit 1
+          fi
+
       # phpunit.xml declares <report><cobertura outputFile="coverage.xml"/>, and
       # setup-php provides pcov above, so ./coverage.xml is written by the run
       # itself - no extra --coverage flag is needed.
