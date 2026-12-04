@@ -1861,8 +1861,10 @@ final class LastfmScrobblerTest extends TestCase
      * the scripted callback spends the window DURING dispatch #1, so the
      * remaining count budget (4 of 5) never gets to run — the deadline
      * binds independently of the cap. Jobs 2..5 stay queued with attempts
-     * AND maturity untouched; the poke lands from inside the callback
-     * because each drain entry re-arms the deadline.
+     * AND maturity untouched. The callback FIRST reads the deadline value
+     * the drain entry itself armed — convicting the arming line, not just
+     * the admission check (r1-021) — and pokes in a deadline derived from
+     * that armed value; the poke lands because each drain entry re-arms.
      */
     public function testInProcessDrainStopsAdmittingOnceTheTimeBudgetIsSpent(): void
     {
@@ -1871,13 +1873,17 @@ final class LastfmScrobblerTest extends TestCase
         $scrobbler = null;
         $calls = 0;
         $poked = false;
+        /** Deadline as armed by the drain entry, captured before the poke. */
+        $armed = 0.0;
         $this->api->method('scrobble')->willReturnCallback(
-            static function (...$_args) use (&$calls, &$poked, &$scrobbler): LastfmOutcome {
+            static function (...$_args) use (&$calls, &$poked, &$armed, &$scrobbler): LastfmOutcome {
                 $calls++;
                 if (!$poked && $scrobbler instanceof LastfmScrobbler) {
                     $poked = true;
+                    $armed = (new \ReflectionProperty(LastfmScrobbler::class, 'drainDeadlineAt'))
+                        ->getValue($scrobbler);
                     (new \ReflectionProperty(LastfmScrobbler::class, 'drainDeadlineAt'))
-                        ->setValue($scrobbler, LastfmApi::monotonicSeconds() - 1.0);
+                        ->setValue($scrobbler, $armed - LastfmScrobbler::MAX_DRAIN_SECONDS - 1.0);
                 }
 
                 return LastfmOutcome::success();
@@ -1895,6 +1901,21 @@ final class LastfmScrobblerTest extends TestCase
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
 
         $this->assertTrue($poked, 'the fake clock was advanced from inside the first dispatch');
+        // r1-021 arming conviction: the window bound is real only because
+        // the drain ENTRY composed it. Strip the arm line and $armed stays
+        // at the unarmed 0.0 sentinel, so this future-deadline pin reddens
+        // while the blind-poke paths (check-only mutations) keep theirs.
+        $afterDrain = LastfmApi::monotonicSeconds();
+        $this->assertGreaterThan(
+            $afterDrain,
+            $armed,
+            'the in-process drain armed a deadline still ahead of now — arming is load-bearing [021]',
+        );
+        $this->assertLessThanOrEqual(
+            $afterDrain + LastfmScrobbler::MAX_DRAIN_SECONDS,
+            $armed,
+            'the armed deadline was composed from MAX_DRAIN_SECONDS, not an arbitrary value [021]',
+        );
         $this->assertSame(1, $calls, 'a spent window admits nothing beyond the in-flight job');
         $queue = $this->readQueue($scrobbler);
         $this->assertSame(
@@ -1947,7 +1968,10 @@ final class LastfmScrobblerTest extends TestCase
      * 021 TOTAL-TIME budget (durable, fake clock): the window is spent
      * during dispatch #1, the loop admits nothing further and announces
      * the stop ONCE at debug with counts and no credentials; the rest of
-     * the batch stays 'queued' for a later event.
+     * the batch stays 'queued' for a later event. As on the in-process
+     * path, the callback first reads the deadline the durable drain ENTRY
+     * armed — convicting that arming line, not just the admission check
+     * (r1-021) — and pokes a deadline derived from the armed value.
      */
     public function testDurableDrainStopsAdmittingOnceTheTimeBudgetIsSpent(): void
     {
@@ -1960,13 +1984,17 @@ final class LastfmScrobblerTest extends TestCase
         $scrobbler = null;
         $calls = 0;
         $poked = false;
+        /** Deadline as armed by the drain entry, captured before the poke. */
+        $armed = 0.0;
         $this->api->method('scrobble')->willReturnCallback(
-            static function (...$_args) use (&$calls, &$poked, &$scrobbler): LastfmOutcome {
+            static function (...$_args) use (&$calls, &$poked, &$armed, &$scrobbler): LastfmOutcome {
                 $calls++;
                 if (!$poked && $scrobbler instanceof LastfmScrobbler) {
                     $poked = true;
+                    $armed = (new \ReflectionProperty(LastfmScrobbler::class, 'drainDeadlineAt'))
+                        ->getValue($scrobbler);
                     (new \ReflectionProperty(LastfmScrobbler::class, 'drainDeadlineAt'))
-                        ->setValue($scrobbler, LastfmApi::monotonicSeconds() - 1.0);
+                        ->setValue($scrobbler, $armed - LastfmScrobbler::MAX_DRAIN_SECONDS - 1.0);
                 }
 
                 return LastfmOutcome::success();
@@ -1978,6 +2006,18 @@ final class LastfmScrobblerTest extends TestCase
         $scrobbler = $this->buildScrobbler($this->track(200), $this->debugCollector($debugs), null, $store);
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(10), true));
 
+        $this->assertTrue($poked, 'the fake clock was advanced from inside the first dispatch');
+        $afterDrain = LastfmApi::monotonicSeconds();
+        $this->assertGreaterThan(
+            $afterDrain,
+            $armed,
+            'the durable drain armed a deadline still ahead of now — arming is load-bearing [021]',
+        );
+        $this->assertLessThanOrEqual(
+            $afterDrain + LastfmScrobbler::MAX_DRAIN_SECONDS,
+            $armed,
+            'the armed deadline was composed from MAX_DRAIN_SECONDS, not an arbitrary value [021]',
+        );
         $this->assertSame(1, $calls, 'a spent window admits nothing beyond the in-flight claim');
         $this->assertSame('done', $store->readClaimState('s-old1', 'm-old1'));
         for ($i = 2; $i <= 6; $i++) {
