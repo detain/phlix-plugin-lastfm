@@ -94,6 +94,28 @@ Row removal is therefore owned by code, not the storage engine:
   `lastfm_sessions` without a live `user_id` — and sweeping such rows is a
   host-side cleanup duty, not something this plugin does to the host's table.
 
+### Session-key at-rest storage (plaintext — disclosed)
+
+`lastfm_sessions.session_key` holds long-lived Last.fm bearer keys, and the
+column stores them **in plaintext** today: the host's live writer inserts
+the key from `auth.getSession` verbatim, and nothing on either side encrypts
+at rest. This is a known gap (finding phlix-lastfm-007), disclosed here
+rather than half-fixed from the plugin side.
+
+Encryption is deliberately follow-the-host: the table is host-owned (host
+migrations 023/089 create it; this plugin's DDL mirrors it under a parity
+guard) and the host's live writer is the only producer of rows, so the
+durable fix is the host adopting an at-rest cipher — a cross-repo decision
+covering key custody and the cipher interface (server-internal classes
+cannot be depended on from a plugin). A column this plugin's read path could
+not decrypt would simply stop scrobbling, which is why there is no
+unilateral plugin encryption. The closure seam is tracked as S-lastfm-18b;
+when it lands, this section is replaced by the encrypted-at-rest posture.
+Until then: anyone with database read access can read these session keys —
+protect the database accordingly, and note that revoking access on the
+Last.fm account page invalidates a leaked key (the plugin's self-heal and
+the host's reconnect paths delete or replace the row).
+
 ## Development
 
 ```bash

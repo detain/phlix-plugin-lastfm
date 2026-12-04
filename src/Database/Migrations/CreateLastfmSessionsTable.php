@@ -42,6 +42,15 @@ use Workerman\MySQL\Connection;
  * closes exactly that gap. Charset/collation are pinned to the host's 089
  * (utf8mb4 / utf8mb4_unicode_ci).
  *
+ * `session_key` stays VARCHAR(64) — the host's 089 shape. A sodium envelope
+ * (the trakt-style 'v1:' mark plus base64 nonce/ciphertext) would not fit
+ * 64 chars for a real key, but widening the column without the host cipher
+ * that fills it is schema for a writer that does not exist: the parity
+ * guard (`tests/Unit/LastfmMigrationsParityTest`) pins this DDL to the
+ * host's live shape, so the ALTER moves WITH the envelope writers as one
+ * coherent change in the S-lastfm-18b seam, never ahead of it (finding
+ * phlix-lastfm-007).
+ *
  * @internal  Called by {@see \Phlix\Plugins\Scrobbler\Lastfm\Database\LastfmMigrationRunner}.
  * @since 1.1.0
  */

@@ -24,6 +24,17 @@ use Workerman\MySQL\Connection;
  * {@see \Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable});
  * the plugin only ever reads `user_id`, `session_key`, and `connected_at`.
  *
+ * At-rest posture (finding phlix-lastfm-007, S-lastfm-18): every row holds
+ * its `session_key` exactly as written — plaintext today, because neither
+ * the host's live writer nor this plugin's mirror encrypts at rest.
+ * At-rest encryption is a follow-the-host seam (S-lastfm-18b): the host
+ * owns the table and the live writer, and the cipher leg the host could
+ * wire is server-internal (trakt's `SodiumTokenCipher` shape) with no
+ * phlix-shared interface yet — a plugin cannot depend on either directly.
+ * This repository performs NO decryption: reads return the stored value
+ * verbatim, so callers must not point it at rows written by a future host
+ * cipher until that seam lands.
+ *
  * @package Phlix\Plugins\Scrobbler\Lastfm
  * @since 1.1.0
  */
@@ -43,6 +54,8 @@ class LastfmSessionRepository
      *
      * @return array{user_id: string, session_key: string, connected_at: string}|null
      *         Session row or null when the user has not connected Last.fm.
+     *         `session_key` is returned verbatim from storage — there is no
+     *         decrypt leg here (see the class docblock's at-rest posture).
      */
     public function findByUserId(string $userId): ?array
     {
@@ -85,6 +98,16 @@ class LastfmSessionRepository
      * live path and has no surviving column in this plugin's DDL.
      * {@see self::delete()} is the plugin-side live write, used by the
      * scrobbler's invalid-session self-heal and disconnect.
+     *
+     * The mirror stores the key in plaintext because that is exactly what
+     * the host writes today (see the class docblock's at-rest posture —
+     * finding phlix-lastfm-007). The host repo already carries an OPTIONAL
+     * at-rest cipher leg (`?TokenCipher`) in its own lastfm repository but
+     * constructs it without a cipher at both call sites, so live rows are
+     * plaintext; and the cipher classes are server-internal. Widening to
+     * ciphertext is the host-led S-lastfm-18b seam (shared cipher interface
+     * or host read API + column ALTER) — no unilateral plugin fix; this
+     * docblock is the honest pointer until that seam closes.
      *
      * Uses the row-alias upsert form (`... AS new`, MySQL 8.0.19+); the
      * `VALUES()` spelling inside `ON DUPLICATE KEY UPDATE` is deprecated
