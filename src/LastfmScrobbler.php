@@ -66,6 +66,17 @@ use Psr\Log\NullLogger;
  * later stop instead of suppressing it forever. A new
  * {@see PlaybackStarted} re-arms the pair either way.
  *
+ * Outage law (020): the first re-queue respects the same backoff floor as
+ * every later one — a 429 that names no Retry-After is never re-tried on
+ * the very next stop event — and every computed delay carries upward-only
+ * jitter within the documented band, so workers recovering from one brown-
+ * out de-synchronise instead of re-arriving on identical boundaries. After
+ * {@see self::BREAKER_FAILURE_THRESHOLD} consecutive transient scrobble
+ * failures a per-process circuit breaker suspends ALL scrobble dispatch
+ * (drain replays and live attempts alike) for
+ * {@see self::BREAKER_COOLDOWN_SECONDS}; the gate touches no queue entry
+ * and marks no pair, so everything in flight simply waits for the window.
+ *
  * @package Phlix\Plugins\Scrobbler\Lastfm
  * @since 1.1.0
  */
@@ -145,11 +156,39 @@ class LastfmScrobbler
     private const MAX_DRAIN_PER_EVENT = 5;
 
     /**
-     * Backoff applied to a re-queued job when the server sent no
-     * Retry-After, and to ANY queued job whose Retry-After exceeds
-     * {@see LastfmApi::MAX_RETRY_AFTER_SECONDS}.
+     * Floor applied to EVERY re-queue — including the first one (020) —
+     * when the server sent no Retry-After, and to any queued job whose
+     * Retry-After exceeds {@see LastfmApi::MAX_RETRY_AFTER_SECONDS}.
+     * Public: the floor is part of the documented dispatch-pace law.
      */
-    private const DEFAULT_RETRY_BACKOFF_SECONDS = 60.0;
+    public const DEFAULT_RETRY_BACKOFF_SECONDS = 60.0;
+
+    /**
+     * Consecutive transient scrobble outcomes (live or drained, either
+     * queue mode; an accepted or terminal answer resets the streak) that
+     * open the per-process circuit breaker. Sized against the drain
+     * budget: one fully failing stop event trips it, so a brownout costs
+     * each worker at most one attempt burst instead of one per event per
+     * queued job against the shared api_key.
+     */
+    public const BREAKER_FAILURE_THRESHOLD = 5;
+
+    /**
+     * How long an opened breaker suspends scrobble dispatch, in seconds
+     * measured on the monotonic clock. On expiry the next stop event is a
+     * HALF-OPEN trial: dispatch re-admits with a fresh streak and the
+     * window re-opens if it fails N times again.
+     */
+    public const BREAKER_COOLDOWN_SECONDS = 300.0;
+
+    /**
+     * Upper bound of the uniform multiplicative jitter applied to every
+     * computed re-queue delay; the factor is drawn from
+     * [1.0, {@see self::BACKOFF_JITTER_MAX_MULTIPLIER}]. Waits only GROW,
+     * so a server-supplied Retry-After stays honoured and the floor is
+     * never undercut.
+     */
+    public const BACKOFF_JITTER_MAX_MULTIPLIER = 1.25;
 
     /**
      * Pending scrobbles whose live attempt hit a TRANSIENT failure.
@@ -165,6 +204,22 @@ class LastfmScrobbler
      * @var list<array{user_id:string,media_item_id:string,session_key:string,track:string,artist:string,album:?string,timestamp:int,attempts:int,not_before:float,pair_key?:string}>
      */
     private array $scrobbleRetryQueue = [];
+
+    /**
+     * Consecutive transient scrobble outcomes feeding the circuit breaker
+     * (020). Process-local by design: every worker stops hammering with
+     * its own window, and durable rows simply wait for the first worker
+     * whose breaker is closed.
+     */
+    private int $consecutiveTransientFailures = 0;
+
+    /**
+     * Monotonic instant ({@see LastfmApi::monotonicSeconds()}) until which
+     * scrobble dispatch is suspended; 0.0 = closed. Same clock as the
+     * queue maturity (031): a wall-clock step can neither end the window
+     * early nor freeze it shut.
+     */
+    private float $breakerOpenUntil = 0.0;
 
     private LoggerInterface $logger;
 
@@ -422,6 +477,16 @@ class LastfmScrobbler
 
     private function handlePlaybackStopped(PlaybackStopped $event): void
     {
+        // Circuit breaker (020): while open, a stop event dispatches
+        // NOTHING — no drain replays, no live attempt. The gate runs
+        // before any queue or claim touch, so queued work survives the
+        // window untouched and unmarked pairs re-admit after it.
+        if ($this->scrobbleBreakerBlocks()) {
+            $this->logger->debug('Last.fm scrobble dispatch skipped: circuit breaker open', [
+                'user_id' => $event->userId,
+            ]);
+            return;
+        }
         $this->ensureSchema();
         // Replay due transients first — the queue rides on real stop
         // events, so no timer/worker is needed (scrobbles carry explicit
@@ -601,6 +666,9 @@ class LastfmScrobbler
                 $startedAt,
             );
         } catch (\Throwable $t) {
+            // A throw out of the transport is the loudest possible transient
+            // failure — it feeds the breaker before the containment boundary.
+            $this->noteTransientScrobbleFailure();
             if ($store !== null) {
                 // The submission did not complete: release the claim so the
                 // pair re-admits on the next stop instead of waiting out
@@ -613,6 +681,7 @@ class LastfmScrobbler
             }
             throw $t;
         }
+        $this->recordScrobbleOutcome($outcome);
         // Twin of the now-playing path: failed submissions are logged,
         // never dropped.
         if ($outcome->success) {
@@ -654,7 +723,7 @@ class LastfmScrobbler
                         $event->sessionId,
                         $event->mediaItemId,
                         1,
-                        (int) ceil(time() + self::retryBackoffSeconds($outcome->retryAfterSeconds, 0.0)),
+                        (int) ceil(time() + self::retryBackoffSeconds($outcome->retryAfterSeconds)),
                     );
                 } catch (\Throwable $t) {
                     $this->logger->warning('Last.fm scrobble state store unavailable — queue entry lost', [
@@ -687,7 +756,7 @@ class LastfmScrobbler
                 'album'       => $album,
                 'timestamp'   => $startedAt,
                 'attempts'    => 1,
-                'not_before'  => LastfmApi::monotonicSeconds() + self::retryBackoffSeconds($outcome->retryAfterSeconds, 0.0),
+                'not_before'  => LastfmApi::monotonicSeconds() + self::retryBackoffSeconds($outcome->retryAfterSeconds),
                 'pair_key'    => $pairKey,
             ]);
             $this->queuedPairs[$pairKey] = true;
@@ -722,22 +791,103 @@ class LastfmScrobbler
     /**
      * Seconds to wait before replaying a queued scrobble.
      *
-     * An absent hint takes the call site's `$whenAbsent` (0 for the first
-     * queueing — replay on the next drain — and the default backoff for a
-     * re-queue). A hint above {@see LastfmApi::MAX_RETRY_AFTER_SECONDS}
-     * is not trusted: it falls back to
-     * {@see self::DEFAULT_RETRY_BACKOFF_SECONDS} instead of parking the
-     * job for as long as the server claims.
+     * An absent hint takes the floor {@see self::DEFAULT_RETRY_BACKOFF_SECONDS}
+     * on EVERY path — including the first queueing (020: the old call-site
+     * `0.0` made a 429 without Retry-After immediately due, re-trying on the
+     * very next stop event). A hint above
+     * {@see LastfmApi::MAX_RETRY_AFTER_SECONDS} is not trusted: it falls back
+     * to the default instead of parking the job for as long as the server
+     * claims. Every delay then carries the upward-only jitter factor of
+     * {@see self::backoffJitterFactor()} — waits only GROW, so a server hint
+     * stays honoured and the floor is never undercut, while a ~14-worker
+     * fleet recovering from one brownout spreads its replays instead of
+     * re-arriving on identical boundaries.
      */
-    private static function retryBackoffSeconds(?int $retryAfterSeconds, float $whenAbsent): float
+    private static function retryBackoffSeconds(?int $retryAfterSeconds): float
     {
-        if ($retryAfterSeconds === null) {
-            return $whenAbsent;
+        $base = $retryAfterSeconds === null
+            || $retryAfterSeconds > LastfmApi::MAX_RETRY_AFTER_SECONDS
+            ? self::DEFAULT_RETRY_BACKOFF_SECONDS
+            : (float) $retryAfterSeconds;
+
+        return $base * self::backoffJitterFactor();
+    }
+
+    /**
+     * Uniform multiplicative jitter drawn from
+     * [1.0, {@see self::BACKOFF_JITTER_MAX_MULTIPLIER}] (documented bounds,
+     * 020). A separate seam so the band is directly testable.
+     */
+    private static function backoffJitterFactor(): float
+    {
+        return 1.0 + ((float) mt_rand() / (float) mt_getrandmax())
+            * (self::BACKOFF_JITTER_MAX_MULTIPLIER - 1.0);
+    }
+
+    /**
+     * Pure window decision of the circuit breaker (020) — the pacing-law
+     * twin of {@see LastfmApi::paceWaitSeconds()}: dispatch is blocked while
+     * $now lies strictly before $openUntil; at or after the instant the
+     * window elapses the next event is the documented half-open trial.
+     * 0.0 means the breaker has never opened.
+     */
+    private static function breakerBlocks(float $openUntil, float $now): bool
+    {
+        return $openUntil > 0.0 && $now < $openUntil;
+    }
+
+    /**
+     * Is the per-process scrobble breaker currently suspending dispatch?
+     * On window expiry resets the state so the event that re-admits starts
+     * a fresh streak (half-open trial), re-tripping immediately if it fails
+     * N times again.
+     */
+    private function scrobbleBreakerBlocks(): bool
+    {
+        $now = LastfmApi::monotonicSeconds();
+        if (self::breakerBlocks($this->breakerOpenUntil, $now)) {
+            return true;
         }
-        if ($retryAfterSeconds > LastfmApi::MAX_RETRY_AFTER_SECONDS) {
-            return self::DEFAULT_RETRY_BACKOFF_SECONDS;
+        if ($this->breakerOpenUntil > 0.0) {
+            $this->breakerOpenUntil = 0.0;
+            $this->consecutiveTransientFailures = 0;
         }
-        return (float) $retryAfterSeconds;
+        return false;
+    }
+
+    /**
+     * Feed one typed scrobble verdict into the breaker (020): a transient
+     * failure extends the streak, anything the API ANSWERED with (accepted
+     * or terminal, including a dead session) proves the endpoint is alive
+     * and resets it.
+     */
+    private function recordScrobbleOutcome(LastfmOutcome $outcome): void
+    {
+        if (!$outcome->transient || $outcome->isInvalidSession()) {
+            $this->consecutiveTransientFailures = 0;
+            return;
+        }
+        $this->noteTransientScrobbleFailure();
+    }
+
+    /**
+     * Count one transient scrobble failure; crossing the threshold opens
+     * the window with exactly one warning (no credential material — counts
+     * and constants only).
+     */
+    private function noteTransientScrobbleFailure(): void
+    {
+        $this->consecutiveTransientFailures++;
+        if (
+            $this->consecutiveTransientFailures === self::BREAKER_FAILURE_THRESHOLD
+            && $this->breakerOpenUntil <= 0.0
+        ) {
+            $this->breakerOpenUntil = LastfmApi::monotonicSeconds() + self::BREAKER_COOLDOWN_SECONDS;
+            $this->logger->warning('Last.fm scrobble circuit breaker open — dispatch paused after consecutive transient failures', [
+                'failures'         => self::BREAKER_FAILURE_THRESHOLD,
+                'cooldown_seconds' => (int) self::BREAKER_COOLDOWN_SECONDS,
+            ]);
+        }
     }
 
     /**
@@ -771,6 +921,7 @@ class LastfmScrobbler
                 $job['album'],
                 $job['timestamp'],
             );
+            $this->recordScrobbleOutcome($outcome);
             if ($outcome->success) {
                 // The queue entry earned its verdict: mark completed (the
                 // pair-key was carried by the live stop that queued it) and
@@ -795,7 +946,7 @@ class LastfmScrobbler
             if ($outcome->transient && $job['attempts'] < self::MAX_SCROBBLE_ATTEMPTS) {
                 $job['attempts']++;
                 $job['not_before'] = LastfmApi::monotonicSeconds()
-                    + self::retryBackoffSeconds($outcome->retryAfterSeconds, self::DEFAULT_RETRY_BACKOFF_SECONDS);
+                    + self::retryBackoffSeconds($outcome->retryAfterSeconds);
                 $this->enqueueScrobble($job);
                 continue;
             }
@@ -840,6 +991,7 @@ class LastfmScrobbler
                     $job['album'],
                     $job['timestamp'],
                 );
+                $this->recordScrobbleOutcome($outcome);
                 if ($outcome->success) {
                     $store->markDone($job['session_id'], $job['media_item_id']);
                     continue;
@@ -861,7 +1013,7 @@ class LastfmScrobbler
                         $job['session_id'],
                         $job['media_item_id'],
                         $job['attempts'] + 1,
-                        (int) ceil(time() + self::retryBackoffSeconds($outcome->retryAfterSeconds, self::DEFAULT_RETRY_BACKOFF_SECONDS)),
+                        (int) ceil(time() + self::retryBackoffSeconds($outcome->retryAfterSeconds)),
                     );
                     continue;
                 }

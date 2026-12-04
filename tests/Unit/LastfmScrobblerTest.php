@@ -472,6 +472,13 @@ final class LastfmScrobblerTest extends TestCase
         $this->assertArrayNotHasKey('s|m', $pairs, 'queueing must NOT mark the pair scrobbled (018)');
         $this->assertArrayHasKey('s|m', $queued, 'the live queue entry carries the duplicate guard');
 
+        // 020: the first queueing is now floored at the default backoff (plus
+        // jitter), so a same-test replay cannot wait in real time — age the
+        // entry through the same reflection seam the seed helpers use.
+        $aged = $this->readQueue($scrobbler);
+        $aged[0]['not_before'] = 0.0;
+        $this->seedQueue($scrobbler, $aged);
+
         $scrobbler->onPlaybackStopped($stop);
         $this->assertCount(0, $this->readQueue($scrobbler), 'drain must consume the queued job');
         $pairs = (new \ReflectionProperty(LastfmScrobbler::class, 'scrobbledPairs'))->getValue($scrobbler);
@@ -563,7 +570,12 @@ final class LastfmScrobblerTest extends TestCase
         $queue = $this->readQueue($scrobbler);
         $this->assertCount(1, $queue);
         $this->assertGreaterThanOrEqual($before + 60.0, $queue[0]['not_before']);
-        $this->assertLessThanOrEqual($after + 60.0, $queue[0]['not_before']);
+        // 020: the cap fallback is the default floor raised by the upward-only
+        // jitter band — the name's "default backoff" now means the [60, 75]s window.
+        $this->assertLessThanOrEqual(
+            $after + LastfmScrobbler::DEFAULT_RETRY_BACKOFF_SECONDS * LastfmScrobbler::BACKOFF_JITTER_MAX_MULTIPLIER + 1.0,
+            $queue[0]['not_before'],
+        );
     }
 
     /** LFM-11: the same ceiling guards the re-queue path of the drain. */
@@ -584,10 +596,17 @@ final class LastfmScrobblerTest extends TestCase
         $this->assertCount(1, $queue);
         $this->assertSame(2, $queue[0]['attempts']);
         $this->assertGreaterThanOrEqual($before + 60.0, $queue[0]['not_before']);
-        $this->assertLessThanOrEqual($after + 60.0, $queue[0]['not_before']);
+        // 020: same upward-only jitter band as the live-path cap.
+        $this->assertLessThanOrEqual(
+            $after + LastfmScrobbler::DEFAULT_RETRY_BACKOFF_SECONDS * LastfmScrobbler::BACKOFF_JITTER_MAX_MULTIPLIER + 1.0,
+            $queue[0]['not_before'],
+        );
     }
 
-    /** LFM-11: a hint exactly AT the ceiling is still honoured as sent. */
+    /**
+     * LFM-11: a hint exactly AT the ceiling is still honoured — 020 clarifies
+     * the ceiling is a floor: jitter may only raise it within the band.
+     */
     public function testRetryAfterAtCeilingIsHonoured(): void
     {
         $this->sessions->method('findByUserId')->willReturn([
@@ -608,7 +627,11 @@ final class LastfmScrobblerTest extends TestCase
         $queue = $this->readQueue($scrobbler);
         $this->assertCount(1, $queue);
         $this->assertGreaterThanOrEqual($before + 3600.0, $queue[0]['not_before']);
-        $this->assertLessThanOrEqual($after + 3600.0, $queue[0]['not_before']);
+        // 020: the honoured ceiling is a floor; the band tops at 3600 * 1.25.
+        $this->assertLessThanOrEqual(
+            $after + LastfmApi::MAX_RETRY_AFTER_SECONDS * LastfmScrobbler::BACKOFF_JITTER_MAX_MULTIPLIER + 1.0,
+            $queue[0]['not_before'],
+        );
     }
 
     /** M-05: after MAX_SCROBBLE_ATTEMPTS total tries a job is dropped with a warning. */
@@ -1252,6 +1275,231 @@ final class LastfmScrobblerTest extends TestCase
         $messages = array_column($warnings, 'message');
         $this->assertContains('Last.fm session cleared — the API rejected the stored session key; reconnect required', $messages);
         $this->assertContains('Last.fm invalid-session cleanup failed', $messages);
+    }
+
+    /**
+     * 020: a transient WITHOUT Retry-After must not be re-attempted on the
+     * very next stop — first queueing now takes the 60s default floor (times
+     * the upward-only jitter band) instead of landing immediately due.
+     */
+    public function testTransientFailureWithoutRetryAfterFloorsFirstRequeueAtDefault(): void
+    {
+        $this->sessions->method('findByUserId')->willReturn([
+            'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
+        ]);
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
+        $this->api->expects(self::exactly(1))->method('scrobble')
+            ->willReturn(LastfmOutcome::failure(8, 'Operation failed', true, null));
+
+        $scrobbler = $this->buildScrobbler($this->track(200));
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        $stop = new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true);
+
+        $before = LastfmApi::monotonicSeconds();
+        $scrobbler->onPlaybackStopped($stop);
+        $after = LastfmApi::monotonicSeconds();
+
+        $queue = $this->readQueue($scrobbler);
+        $this->assertCount(1, $queue, 'the floored delay keeps the job queued, not dropped');
+        $this->assertGreaterThanOrEqual(
+            $before + LastfmScrobbler::DEFAULT_RETRY_BACKOFF_SECONDS,
+            $queue[0]['not_before'],
+        );
+        $this->assertLessThanOrEqual(
+            $after + LastfmScrobbler::DEFAULT_RETRY_BACKOFF_SECONDS
+                * LastfmScrobbler::BACKOFF_JITTER_MAX_MULTIPLIER + 1.0,
+            $queue[0]['not_before'],
+        );
+
+        // The very next stop must NOT re-attempt: the entry is immature and
+        // the queued-pair marker guards a live resubmission — exactly(1) pins it.
+        $scrobbler->onPlaybackStopped($stop);
+        $this->assertCount(1, $this->readQueue($scrobbler), 'immature entry survives an untimely drain');
+    }
+
+    /** 020: the durable queueing path takes the same floor (wall-clock rows). */
+    public function testDurableTransientFailureWithoutRetryAfterFloorsFirstQueueAtDefault(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $this->stubConnectedSession();
+        $this->api->expects(self::exactly(1))->method('scrobble')
+            ->willReturn(LastfmOutcome::failure(8, 'Operation failed', true, null));
+
+        $scrobbler = $this->buildScrobbler($this->track(200), null, null, $store);
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+
+        $this->assertSame('queued', $store->readClaimState('s', 'm'));
+        $this->assertGreaterThanOrEqual(time() + 60, $store->claims['s|m']['not_before_at']);
+        $this->assertLessThanOrEqual(
+            time() + (int) ceil(60 * LastfmScrobbler::BACKOFF_JITTER_MAX_MULTIPLIER) + 1,
+            $store->claims['s|m']['not_before_at'],
+        );
+    }
+
+    /**
+     * 020: a brownout that lands BREAKER_FAILURE_THRESHOLD consecutive
+     * transients in one drain opens the breaker — stops go silent (dispatch
+     * NOTHING, jobs stay queued unmarked) until the cooldown lapses, then a
+     * single half-open trial runs; a fresh streak on still-down upstream
+     * re-opens it with its own announcement.
+     */
+    public function testConsecutiveTransientFailuresOpenBreakerAndSilenceStops(): void
+    {
+        $this->sessions->method('findByUserId')->willReturn(null);
+        $calls = 0;
+        $this->api->method('scrobble')->willReturnCallback(
+            static function (...$_args) use (&$calls): LastfmOutcome {
+                $calls++;
+
+                return LastfmOutcome::failure(8, 'still down', true, null);
+            },
+        );
+
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        $scrobbler = $this->buildScrobbler(static fn (string $_id) => null, $this->warningCollector($warnings));
+
+        $jobs = [];
+        for ($i = 1; $i <= LastfmScrobbler::BREAKER_FAILURE_THRESHOLD; $i++) {
+            $jobs[] = $this->queuedJob('Track ' . $i, 1, 0.0, 'u' . $i);
+        }
+        $this->seedQueue($scrobbler, $jobs);
+        $stop = new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true);
+
+        $scrobbler->onPlaybackStopped($stop);
+        $this->assertSame(LastfmScrobbler::BREAKER_FAILURE_THRESHOLD, $calls, 'the drain attempts each due job');
+        $open = array_values(array_filter(
+            $warnings,
+            static fn (array $w): bool => str_contains($w['message'], 'circuit breaker open'),
+        ));
+        $this->assertCount(1, $open, 'exactly one warning announces the opening');
+        $this->assertSame(LastfmScrobbler::BREAKER_FAILURE_THRESHOLD, $open[0]['context']['failures']);
+        $this->assertSame((int) LastfmScrobbler::BREAKER_COOLDOWN_SECONDS, $open[0]['context']['cooldown_seconds']);
+        $this->assertArrayNotHasKey('session_key', $open[0]['context'], 'breaker telemetry carries no credentials');
+        $this->assertCount(
+            LastfmScrobbler::BREAKER_FAILURE_THRESHOLD,
+            $this->readQueue($scrobbler),
+            'the outage never consumes submissions',
+        );
+
+        // Age the (now attempts-2) entries and reset the budget: while the
+        // breaker is open, a stop must be a pure no-op — the API sees nothing.
+        $this->seedQueue($scrobbler, array_map(
+            static function (array $job): array {
+                $job['not_before'] = 0.0;
+                $job['attempts'] = 1;
+
+                return $job;
+            },
+            $this->readQueue($scrobbler),
+        ));
+        $scrobbler->onPlaybackStopped($stop);
+        $this->assertSame(LastfmScrobbler::BREAKER_FAILURE_THRESHOLD, $calls, 'an open breaker dispatches nothing');
+
+        // Cooldown lapse: the next stop gets the half-open trial, and the
+        // still-down upstream re-opens the breaker with a fresh warning.
+        (new \ReflectionProperty(LastfmScrobbler::class, 'breakerOpenUntil'))
+            ->setValue($scrobbler, LastfmApi::monotonicSeconds() - 1.0);
+        $scrobbler->onPlaybackStopped($stop);
+        $this->assertGreaterThan(LastfmScrobbler::BREAKER_FAILURE_THRESHOLD, $calls, 'expiry admits the half-open trial');
+        $open = array_values(array_filter(
+            $warnings,
+            static fn (array $w): bool => str_contains($w['message'], 'circuit breaker open'),
+        ));
+        $this->assertCount(2, $open, 'a fresh streak re-opens the breaker after the trial');
+    }
+
+    /** 020 pacing twin: the breaker window law as a pure seam (never wall time). */
+    public function testBreakerWindowLawIsHalfOpenTrialOnExpiry(): void
+    {
+        $law = new \ReflectionMethod(LastfmScrobbler::class, 'breakerBlocks');
+        $this->assertTrue($law->invoke(null, 1300.0, 1000.0), 'mid-window blocks');
+        $this->assertTrue($law->invoke(null, 1000.1, 1000.0), 'a sub-second remainder still blocks');
+        $this->assertFalse($law->invoke(null, 1000.0, 1000.0), 'exact expiry admits the half-open trial');
+        $this->assertFalse($law->invoke(null, 0.0, 1000.0), 'a closed breaker never blocks');
+    }
+
+    /** The breaker counts CONSECUTIVE failures — a mid-drain success resets the streak. */
+    public function testAcceptedScrobbleResetsTheBreakerStreak(): void
+    {
+        $this->sessions->method('findByUserId')->willReturn(null);
+        $this->api->expects(self::exactly(5))->method('scrobble')->willReturnOnConsecutiveCalls(
+            LastfmOutcome::failure(8, 'down', true, null),
+            LastfmOutcome::failure(8, 'down', true, null),
+            LastfmOutcome::failure(8, 'down', true, null),
+            LastfmOutcome::failure(8, 'down', true, null),
+            LastfmOutcome::success(),
+        );
+
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        $scrobbler = $this->buildScrobbler(static fn (string $_id) => null, $this->warningCollector($warnings));
+        $this->seedQueue($scrobbler, [
+            $this->queuedJob('T1', 1, 0.0, 'u1'),
+            $this->queuedJob('T2', 1, 0.0, 'u2'),
+            $this->queuedJob('T3', 1, 0.0, 'u3'),
+            $this->queuedJob('T4', 1, 0.0, 'u4'),
+            $this->queuedJob('T5', 1, 0.0, 'u5'),
+        ]);
+
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+
+        $this->assertSame([], array_filter(
+            $warnings,
+            static fn (array $w): bool => str_contains($w['message'], 'circuit breaker open'),
+        ), 'four failures plus a success is not a consecutive five');
+        $this->assertSame(
+            0.0,
+            (new \ReflectionProperty(LastfmScrobbler::class, 'breakerOpenUntil'))->getValue($scrobbler),
+        );
+        $this->assertSame(
+            0,
+            (new \ReflectionProperty(LastfmScrobbler::class, 'consecutiveTransientFailures'))->getValue($scrobbler),
+        );
+    }
+
+    /** 020: the jitter factor stays inside the documented band — and actually varies. */
+    public function testBackoffJitterFactorStaysWithinDocumentedBandAndVaries(): void
+    {
+        $draw = new \ReflectionMethod(LastfmScrobbler::class, 'backoffJitterFactor');
+        $samples = [];
+        for ($i = 0; $i < 300; $i++) {
+            $factor = $draw->invoke(null);
+            $this->assertGreaterThanOrEqual(1.0, $factor);
+            $this->assertLessThanOrEqual(LastfmScrobbler::BACKOFF_JITTER_MAX_MULTIPLIER, $factor);
+            $samples[sprintf('%.4f', $factor)] = true;
+        }
+        $this->assertGreaterThan(200, count($samples), 'jitter must de-synchronise the fleet, not stand still');
+    }
+
+    /** Jitter is upward-only: a server-sent Retry-After is a floor, never cut. */
+    public function testRetryAfterHintIsNeverShortenedByJitter(): void
+    {
+        $this->sessions->method('findByUserId')->willReturn(null);
+        $this->api->expects(self::exactly(3))->method('scrobble')
+            ->willReturn(LastfmOutcome::failure(8, 'rate limited', true, 600));
+
+        $scrobbler = $this->buildScrobbler(static fn (string $_id) => null);
+        $this->seedQueue($scrobbler, [
+            $this->queuedJob('T1', 1, 0.0, 'u1'),
+            $this->queuedJob('T2', 1, 0.0, 'u2'),
+            $this->queuedJob('T3', 1, 0.0, 'u3'),
+        ]);
+
+        $before = LastfmApi::monotonicSeconds();
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+        $after = LastfmApi::monotonicSeconds();
+
+        $queue = $this->readQueue($scrobbler);
+        $this->assertCount(3, $queue);
+        foreach ($queue as $job) {
+            $this->assertGreaterThanOrEqual($before + 600.0, $job['not_before'], 'the 600s hint is a floor');
+            $this->assertLessThanOrEqual(
+                $after + 600.0 * LastfmScrobbler::BACKOFF_JITTER_MAX_MULTIPLIER + 1.0,
+                $job['not_before'],
+            );
+        }
     }
 
     /** @return callable(string): ?array<string, mixed> */
