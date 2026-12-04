@@ -16,6 +16,7 @@ use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmApi;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmOutcome;
+use Phlix\Plugins\Scrobbler\Lastfm\LastfmPlaybackStateStore;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmScrobbler;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmSessionRepository;
 use Phlix\Plugins\Scrobbler\Lastfm\LogSafety;
@@ -113,6 +114,7 @@ final class LastfmScrobblerTest extends TestCase
         ]);
 
         $playedSeconds = 101; // > 50% of 200s
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
         $this->api->expects(self::once())
             ->method('scrobble')
             ->with('SK', 'Song', 'Artist', null, self::isInt())
@@ -122,6 +124,7 @@ final class LastfmScrobblerTest extends TestCase
             'title' => 'Song', 'artist' => 'Artist', 'album' => null, 'duration_seconds' => 200,
         ]);
 
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
         $event = new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds($playedSeconds), true);
         $scrobbler->onPlaybackStopped($event);
     }
@@ -211,6 +214,7 @@ final class LastfmScrobblerTest extends TestCase
             'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
         ]);
         $this->api->method('scrobble')->willReturn(LastfmOutcome::failure(16, 'Permission denied'));
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
 
         /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
         $warnings = [];
@@ -220,6 +224,7 @@ final class LastfmScrobblerTest extends TestCase
             'title' => 'Song', 'artist' => 'Artist', 'album' => null, 'duration_seconds' => 200,
         ], $logger);
 
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
 
         $this->assertCount(1, $warnings);
@@ -239,6 +244,7 @@ final class LastfmScrobblerTest extends TestCase
             'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
         ]);
         $this->api->method('scrobble')->willReturn(LastfmOutcome::scrobbleRejected(0, 1, 'banned'));
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
 
         /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
         $warnings = [];
@@ -246,6 +252,7 @@ final class LastfmScrobblerTest extends TestCase
             'title' => 'Song', 'artist' => 'Artist', 'album' => null, 'duration_seconds' => 200,
         ], $this->warningCollector($warnings));
 
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
 
         $this->assertCount(1, $warnings);
@@ -305,12 +312,14 @@ final class LastfmScrobblerTest extends TestCase
             'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
         ]);
         $this->api->method('scrobble')->willThrowException(new \RuntimeException('curl error'));
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
         /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
         $warnings = [];
         $scrobbler = $this->buildScrobbler(static fn (string $_id) => [
             'title' => 'Song', 'artist' => 'Artist', 'album' => null, 'duration_seconds' => 200,
         ], $this->warningCollector($warnings));
 
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
 
         $this->assertCount(1, $warnings);
@@ -358,10 +367,12 @@ final class LastfmScrobblerTest extends TestCase
         ]);
         $this->sessions->expects(self::once())->method('delete')->with('u1');
         $this->api->method('scrobble')->willReturn(LastfmOutcome::failure(88, 'Invalid session key'));
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
 
         $scrobbler = $this->buildScrobbler(static fn (string $_id) => [
             'title' => 'Song', 'artist' => 'Artist', 'album' => null, 'duration_seconds' => 200,
         ]);
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
     }
 
@@ -426,8 +437,11 @@ final class LastfmScrobblerTest extends TestCase
     }
 
     /**
-     * M-05 [review lastfm__srphp M-03]: a transient scrobble failure is
-     * queued in-process and replayed on a later stop event; Last.fm
+     * M-05 [review lastfm__srphp M-03] + phlix-lastfm-018: a transient
+     * scrobble failure queues the job in-process WITHOUT marking the pair
+     * scrobbled — a queue marker blocks duplicate submissions only while
+     * the entry lives. The drain's success marks the pair via the job's
+     * pair_key, so the repeat stop after the drain stays silenced. Last.fm
      * dedups by timestamp so replay is safe.
      */
     public function testTransientScrobbleFailureIsQueuedAndDrainedOnNextEvent(): void
@@ -435,11 +449,11 @@ final class LastfmScrobblerTest extends TestCase
         $this->sessions->method('findByUserId')->willReturn([
             'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
         ]);
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
         $transient = LastfmOutcome::failure(8, 'Operation failed', true, null);
-        $this->api->method('scrobble')->willReturnOnConsecutiveCalls(
-            $transient,                     // event 1 live attempt → queued
-            LastfmOutcome::success(),       // event 2 drain → accepted
-            LastfmOutcome::success(),       // event 2 live attempt
+        $this->api->expects(self::exactly(2))->method('scrobble')->willReturnOnConsecutiveCalls(
+            $transient,                     // event 1 live attempt → queued (pair NOT marked)
+            LastfmOutcome::success(),       // event 2 drain → accepted, pair marked done
         );
 
         /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
@@ -448,32 +462,56 @@ final class LastfmScrobblerTest extends TestCase
             'title' => 'Song', 'artist' => 'Artist', 'album' => null, 'duration_seconds' => 200,
         ], $this->warningCollector($warnings));
 
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
         $stop = new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true);
         $scrobbler->onPlaybackStopped($stop);
         $this->assertCount(1, $this->readQueue($scrobbler));
         $this->assertContains('Last.fm scrobble queued for retry', array_column($warnings, 'message'));
+        $pairs = (new \ReflectionProperty(LastfmScrobbler::class, 'scrobbledPairs'))->getValue($scrobbler);
+        $queued = (new \ReflectionProperty(LastfmScrobbler::class, 'queuedPairs'))->getValue($scrobbler);
+        $this->assertArrayNotHasKey('s|m', $pairs, 'queueing must NOT mark the pair scrobbled (018)');
+        $this->assertArrayHasKey('s|m', $queued, 'the live queue entry carries the duplicate guard');
 
         $scrobbler->onPlaybackStopped($stop);
         $this->assertCount(0, $this->readQueue($scrobbler), 'drain must consume the queued job');
+        $pairs = (new \ReflectionProperty(LastfmScrobbler::class, 'scrobbledPairs'))->getValue($scrobbler);
+        $queued = (new \ReflectionProperty(LastfmScrobbler::class, 'queuedPairs'))->getValue($scrobbler);
+        $this->assertArrayHasKey('s|m', $pairs, 'the drain success marks the pair');
+        $this->assertSame([], $queued, 'the marker clears once the queue entry is spent');
     }
 
-    /** Terminal failures (not transient, not session-invalid) are never queued. */
+    /**
+     * phlix-lastfm-019: a terminal rejection (not transient, not
+     * session-invalid) MARKS the pair — the dedupe key is what matters —
+     * so repeat stops do not re-dispatch a doomed track. Exactly one
+     * WARNING fires across the repeats; a new start re-arms.
+     */
     public function testTerminalScrobbleFailureIsNotQueued(): void
     {
         $this->sessions->method('findByUserId')->willReturn([
             'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
         ]);
-        $this->api->expects(self::exactly(2))->method('scrobble')
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
+        $this->api->expects(self::exactly(1))->method('scrobble')
             ->willReturn(LastfmOutcome::failure(16, 'Permission denied'));
 
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
         $scrobbler = $this->buildScrobbler(static fn (string $_id) => [
             'title' => 'Song', 'artist' => 'Artist', 'album' => null, 'duration_seconds' => 200,
-        ]);
+        ], $this->warningCollector($warnings));
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
         $stop = new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true);
         $scrobbler->onPlaybackStopped($stop);
         $scrobbler->onPlaybackStopped($stop);
 
         $this->assertCount(0, $this->readQueue($scrobbler));
+        $pairs = (new \ReflectionProperty(LastfmScrobbler::class, 'scrobbledPairs'))->getValue($scrobbler);
+        $this->assertArrayHasKey('s|m', $pairs, 'a terminal rejection marks the pair (dedupe law)');
+        $this->assertCount(1, array_values(array_filter(
+            $warnings,
+            static fn (array $w): bool => $w['message'] === 'Last.fm scrobble submission failed',
+        )), 'repeat stops stay silenced — one WARNING total');
     }
 
     /** M-05: an immature job (Retry-After not elapsed yet) is skipped by the drain. */
@@ -484,10 +522,12 @@ final class LastfmScrobblerTest extends TestCase
         ]);
         $this->api->expects(self::once())->method('scrobble')
             ->willReturn(LastfmOutcome::failure(8, 'x', true, 600));
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
 
         $scrobbler = $this->buildScrobbler(static fn (string $_id) => [
             'title' => 'Song', 'artist' => 'Artist', 'album' => null, 'duration_seconds' => 200,
         ]);
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
         // Queued with not_before ≈ now+600: the NEXT live attempt (none here)
         // and a further stop event must not touch it… event 1's own failure
@@ -510,10 +550,12 @@ final class LastfmScrobblerTest extends TestCase
         ]);
         $this->api->expects(self::once())->method('scrobble')
             ->willReturn(LastfmOutcome::failure(null, null, true, 31536000));
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
 
         $scrobbler = $this->buildScrobbler(static fn (string $_id) => [
             'title' => 'Song', 'artist' => 'Artist', 'album' => null, 'duration_seconds' => 200,
         ]);
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
         $before = LastfmApi::monotonicSeconds();
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
         $after = LastfmApi::monotonicSeconds();
@@ -553,10 +595,12 @@ final class LastfmScrobblerTest extends TestCase
         ]);
         $this->api->expects(self::once())->method('scrobble')
             ->willReturn(LastfmOutcome::failure(null, null, true, LastfmApi::MAX_RETRY_AFTER_SECONDS));
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
 
         $scrobbler = $this->buildScrobbler(static fn (string $_id) => [
             'title' => 'Song', 'artist' => 'Artist', 'album' => null, 'duration_seconds' => 200,
         ]);
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
         $before = LastfmApi::monotonicSeconds();
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
         $after = LastfmApi::monotonicSeconds();
@@ -575,6 +619,7 @@ final class LastfmScrobblerTest extends TestCase
         ]);
         $this->api->method('scrobble')
             ->willReturn(LastfmOutcome::failure(8, 'still down', true, null));
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
 
         /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
         $warnings = [];
@@ -583,6 +628,7 @@ final class LastfmScrobblerTest extends TestCase
         ], $this->warningCollector($warnings));
         $this->seedQueue($scrobbler, [$this->queuedJob('Old', LastfmScrobbler::MAX_SCROBBLE_ATTEMPTS)]);
 
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
 
         $this->assertContains('Last.fm queued scrobble dropped after exhausting retries', array_column($warnings, 'message'));
@@ -604,6 +650,7 @@ final class LastfmScrobblerTest extends TestCase
         ]);
         $this->api->method('scrobble')
             ->willReturn(LastfmOutcome::failure(8, 'x', true, null));
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
 
         /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
         $warnings = [];
@@ -617,6 +664,7 @@ final class LastfmScrobblerTest extends TestCase
         }
         $this->seedQueue($scrobbler, $jobs);
 
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
 
         $this->assertContains('Last.fm scrobble retry queue overflow — oldest submission dropped', array_column($warnings, 'message'));
@@ -624,6 +672,8 @@ final class LastfmScrobblerTest extends TestCase
         $this->assertCount(LastfmScrobbler::MAX_RETRY_QUEUE_SIZE, $queue);
         $this->assertSame('Track-1', $queue[0]['track'], 'oldest must be the one evicted');
         $this->assertSame('Song', $queue[LastfmScrobbler::MAX_RETRY_QUEUE_SIZE - 1]['track'], 'newest enqueued last');
+        $markers = (new \ReflectionProperty(LastfmScrobbler::class, 'queuedPairs'))->getValue($scrobbler);
+        $this->assertArrayHasKey('s|m', $markers, 'the kept live job keeps its duplicate marker');
     }
 
     /** M-05×M-02 interaction: purging an invalid session drops that user's queued jobs. */
@@ -634,6 +684,7 @@ final class LastfmScrobblerTest extends TestCase
         ]);
         $this->sessions->expects(self::atLeastOnce())->method('delete')->with('u1');
         $this->api->method('scrobble')->willReturn(LastfmOutcome::failure(88, 'Invalid session key', true, null));
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
 
         $scrobbler = $this->buildScrobbler(static fn (string $_id) => [
             'title' => 'Song', 'artist' => 'Artist', 'album' => null, 'duration_seconds' => 200,
@@ -643,6 +694,7 @@ final class LastfmScrobblerTest extends TestCase
             $this->queuedJob('Other', 1, LastfmApi::monotonicSeconds() + 600, 'u2'),
         ]);
 
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
 
         $queue = $this->readQueue($scrobbler);
@@ -662,11 +714,13 @@ final class LastfmScrobblerTest extends TestCase
                 ? LastfmOutcome::failure(9, 'Invalid session key', false, null)
                 : LastfmOutcome::success(),
         );
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
         $scrobbler = $this->buildScrobbler(static fn (string $_id) => [
             'title' => 'Song', 'artist' => 'Artist', 'album' => null, 'duration_seconds' => 200,
         ]);
         $this->seedQueue($scrobbler, [$this->queuedJob('Queued-1')]);
 
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
 
         $this->assertCount(0, $this->readQueue($scrobbler));
@@ -680,11 +734,13 @@ final class LastfmScrobblerTest extends TestCase
         ]);
         $this->sessions->expects(self::atLeastOnce())->method('delete')->with('u1');
         $this->api->method('scrobble')->willReturn(LastfmOutcome::failure(9, 'Invalid session key', false, null));
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
         $scrobbler = $this->buildScrobbler(static fn (string $_id) => [
             'title' => 'Song', 'artist' => 'Artist', 'album' => null, 'duration_seconds' => 200,
         ]);
         $this->seedQueue($scrobbler, [$this->queuedJob('Queued-1')]);
 
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
     }
 
@@ -720,7 +776,7 @@ final class LastfmScrobblerTest extends TestCase
     }
 
     /**
-     * @param list<array{user_id:string,media_item_id:string,session_key:string,track:string,artist:string,album:?string,timestamp:int,attempts:int,not_before:float}> $jobs
+     * @param list<array{user_id:string,media_item_id:string,session_key:string,track:string,artist:string,album:?string,timestamp:int,attempts:int,not_before:float,pair_key?:string}> $jobs
      */
     private function seedQueue(LastfmScrobbler $scrobbler, array $jobs): void
     {
@@ -729,17 +785,17 @@ final class LastfmScrobblerTest extends TestCase
     }
 
     /**
-     * @return list<array{user_id:string,media_item_id:string,session_key:string,track:string,artist:string,album:?string,timestamp:int,attempts:int,not_before:float}>
+     * @return list<array{user_id:string,media_item_id:string,session_key:string,track:string,artist:string,album:?string,timestamp:int,attempts:int,not_before:float,pair_key?:string}>
      */
     private function readQueue(LastfmScrobbler $scrobbler): array
     {
-        /** @var list<array{user_id:string,media_item_id:string,session_key:string,track:string,artist:string,album:?string,timestamp:int,attempts:int,not_before:float}> $queue */
+        /** @var list<array{user_id:string,media_item_id:string,session_key:string,track:string,artist:string,album:?string,timestamp:int,attempts:int,not_before:float,pair_key?:string}> $queue */
         $queue = (new \ReflectionProperty(LastfmScrobbler::class, 'scrobbleRetryQueue'))->getValue($scrobbler);
         return $queue;
     }
 
     /**
-     * @return array{user_id:string,media_item_id:string,session_key:string,track:string,artist:string,album:?string,timestamp:int,attempts:int,not_before:float}
+     * @return array{user_id:string,media_item_id:string,session_key:string,track:string,artist:string,album:?string,timestamp:int,attempts:int,not_before:float,pair_key?:string}
      */
     private function queuedJob(string $track, int $attempts = 1, float $notBefore = 0.0, string $userId = 'u1'): array
     {
@@ -785,8 +841,9 @@ final class LastfmScrobblerTest extends TestCase
         callable $resolveTrack,
         ?\Psr\Log\LoggerInterface $logger = null,
         ?callable $ensurer = null,
+        ?LastfmPlaybackStateStore $store = null,
     ): LastfmScrobbler {
-        return new LastfmScrobbler($this->api, $this->sessions, $resolveTrack, $logger, $ensurer);
+        return new LastfmScrobbler($this->api, $this->sessions, $resolveTrack, $logger, $ensurer, $store);
     }
 
     /**
@@ -861,5 +918,450 @@ final class LastfmScrobblerTest extends TestCase
 
         self::assertSame(1, $calls, 'the (idempotent) migration fires only on the first event');
         self::assertTrue((new \ReflectionProperty(LastfmScrobbler::class, 'schemaEnsured'))->getValue($scrobbler));
+    }
+
+    // ---------------------------------------------------------------
+    // Durable-store mode (findings 003/018/019): cross-worker starts,
+    // atomic claims, and drainable retry rows.
+    // ---------------------------------------------------------------
+
+    /** A store written by another worker lets this one measure honestly. */
+    public function testCrossWorkerResumedAtNinetyRefusesInflatedCredit(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $store->starts['s|m'] = [
+            'start_ticks' => PlaybackTicks::fromSeconds(180), 'started_at' => time() - 600, 'user_id' => 'u1',
+        ];
+        $this->stubConnectedSession();
+        $this->api->expects(self::never())->method('scrobble');
+
+        $scrobbler = $this->buildScrobbler($this->track(200), null, null, $store);
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(200), true));
+
+        $this->assertSame([], $store->claims, 'a refused stop never claims the pair');
+    }
+
+    /** The 60 % genuinely watched after a cross-worker 40 % resume scrobbles. */
+    public function testCrossWorkerResumedAtFortyScrobblesTheWatchedPart(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $store->starts['s|m'] = [
+            'start_ticks' => PlaybackTicks::fromSeconds(80), 'started_at' => time() - 600, 'user_id' => 'u1',
+        ];
+        $this->stubConnectedSession();
+
+        $before = time();
+        $captured = null;
+        $this->api->expects(self::once())->method('scrobble')
+            ->willReturnCallback(function (string $key, string $track, string $artist, ?string $album, ?int $ts) use (&$captured): LastfmOutcome {
+                $captured = $ts;
+                return LastfmOutcome::success();
+            });
+
+        $scrobbler = $this->buildScrobbler($this->track(200), null, null, $store);
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(200), true));
+
+        $this->assertIsInt($captured);
+        $this->assertGreaterThanOrEqual($before - 125, $captured);
+        $this->assertLessThanOrEqual(time() - 115, $captured);
+        $this->assertSame('done', $store->readClaimState('s', 'm'));
+    }
+
+    /** PIN (a): two workers dispatching the same pair — exactly one submit. */
+    public function testDoubleDispatchAcrossWorkersScrobblesOnce(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $store->recordStart('s', 'm', 'u1', 0, time() - 200);
+        $this->stubConnectedSession();
+        $this->api->expects(self::exactly(1))->method('scrobble')->willReturn(LastfmOutcome::success());
+
+        $workerA = $this->buildScrobbler($this->track(200), null, null, $store);
+        $workerB = $this->buildScrobbler($this->track(200), null, null, $store);
+        $stop = new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true);
+        $workerA->onPlaybackStopped($stop);
+        $workerB->onPlaybackStopped($stop);
+
+        $this->assertSame('done', $store->readClaimState('s', 'm'));
+    }
+
+    /** A pair another worker is submitting right now is left alone. */
+    public function testLosingClaimSkipsSilently(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $store->recordStart('s', 'm', 'u1', 0, time() - 200);
+        $store->claims['s|m'] = self::claimRow('submitting');
+        $this->stubConnectedSession();
+        $this->api->expects(self::never())->method('scrobble');
+
+        $scrobbler = $this->buildScrobbler($this->track(200), null, null, $store);
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+
+        $this->assertSame('submitting', $store->readClaimState('s', 'm'), 'the owning worker keeps its claim');
+    }
+
+    /** PIN (b) durable: transient queues WITHOUT marking; repeats wait for replay. */
+    public function testDurableTransientQueuesWithoutMarkAndRepeatStopSkips(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $this->stubConnectedSession();
+        $transient = LastfmOutcome::failure(8, 'Operation failed', true, 30);
+        $this->api->expects(self::exactly(2))->method('scrobble')->willReturnOnConsecutiveCalls(
+            $transient,
+            LastfmOutcome::success(),
+        );
+
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        $scrobbler = $this->buildScrobbler($this->track(200), $this->warningCollector($warnings), null, $store);
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        $stop = new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true);
+        $scrobbler->onPlaybackStopped($stop);
+
+        $this->assertSame('queued', $store->readClaimState('s', 'm'));
+        $this->assertContains('Last.fm scrobble queued for retry', array_column($warnings, 'message'));
+        $this->assertGreaterThanOrEqual(time() + 29, $store->claims['s|m']['not_before_at']);
+
+        $scrobbler->onPlaybackStopped($stop);
+        $this->assertSame(1, $store->claims['s|m']['attempts']);
+        $this->assertSame('queued', $store->readClaimState('s', 'm'));
+
+        // A fresh listen re-arms: the claim releases and the pair re-admits.
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        $scrobbler->onPlaybackStopped($stop);
+        $this->assertSame('done', $store->readClaimState('s', 'm'));
+    }
+
+    /** PIN (c) durable: a terminal rejection marks the claim with one warning. */
+    public function testDurableTerminalRejectionMarksClaimOnce(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $this->stubConnectedSession();
+        $this->api->expects(self::exactly(1))->method('scrobble')
+            ->willReturn(LastfmOutcome::failure(16, 'Permission denied'));
+
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        $scrobbler = $this->buildScrobbler($this->track(200), $this->warningCollector($warnings), null, $store);
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        $stop = new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true);
+        $scrobbler->onPlaybackStopped($stop);
+        $scrobbler->onPlaybackStopped($stop);
+
+        $this->assertSame('terminal', $store->readClaimState('s', 'm'));
+        $failures = array_values(array_filter(
+            $warnings,
+            static fn (array $w): bool => $w['message'] === 'Last.fm scrobble submission failed',
+        ));
+        $this->assertCount(1, $failures);
+    }
+
+    /** The durable queue is drainable by ANY worker holding the store. */
+    public function testDurableDrainReplaysDueClaim(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $store->claims['s-old|m-old2'] = self::claimRow('queued', 'u1', 'SK', 'Old Song', 'Artist', 1, time() - 1);
+        $this->stubConnectedSession();
+
+        $seen = [];
+        $this->api->expects(self::exactly(1))->method('scrobble')
+            ->willReturnCallback(function (string $key, string $track) use (&$seen, $store): LastfmOutcome {
+                $seen[] = [$key, $track];
+                $store->markDone('s-old', 'm-old2');
+                return LastfmOutcome::success();
+            });
+
+        // A FRESH scrobbler (new process) drains the durable row on its first event.
+        $scrobbler = $this->buildScrobbler($this->track(200), null, null, $store);
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(10), true));
+        // (no start recorded for s|m: stop refuses before submitting — the drain already ran)
+
+        $this->assertSame([['SK', 'Old Song']], $seen, 'drain replays the snapshot tuple');
+        $this->assertSame('done', $store->readClaimState('s-old', 'm-old2'));
+    }
+
+    /** Durable replay exhaustion marks terminal and warns once (privacy ctx). */
+    public function testDurableDrainExhaustsToTerminalWithWarning(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $store->claims['s-old|m-old2'] = self::claimRow('queued', 'u1', 'SK', 'Old Song', 'Artist', LastfmScrobbler::MAX_SCROBBLE_ATTEMPTS, time() - 1);
+        $this->stubConnectedSession();
+        $this->api->expects(self::exactly(1))->method('scrobble')
+            ->willReturn(LastfmOutcome::failure(8, 'still down', true, null));
+
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        $scrobbler = $this->buildScrobbler($this->track(200), $this->warningCollector($warnings), null, $store);
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(10), true));
+
+        $this->assertSame('terminal', $store->readClaimState('s-old', 'm-old2'));
+        $drops = array_values(array_filter(
+            $warnings,
+            static fn (array $w): bool => $w['message'] === 'Last.fm queued scrobble dropped after exhausting retries',
+        ));
+        $this->assertCount(1, $drops);
+        $this->assertSame('m-old2', $drops[0]['context']['media_item_id']);
+        $this->assertArrayNotHasKey('track', $drops[0]['context']);
+    }
+
+    /** Durable replay of a still-transient job re-queues with the next attempt. */
+    public function testDurableDrainTransientReQueues(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $store->claims['s-old|m-old2'] = self::claimRow('queued', 'u1', 'SK', 'Old Song', 'Artist', 1, time() - 1);
+        $this->stubConnectedSession();
+        $this->api->expects(self::exactly(1))->method('scrobble')
+            ->willReturn(LastfmOutcome::failure(8, 'still down', true, null));
+
+        $scrobbler = $this->buildScrobbler($this->track(200), null, null, $store);
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(10), true));
+
+        $this->assertSame('queued', $store->readClaimState('s-old', 'm-old2'));
+        $this->assertSame(2, $store->claims['s-old|m-old2']['attempts']);
+        $this->assertGreaterThanOrEqual(time() + 59, $store->claims['s-old|m-old2']['not_before_at']);
+    }
+
+    /** Durable mode + unknown start: refuse, warn, and claim NOTHING. */
+    public function testDurableUnknownStartRefusesWithoutClaiming(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $this->stubConnectedSession();
+        $this->api->expects(self::never())->method('scrobble');
+
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        $scrobbler = $this->buildScrobbler($this->track(200), $this->warningCollector($warnings), null, $store);
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+
+        $this->assertSame(
+            ['Last.fm scrobble refused: start offset unknown — refusing to credit the full playhead'],
+            array_column($warnings, 'message'),
+        );
+        $this->assertSame(101, $warnings[0]['context']['playhead_seconds']);
+        $this->assertSame([], $store->claims);
+    }
+
+    /** onDisable's report: in-process depth plus durable depth (or null). */
+    public function testPendingDispositions(): void
+    {
+        $legacy = $this->buildScrobbler($this->track(200));
+        $this->seedQueue($legacy, [$this->queuedJob('Queued-1')]);
+        $this->assertSame(['in_process' => 1, 'durable_queued' => null], $legacy->pendingDispositions());
+
+        $store = new InMemoryPlaybackStateStore();
+        $store->claims['s-old|m-old2'] = self::claimRow('queued', 'u1', 'SK', 'Old Song', 'Artist', 1, time() + 600);
+        $durable = $this->buildScrobbler($this->track(200), null, null, $store);
+        $this->assertSame(['in_process' => 0, 'durable_queued' => 1], $durable->pendingDispositions());
+    }
+
+    /** Purging a dead credential wipes its durable claims too. */
+    public function testPurgeWipesDurableClaimsForUser(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $this->stubConnectedSession();
+        $this->sessions->expects(self::once())->method('delete')->with('u1');
+        $this->api->expects(self::exactly(2))->method('scrobble')->willReturnOnConsecutiveCalls(
+            LastfmOutcome::failure(null, null, true, 30),
+            LastfmOutcome::failure(9, 'Invalid session key'),
+        );
+
+        $scrobbler = $this->buildScrobbler($this->track(200), null, null, $store);
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        $stop = new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true);
+        $scrobbler->onPlaybackStopped($stop); // transient -> durable queued
+        $this->assertSame('queued', $store->readClaimState('s', 'm'));
+
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0)); // re-arm
+        $scrobbler->onPlaybackStopped($stop); // invalid -> purge wipes claims
+
+        $this->assertSame([], $store->claims, 'a purged user leaves no durable claims behind');
+    }
+
+    /** @return callable(string): ?array<string, mixed> */
+    private function track(int $duration): callable
+    {
+        return static fn (string $_id): array => [
+            'title' => 'Song', 'artist' => 'Artist', 'album' => null, 'duration_seconds' => $duration,
+        ];
+    }
+
+    private function stubConnectedSession(): void
+    {
+        $this->sessions->method('findByUserId')->willReturn([
+            'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
+        ]);
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
+    }
+
+    /** @return array<string, mixed> */
+    private static function claimRow(
+        string $state,
+        string $userId = 'u1',
+        string $sessionKey = 'SK',
+        string $track = 'Song',
+        string $artist = 'Artist',
+        int $attempts = 0,
+        int $notBeforeAt = 0,
+    ): array {
+        return [
+            'state' => $state,
+            'user_id' => $userId,
+            'session_key' => $sessionKey,
+            'track' => $track,
+            'artist' => $artist,
+            'album' => null,
+            'timestamp' => time() - 300,
+            'attempts' => $attempts,
+            'not_before_at' => $notBeforeAt,
+        ];
+    }
+}
+
+/**
+ * Array-backed {@see LastfmPlaybackStateStore} for unit venues: same
+ * INSERT-IGNORE claim semantics as the MySQL store, zero wall-clock TTL
+ * interference.
+ */
+final class InMemoryPlaybackStateStore implements LastfmPlaybackStateStore
+{
+    /** @var array<string, array{start_ticks:int, started_at:int, user_id:string}> */
+    public array $starts = [];
+
+    /** @var array<string, array<string, mixed>> */
+    public array $claims = [];
+
+    public function recordStart(string $sessionId, string $mediaItemId, string $userId, int $startTicks, int $startedAt): void
+    {
+        $key = $sessionId . '|' . $mediaItemId;
+        unset($this->claims[$key]);
+        $this->starts[$key] = ['start_ticks' => $startTicks, 'started_at' => $startedAt, 'user_id' => $userId];
+    }
+
+    public function lookupStart(string $sessionId, string $mediaItemId): ?array
+    {
+        $row = $this->starts[$sessionId . '|' . $mediaItemId] ?? null;
+        if ($row === null) {
+            return null;
+        }
+        return ['start_ticks' => (int) $row['start_ticks'], 'started_at' => (int) $row['started_at']];
+    }
+
+    public function claimPair(
+        string $sessionId,
+        string $mediaItemId,
+        string $userId,
+        string $sessionKey,
+        string $track,
+        string $artist,
+        ?string $album,
+        int $timestamp,
+    ): bool {
+        $key = $sessionId . '|' . $mediaItemId;
+        if (isset($this->claims[$key])) {
+            return false;
+        }
+        $this->claims[$key] = [
+            'state' => 'submitting',
+            'user_id' => $userId,
+            'session_key' => $sessionKey,
+            'track' => $track,
+            'artist' => $artist,
+            'album' => $album,
+            'timestamp' => $timestamp,
+            'attempts' => 0,
+            'not_before_at' => 0,
+        ];
+        return true;
+    }
+
+    public function readClaimState(string $sessionId, string $mediaItemId): ?string
+    {
+        $state = $this->claims[$sessionId . '|' . $mediaItemId]['state'] ?? null;
+        return is_string($state) ? $state : null;
+    }
+
+    public function markQueued(string $sessionId, string $mediaItemId, int $attempts, int $notBeforeAt): void
+    {
+        $key = $sessionId . '|' . $mediaItemId;
+        if (!isset($this->claims[$key])) {
+            return;
+        }
+        $this->claims[$key]['state'] = 'queued';
+        $this->claims[$key]['attempts'] = $attempts;
+        $this->claims[$key]['not_before_at'] = $notBeforeAt;
+    }
+
+    public function markDone(string $sessionId, string $mediaItemId): void
+    {
+        $this->setState($sessionId, $mediaItemId, 'done');
+    }
+
+    public function markTerminal(string $sessionId, string $mediaItemId): void
+    {
+        $this->setState($sessionId, $mediaItemId, 'terminal');
+    }
+
+    public function releaseClaim(string $sessionId, string $mediaItemId): void
+    {
+        unset($this->claims[$sessionId . '|' . $mediaItemId]);
+    }
+
+    public function dueClaims(int $limit): array
+    {
+        $rows = [];
+        foreach ($this->claims as $key => $claim) {
+            if ($claim['state'] !== 'queued' || $claim['not_before_at'] > time()) {
+                continue;
+            }
+            [$sessionId, $mediaItemId] = explode('|', $key, 2);
+            $rows[] = [
+                'session_id' => $sessionId,
+                'media_item_id' => $mediaItemId,
+                'user_id' => $claim['user_id'],
+                'session_key' => $claim['session_key'],
+                'track' => $claim['track'],
+                'artist' => $claim['artist'],
+                'album' => $claim['album'],
+                'timestamp' => $claim['timestamp'],
+                'attempts' => $claim['attempts'],
+            ];
+        }
+        usort($rows, static fn (array $a, array $b): int => $a['attempts'] <=> $b['attempts']);
+        return array_slice($rows, 0, $limit);
+    }
+
+    public function deleteClaimsForUser(string $userId): void
+    {
+        foreach ($this->claims as $key => $claim) {
+            if ($claim['user_id'] === $userId) {
+                unset($this->claims[$key]);
+            }
+        }
+    }
+
+    public function queuedClaimCount(): int
+    {
+        $n = 0;
+        foreach ($this->claims as $claim) {
+            if ($claim['state'] === 'queued') {
+                $n++;
+            }
+        }
+        return $n;
+    }
+
+    /** Test convenience: attempts recorded on a stored claim. */
+    public function calls(string $pairKey): ?int
+    {
+        $attempts = $this->claims[$pairKey]['attempts'] ?? null;
+        return is_int($attempts) ? $attempts : null;
+    }
+
+    private function setState(string $sessionId, string $mediaItemId, string $state): void
+    {
+        $key = $sessionId . '|' . $mediaItemId;
+        if (isset($this->claims[$key])) {
+            $this->claims[$key]['state'] = $state;
+            $this->claims[$key]['not_before_at'] = 0;
+        }
     }
 }

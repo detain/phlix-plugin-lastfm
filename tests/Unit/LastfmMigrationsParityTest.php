@@ -41,12 +41,14 @@ namespace Phlix\Tests\Unit\Plugins\Scrobbler\Lastfm;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use Phlix\Plugins\Scrobbler\Lastfm\Database\LastfmMigrationRunner;
+use Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmPlaybackStateTable;
 use Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable;
 use Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\MigrationInterface;
 use PHPUnit\Framework\TestCase;
 
 #[CoversClass(LastfmMigrationRunner::class)]
 #[CoversClass(CreateLastfmSessionsTable::class)]
+#[CoversClass(CreateLastfmPlaybackStateTable::class)]
 #[AllowMockObjectsWithoutExpectations]
 final class LastfmMigrationsParityTest extends TestCase
 {
@@ -70,13 +72,21 @@ final class LastfmMigrationsParityTest extends TestCase
     ];
 
     /**
-     * Plugin tables intentionally without a host mirror. Empty today: every
-     * table this plugin ships is host-mirrored. A new unmirrored table must
-     * land here with a reason (the roster duty is routed to S-03).
+     * Plugin tables intentionally without a host mirror. S-03 discharged
+     * this roster duty: the playback start-state and scrobble-claim tables
+     * are plugin-owned durable state with no server-side twin by design
+     * (the host never reads or writes them).
      *
      * @var list<string>
      */
-    private const NON_MIRRORED_TABLES = [];
+    private const NON_MIRRORED_TABLES = [
+        // Durable per-(session,item) start offsets for cross-worker scrobble
+        // measurement (phlix-lastfm-003) — plugin-only state, no host twin.
+        'lastfm_playback_start',
+        // Atomic INSERT IGNORE scrobble claims + durable retry queue
+        // (phlix-lastfm-003/018/019) — plugin-only state, no host twin.
+        'lastfm_scrobble_claim',
+    ];
 
     private function serverMigrationsDir(): string
     {

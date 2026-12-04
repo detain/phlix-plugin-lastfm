@@ -136,6 +136,12 @@ final class LastfmPluginAdditionalCoverageTest extends TestCase
 
         $events = $plugin->subscribedEvents();
 
+        // A stop is measured against a remembered start (finding 003 law):
+        // an unknown-start stop refuses the inflated playhead instead of
+        // zero-crediting it, so the started closure must run first.
+        $api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
+        $events[PlaybackStarted::class](new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+
         // Invoke the PlaybackStopped closure with 120 seconds played (120 seconds = 1_200_000_000 ticks)
         $playbackStoppedClosure = $events[PlaybackStopped::class];
         $playbackStoppedClosure(new PlaybackStopped('s', 'u1', 'm', 'd', 1_200_000_000, true));

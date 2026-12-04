@@ -11,6 +11,8 @@ declare(strict_types=1);
 
 namespace Phlix\Plugins\Scrobbler\Lastfm\Database;
 
+use Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmPlaybackStateTable;
+
 /**
  * Runs database migrations for the Last.fm plugin.
  *
@@ -44,10 +46,14 @@ final class LastfmMigrationRunner
     /**
      * Ensure the plugin schema is present and in the canonical shape.
      *
-     * Applies the one migration this plugin ships —
-     * {@see \Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable()}
-     * — directly. There is no registry, ordering, or versioning layer:
-     * a future second migration means extending this method deliberately.
+     * Applies the migrations this plugin ships directly: the
+     * host-mirrored {@see \Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable()}
+     * (with its `user_id` parity leg), then the plugin-owned
+     * {@see CreateLastfmPlaybackStateTable()} pair that carries the durable
+     * scrobble state (start offsets + submission claims). There is no
+     * registry, ordering, or versioning layer: the legs run in the order
+     * written, and a future third migration means extending this method
+     * deliberately.
      *
      * CREATE DDL is issued ONLY after a `SHOW TABLES` pre-check proves the
      * table absent (LFM-13 belt). Rationale, kept honest about both layers:
@@ -92,6 +98,13 @@ final class LastfmMigrationRunner
      * session row without a live `user_id` lookup — and their cleanup is a
      * host-side duty. README's "Session-row lifecycle" carries the
      * operator-facing statement of this posture.
+     *
+     * The playback-state duo (`lastfm_playback_start`,
+     * `lastfm_scrobble_claim`) has NO host mirror by design — the tables
+     * exist only for this plugin's own cross-worker dedupe and durable
+     * replay, and are declared in the parity guard's
+     * `NON_MIRRORED_TABLES` roster so the discovery arm keeps its teeth for
+     * any future table.
      */
     public function run(): void
     {
@@ -100,6 +113,16 @@ final class LastfmMigrationRunner
             $migration->up($this->db);
         }
         $migration->ensureUserIdParity($this->db);
+
+        // The durable state pair is gated as ONE leg: both tables ship in a
+        // single migration, and a half-created duo (a crash between the two
+        // CREATEs) must heal on the next ensure — the IF-NOT-EXISTS backstop
+        // skips whichever table already survived. The positive-probe law is
+        // the same as has(): any non-positive shape falls through to the
+        // idempotent CREATE.
+        if (!$this->hasPlaybackState()) {
+            (new CreateLastfmPlaybackStateTable())->up($this->db);
+        }
     }
 
     /**
@@ -114,5 +137,21 @@ final class LastfmMigrationRunner
     {
         $rows = $this->db->query("SHOW TABLES LIKE 'lastfm_sessions'");
         return is_array($rows) && $rows !== [];
+    }
+
+    /**
+     * Positive-probe pair for the two plugin-owned playback-state tables.
+     *
+     * @return bool True only when BOTH probes positively show their table;
+     *               anything else reads as "not proven present" so the
+     *               caller runs the idempotent CREATE pair.
+     */
+    private function hasPlaybackState(): bool
+    {
+        $start = $this->db->query('SHOW TABLES LIKE \'' . CreateLastfmPlaybackStateTable::NAME_START . '\'');
+        $claim = $this->db->query('SHOW TABLES LIKE \'' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '\'');
+
+        return is_array($start) && $start !== []
+            && is_array($claim) && $claim !== [];
     }
 }

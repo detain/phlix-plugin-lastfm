@@ -21,6 +21,8 @@ use Phlix\Plugins\Scrobbler\Lastfm\LastfmSessionRepository;
 use Phlix\Plugins\Scrobbler\Lastfm\PlaybackTicks;
 use Phlix\Shared\Events\Playback\PlaybackStarted;
 use Phlix\Shared\Events\Playback\PlaybackStopped;
+use Psr\Log\LoggerInterface;
+use Psr\Log\NullLogger;
 
 /**
  * Edge case tests for {@see LastfmScrobbler}.
@@ -202,23 +204,34 @@ final class LastfmScrobblerEdgeCasesTest extends TestCase
     }
 
     /**
-     * A stop event whose start the process never saw (worker restart, plugin
-     * enabled mid-track) falls back to measuring from position zero — the
-     * documented degradation, pinned so the fallback itself stays honest.
+     * Findings 034/003 law: a stop whose start this process never saw and
+     * no durable store holds must NOT measure from position zero — the
+     * full playhead would credit the unplayed beginning, the exact false
+     * verdict the rules exist to prevent. The conservative answer is a
+     * refusal plus ONE warning (a durable store supersedes this for the
+     * cross-worker case).
      */
-    public function testStopWithoutStartFallsBackToZeroOffset(): void
+    public function testUnknownStartRefusesInflatedCredit(): void
     {
         $this->sessions->method('findByUserId')->willReturn([
             'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
         ]);
-        $this->api->expects(self::once())->method('scrobble')
-            ->willReturn(LastfmOutcome::success());
+        $this->api->expects(self::never())->method('scrobble');
 
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
         $scrobbler = $this->buildScrobbler(static fn (string $_id) => [
             'title' => 'Song', 'artist' => 'Artist', 'album' => null, 'duration_seconds' => 200,
-        ]);
+        ], $this->warningCollector($warnings));
 
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), false));
+
+        $this->assertSame(
+            ['Last.fm scrobble refused: start offset unknown — refusing to credit the full playhead'],
+            array_column($warnings, 'message'),
+        );
+        $this->assertSame(101, $warnings[0]['context']['playhead_seconds']);
+        $this->assertSame('m', $warnings[0]['context']['media_item_id']);
     }
 
     /**
@@ -240,9 +253,10 @@ final class LastfmScrobblerEdgeCasesTest extends TestCase
         ]);
 
         $scrobbler->onPlaybackStarted(new PlaybackStarted('sess-A', 'u1', 'media-X', 'd', PlaybackTicks::fromSeconds(150)));
-        // Item Y was never started here → zero-offset fallback → 101s watched → scrobble.
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('sess-A', 'u1', 'media-Y', 'd', 0));
+        // Item Y started at 0 → 101 s watched → scrobble; its own key, not X's offset.
         $scrobbler->onPlaybackStopped(new PlaybackStopped('sess-A', 'u1', 'media-Y', 'd', PlaybackTicks::fromSeconds(101), false));
-        // Item X keeps its own offset → 10s watched → refusal.
+        // Item X keeps its own offset → 10 s watched → refusal.
         $scrobbler->onPlaybackStopped(new PlaybackStopped('sess-A', 'u1', 'media-X', 'd', PlaybackTicks::fromSeconds(160), false));
     }
 
@@ -295,12 +309,12 @@ final class LastfmScrobblerEdgeCasesTest extends TestCase
     }
 
     /**
-     * LFM-S2: a TRANSIENT live failure marks the pair as handled, enqueues
-     * the submission exactly once, and a repeat stop for the pair neither
-     * re-submits live nor duplicates the queue entry (the queued job is not
-     * yet due — Retry-After 30s).
+     * Finding 018: a TRANSIENT live failure queues the submission WITHOUT
+     * marking the pair — the duplicate marker suppresses repeat stops only
+     * while the queue entry lives, and a lost entry re-admits instead of
+     * leaving the pair silenced forever.
      */
-    public function testTransientFailureMarksPairEnqueuesOnceAndRepeatStopDoesNotResubmit(): void
+    public function testTransientFailureQueuesWithoutMarkingAndRepeatStopDoesNotResubmit(): void
     {
         $this->sessions->method('findByUserId')->willReturn([
             'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
@@ -316,12 +330,16 @@ final class LastfmScrobblerEdgeCasesTest extends TestCase
         $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(150), false));
 
-        $this->assertCount(1, $this->readProperty($scrobbler, 'scrobbleRetryQueue'), 'enqueued once');
-        $this->assertArrayHasKey('s|m', $this->readProperty($scrobbler, 'scrobbledPairs'), 'pair marked');
+        $queue = $this->readProperty($scrobbler, 'scrobbleRetryQueue');
+        $this->assertCount(1, $queue, 'enqueued once');
+        $this->assertSame('s|m', $queue[0]['pair_key'] ?? null, 'the job carries its pair key');
+        $this->assertArrayNotHasKey('s|m', $this->readProperty($scrobbler, 'scrobbledPairs'), '018: queueing does NOT mark the pair');
+        $this->assertArrayHasKey('s|m', $this->readProperty($scrobbler, 'queuedPairs'), 'a live entry holds a duplicate marker');
 
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(200), true));
 
         $this->assertCount(1, $this->readProperty($scrobbler, 'scrobbleRetryQueue'), 'repeat stop does not re-enqueue');
+        $this->assertArrayNotHasKey('s|m', $this->readProperty($scrobbler, 'scrobbledPairs'));
     }
 
     /**
@@ -356,12 +374,11 @@ final class LastfmScrobblerEdgeCasesTest extends TestCase
     }
 
     /**
-     * The start cache is bounded: once the ceiling is reached the oldest
-     * remembered pair is evicted (FIFO), so a resident worker cannot grow
-     * the map without limit across abandoned sessions. Pinned behaviorally:
-     * after the eviction the first pair behaves like a stop-without-start
-     * (zero fallback → scrobble) while a still-cached pair keeps its 150s
-     * offset (50s watched → refusal).
+     * The start cache is bounded: past the ceiling the entry used least
+     * recently is evicted. A stopped pair whose start was evicted is an
+     * UNKNOWN start — under the conservative law it is refused with a
+     * warning rather than zero-credited, while a still-cached pair keeps
+     * its 150 s offset (50 s watched → quiet rule refusal).
      */
     public function testStartCacheIsBoundedAndEvictsOldest(): void
     {
@@ -369,21 +386,30 @@ final class LastfmScrobblerEdgeCasesTest extends TestCase
             'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
         ]);
         $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
-        $this->api->expects(self::once())->method('scrobble')
-            ->willReturn(LastfmOutcome::success());
+        $this->api->expects(self::never())->method('scrobble');
 
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
         $scrobbler = $this->buildScrobbler(static fn (string $_id) => [
             'title' => 'Song', 'artist' => 'Artist', 'album' => null, 'duration_seconds' => 200,
-        ]);
+        ], $this->warningCollector($warnings));
 
         $pairs = LastfmScrobbler::MAX_START_CACHE + 1;
         for ($i = 0; $i < $pairs; $i++) {
             $scrobbler->onPlaybackStarted(new PlaybackStarted('sess-' . $i, 'u1', 'm', 'd', PlaybackTicks::fromSeconds(150)));
         }
-        $this->assertCount(LastfmScrobbler::MAX_START_CACHE, $this->readStartCache($scrobbler));
+        $this->assertCount(LastfmScrobbler::MAX_START_CACHE, $this->readStartCache($scrobbler), 'the ceiling holds');
 
+        // sess-0's offset was evicted: stop@200 s of a 200 s track would
+        // zero-credit the whole playhead — refused loudly instead.
         $scrobbler->onPlaybackStopped(new PlaybackStopped('sess-0', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(200), true));
+        // sess-1 keeps its 150 s offset: 50 s watched of 200 s — quiet refusal.
         $scrobbler->onPlaybackStopped(new PlaybackStopped('sess-1', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(200), true));
+
+        $this->assertSame(
+            ['Last.fm scrobble refused: start offset unknown — refusing to credit the full playhead'],
+            array_column($warnings, 'message'),
+        );
     }
 
     /**
@@ -421,8 +447,32 @@ final class LastfmScrobblerEdgeCasesTest extends TestCase
     /**
      * @param callable(string): ?array{title: string, artist: string, album: ?string, duration_seconds: ?int} $resolveTrack
      */
-    private function buildScrobbler(callable $resolveTrack): LastfmScrobbler
+    private function buildScrobbler(callable $resolveTrack, ?LoggerInterface $logger = null): LastfmScrobbler
     {
-        return new LastfmScrobbler($this->api, $this->sessions, $resolveTrack);
+        return new LastfmScrobbler($this->api, $this->sessions, $resolveTrack, $logger);
+    }
+
+    /**
+     * A PSR logger that records every warning into the given array.
+     *
+     * @param array<int, array{message: string, context: array<string, mixed>}> $warnings
+     */
+    private function warningCollector(array &$warnings): NullLogger
+    {
+        return new class ($warnings) extends NullLogger {
+            /** @var array<int, array{message: string, context: array<string, mixed>}> */
+            public array $sink;
+
+            /** @param array<int, array{message: string, context: array<string, mixed>}> $sink */
+            public function __construct(array &$sink)
+            {
+                $this->sink = &$sink;
+            }
+
+            public function warning($message, array $context = []): void
+            {
+                $this->sink[] = ['message' => (string) $message, 'context' => $context];
+            }
+        };
     }
 }

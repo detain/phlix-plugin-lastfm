@@ -34,15 +34,37 @@ use Psr\Log\NullLogger;
  * "Listened" is MEASURED, not assumed: the initial `positionTicks` each
  * `phlix.playback.started` carries is remembered per (sessionId,
  * mediaItemId) and subtracted from the stop event's final position, so a
- * session resumed at 75 % is charged the quarter it actually played. Two
- * approximations remain, both deliberate: within one remembered session a
- * scrub forward still counts as listening (the event contract carries no
- * progress stream to do better), and a stop whose start this process never
- * saw (worker restart, plugin enabled mid-track) measures from position
- * zero. `reachedEnd` is deliberately NOT consulted: it states the host's
- * item-consumption verdict (>= 90 % across history), not this session's
- * listening time — passing on it would re-admit exactly the
- * resume-then-finish false scrobble the rule exists to refuse.
+ * session resumed at 75 % is charged the quarter it actually played. One
+ * approximation remains, deliberate: within one remembered session a scrub
+ * forward still counts as listening (the event contract carries no progress
+ * stream to do better). A stop whose start this process never saw (worker
+ * restart, plugin enabled mid-track, or start-cache eviction) no longer
+ * measures from position zero: when the zero-assumed measure WOULD satisfy
+ * the rules the listener REFUSES the scrobble with one warning — a false
+ * credit of the unplayed beginning is exactly the verdict the rules exist
+ * to prevent, so silence beats inflation. `reachedEnd` is deliberately NOT
+ * consulted: it states the host's item-consumption verdict (>= 90 % across
+ * history), not this session's listening time — passing on it would
+ * re-admit exactly the resume-then-finish false scrobble the rule exists to
+ * refuse.
+ *
+ * When a {@see LastfmPlaybackStateStore} is wired (host container), the
+ * start offsets and the per-pair submission verdicts live THERE — durable,
+ * shared across the ~14 resident workers, and surviving restarts: a start
+ * recorded on worker A is measured correctly on worker B, and the
+ * INSERT IGNORE claim on (sessionId, mediaItemId) makes the dedupe atomic
+ * across workers. Durable mode also persists the retry queue (queued rows
+ * are drainable by ANY worker — the queue can no longer strand on a dying
+ * one). With no store the listener keeps the original process-local
+ * semantics (maps + in-memory queue); the cross-worker gaps remain honest
+ * degradations covered by the conservative unknown-start refusal above.
+ *
+ * Verdict law in both modes: a pair is marked only when the submission
+ * SUCCEEDED or was TERMINALLY rejected (a repeat stop must not re-dispatch
+ * a doomed track); a transient failure QUEUES the pair without marking it,
+ * and losing a queued entry (overflow, exhaustion) re-admits the pair to a
+ * later stop instead of suppressing it forever. A new
+ * {@see PlaybackStarted} re-arms the pair either way.
  *
  * @package Phlix\Plugins\Scrobbler\Lastfm
  * @since 1.1.0
@@ -56,17 +78,22 @@ class LastfmScrobbler
     public const MIN_PLAYED_FRACTION = 0.5;
 
     /**
-     * Ceiling of the in-process start-offset cache. Abandoned pairs (started,
-     * never stopped) are evicted FIFO past the ceiling — a resident worker's
-     * map stays bounded at a few tens of kilobytes.
+     * Ceiling of the in-process start-offset cache. Entries are LRU: every
+     * stop lookup re-inserts the pair at the young end, so eviction past
+     * the ceiling (array_shift) drops the LEAST-recently-measured pair. An
+     * evicted pair is indistinguishable from a never-started one at stop
+     * time — it hits the conservative unknown-start refusal, never a
+     * false-zero credit.
      */
     public const MAX_START_CACHE = 256;
 
     /**
      * Where each playback session STARTED, keyed `sessionId|mediaItemId`,
      * valued the initial `positionTicks` of {@see PlaybackStarted}.
-     * Process-local by design (a restart loses it → the documented zero
-     * fallback). A repeat {@see PlaybackStopped} for the same pair keeps
+     * In-process LRU cache: a restart (or eviction) loses it — with a
+     * wired {@see LastfmPlaybackStateStore} the durable row is consulted
+     * on lookup miss, otherwise the documented unknown-start refusal
+     * applies. A repeat {@see PlaybackStopped} for the same pair keeps
      * measuring from it — the host can end a session more than once
      * (markAsWatched, a later clearProgress) — and a new start overwrites.
      *
@@ -75,14 +102,30 @@ class LastfmScrobbler
     private array $startPositions = [];
 
     /**
-     * Pairs (`sessionId|mediaItemId`) whose scrobble already succeeded (or
-     * was handed to the retry queue) — a repeat stop for the same pair must
-     * not submit twice. Cleared by a new {@see PlaybackStarted} for the pair
-     * (a new start is authoritative); bounded like the start cache.
+     * Pairs (`sessionId|mediaItemId`) whose scrobble SUCCEEDED or was
+     * TERMINALLY rejected — a repeat stop for the same pair must not submit
+     * twice, and a rejected track must not re-dispatch forever (019). NOT
+     * set by a transient queue hand-off (018): see
+     * {@see self::$queuedPairs}. LRU-touched on verdict lookup; a new
+     * {@see PlaybackStarted} for the pair clears it (a new start is
+     * authoritative).
      *
      * @var array<string, true>
      */
     private array $scrobbledPairs = [];
+
+    /**
+     * Pairs (`sessionId|mediaItemId`) handed to the in-process retry queue
+     * without completion — a repeat stop must not enqueue a duplicate
+     * submission, but this is NOT a permanent verdict: every path that
+     * loses the queue entry (drain success marks first, exhausted drop,
+     * overflow eviction, session purge) clears the marker, so the next
+     * stop re-admits the pair honestly. Durable mode has no marker — the
+     * claim row carries the same role atomically across workers.
+     *
+     * @var array<string, true>
+     */
+    private array $queuedPairs = [];
 
     /**
      * Bound of the in-process transient scrobble retry queue. Overflow
@@ -110,14 +153,16 @@ class LastfmScrobbler
 
     /**
      * Pending scrobbles whose live attempt hit a TRANSIENT failure.
-     * Process-local by design: a restart loses the queue (each eventual
-     * drop is at least loud in logs; durable offline queues are a
-     * host-level concern, out of plugin scope). `not_before` is in
-     * monotonic seconds ({@see LastfmApi::monotonicSeconds()}) — the same
-     * clock drain maturity is measured against, so a wall-clock step can
-     * neither release immature jobs early nor freeze due ones (031).
+     * In-process mode only (a wired store persists queue rows durably via
+     * {@see self::drainDurableClaims()}): a restart loses these (each
+     * eventual drop is at least loud in logs, and the pair re-admits —
+     * queueing never marked it). `not_before` is in monotonic seconds
+     * ({@see LastfmApi::monotonicSeconds()}) — the same clock drain
+     * maturity is measured against, so a wall-clock step can neither
+     * release immature jobs early nor freeze due ones (031). `pair_key`
+     * ties the job back to its dedupe marker for the loss paths.
      *
-     * @var list<array{user_id:string,media_item_id:string,session_key:string,track:string,artist:string,album:?string,timestamp:int,attempts:int,not_before:float}>
+     * @var list<array{user_id:string,media_item_id:string,session_key:string,track:string,artist:string,album:?string,timestamp:int,attempts:int,not_before:float,pair_key?:string}>
      */
     private array $scrobbleRetryQueue = [];
 
@@ -151,6 +196,14 @@ class LastfmScrobbler
     private bool $schemaEnsured = false;
 
     /**
+     * Durable playback-state store (cross-worker starts + atomic claims),
+     * or null for the original process-local semantics. Every store call
+     * site is failure-contained: a dead store degrades the EVENT to
+     * in-process behavior, never a crash and never a false submit.
+     */
+    private ?LastfmPlaybackStateStore $state;
+
+    /**
      * @param LastfmApi               $api          Last.fm HTTP client.
      * @param LastfmSessionRepository $sessions     Per-user session-key store.
      * @param callable(string): ?array{
@@ -160,6 +213,8 @@ class LastfmScrobbler
      * @param (callable(): void)|null $ensureSchema Deferred, idempotent
      *        schema-ensure hook invoked lazily on the first event (see
      *        {@see self::$ensureSchema}). Null = schema managed elsewhere.
+     * @param LastfmPlaybackStateStore|null $state  Durable start/claim
+     *        store; null = process-local mode (tests, minimal hosts).
      */
     public function __construct(
         private readonly LastfmApi $api,
@@ -167,10 +222,12 @@ class LastfmScrobbler
         callable $resolveTrack,
         ?LoggerInterface $logger = null,
         ?callable $ensureSchema = null,
+        ?LastfmPlaybackStateStore $state = null,
     ) {
         $this->resolveTrack = $resolveTrack;
         $this->logger = $logger ?? new NullLogger();
         $this->ensureSchema = $ensureSchema;
+        $this->state = $state;
     }
 
     /**
@@ -228,6 +285,28 @@ class LastfmScrobbler
         // a user who connects Last.fm (or resolves metadata) only later.
         $this->recordStartOffset($event);
         $this->ensureSchema();
+        // Durable start row after the ensure (the table must exist to be
+        // written). A store miss degrades THIS event to in-process state —
+        // a stop that cannot find the start either way hits the
+        // conservative refusal, never a false credit.
+        if ($this->state !== null) {
+            try {
+                $this->state->recordStart(
+                    $event->sessionId,
+                    $event->mediaItemId,
+                    $event->userId,
+                    max(0, $event->positionTicks),
+                    time(),
+                );
+            } catch (\Throwable $t) {
+                $this->logger->warning('Last.fm scrobble state store unavailable — falling back to in-process state', [
+                    'hook'      => 'playback.started',
+                    'user_id'   => $event->userId,
+                    'exception' => get_class($t),
+                    'error'     => LogSafety::boundedMessage($t),
+                ]);
+            }
+        }
         $session = $this->sessions->findByUserId($event->userId);
         if ($session === null) {
             return;
@@ -266,13 +345,18 @@ class LastfmScrobbler
      * Remember where a session started (see {@see self::$startPositions}).
      *
      * A negative client offset is clamped at the source: subtracting a
-     * negative would inflate the listened time measured at stop.
+     * negative would inflate the listened time measured at stop. A new
+     * start re-arms the pair: it clears BOTH the completion verdict and a
+     * stale queue marker (the previous submission's identity is the past
+     * session, not this one). The write re-inserts at the young end so the
+     * cache order stays least-recently-used-first.
      */
     private function recordStartOffset(PlaybackStarted $event): void
     {
         $key = $event->sessionId . '|' . $event->mediaItemId;
+        unset($this->startPositions[$key]);
         $this->startPositions[$key] = max(0, $event->positionTicks);
-        unset($this->scrobbledPairs[$key]);
+        unset($this->scrobbledPairs[$key], $this->queuedPairs[$key]);
 
         while (count($this->startPositions) > self::MAX_START_CACHE) {
             array_shift($this->startPositions);
@@ -285,6 +369,16 @@ class LastfmScrobbler
         while (count($this->scrobbledPairs) > self::MAX_START_CACHE) {
             array_shift($this->scrobbledPairs);
         }
+    }
+
+    /**
+     * LRU touch: a verdict lookup proves the entry is live, so it moves to
+     * the young end before any eviction pass can reach it.
+     */
+    private function touchScrobbledPair(string $key): void
+    {
+        unset($this->scrobbledPairs[$key]);
+        $this->scrobbledPairs[$key] = true;
     }
 
     /**
@@ -332,7 +426,11 @@ class LastfmScrobbler
         // Replay due transients first — the queue rides on real stop
         // events, so no timer/worker is needed (scrobbles carry explicit
         // timestamps; Last.fm dedups, late arrival is spec-legal).
-        $this->drainRetryQueue();
+        if ($this->state === null) {
+            $this->drainRetryQueue();
+        } else {
+            $this->drainDurableClaims();
+        }
         $session = $this->sessions->findByUserId($event->userId);
         if ($session === null) {
             return;
@@ -349,17 +447,101 @@ class LastfmScrobbler
         }
 
         $duration = is_int($track['duration_seconds'] ?? null) ? $track['duration_seconds'] : null;
+        $album = is_string($track['album'] ?? null) ? $track['album'] : null;
         // Listened time, not playhead position: subtract where this session
-        // started. An unknown start (never recorded here) is the documented
-        // zero-offset fallback.
+        // started. An unknown start (never recorded here, nowhere durable)
+        // refuses rather than crediting the raw playhead.
         $pairKey = $event->sessionId . '|' . $event->mediaItemId;
-        if (isset($this->scrobbledPairs[$pairKey])) {
-            $this->logger->debug('Last.fm scrobble skipped: pair already scrobbled', [
-                'media_item_id' => $event->mediaItemId,
-            ]);
+        $store = $this->state;
+
+        if ($store !== null) {
+            try {
+                $claimState = $store->readClaimState($event->sessionId, $event->mediaItemId);
+            } catch (\Throwable $t) {
+                $this->logger->warning('Last.fm scrobble state store unavailable — falling back to in-process state', [
+                    'hook'      => 'playback.stopped',
+                    'user_id'   => $event->userId,
+                    'exception' => get_class($t),
+                    'error'     => LogSafety::boundedMessage($t),
+                ]);
+                $claimState = null;
+                $store = null; // this event runs the in-process law only
+            }
+            if ($claimState === 'done' || $claimState === 'terminal') {
+                $this->logger->debug('Last.fm scrobble skipped: pair already scrobbled', [
+                    'media_item_id' => $event->mediaItemId,
+                ]);
+                return;
+            }
+            if ($claimState === 'queued' || $claimState === 'submitting') {
+                $this->logger->debug('Last.fm scrobble skipped: pair has an outstanding submission awaiting replay', [
+                    'media_item_id' => $event->mediaItemId,
+                ]);
+                return;
+            }
+        } else {
+            if (isset($this->scrobbledPairs[$pairKey])) {
+                $this->touchScrobbledPair($pairKey);
+                $this->logger->debug('Last.fm scrobble skipped: pair already scrobbled', [
+                    'media_item_id' => $event->mediaItemId,
+                ]);
+                return;
+            }
+            if (isset($this->queuedPairs[$pairKey])) {
+                $this->logger->debug('Last.fm scrobble skipped: pair has an outstanding submission awaiting replay', [
+                    'media_item_id' => $event->mediaItemId,
+                ]);
+                return;
+            }
+        }
+
+        $startTicks = 0;
+        $startKnown = false;
+        if (isset($this->startPositions[$pairKey])) {
+            $startTicks = $this->startPositions[$pairKey];
+            $ticks = $startTicks;
+            unset($this->startPositions[$pairKey]);
+            $this->startPositions[$pairKey] = $ticks; // LRU touch
+            $startKnown = true;
+        } elseif ($store !== null) {
+            try {
+                $stored = $store->lookupStart($event->sessionId, $event->mediaItemId);
+            } catch (\Throwable $t) {
+                $this->logger->warning('Last.fm scrobble state store unavailable — falling back to in-process state', [
+                    'hook'      => 'playback.stopped',
+                    'user_id'   => $event->userId,
+                    'exception' => get_class($t),
+                    'error'     => LogSafety::boundedMessage($t),
+                ]);
+                $stored = null;
+                $store = null; // verdicts cannot be made durable without it
+            }
+            if ($stored !== null) {
+                $startTicks = $stored['start_ticks'];
+                $startKnown = true;
+            }
+        }
+
+        if (!$startKnown) {
+            $playheadSeconds = PlaybackTicks::toSeconds(max(0, $event->finalPositionTicks));
+            if ($this->meetsScrobbleRules($duration, $playheadSeconds)) {
+                $this->logger->warning('Last.fm scrobble refused: start offset unknown — refusing to credit the full playhead', [
+                    'user_id'          => $event->userId,
+                    'media_item_id'    => $event->mediaItemId,
+                    'playhead_seconds' => $playheadSeconds,
+                ]);
+            } else {
+                $this->logger->debug('Last.fm scrobble skipped: rule not satisfied', [
+                    'media_item_id'        => $event->mediaItemId,
+                    'duration_seconds'     => $duration,
+                    'played_seconds'       => $playheadSeconds,
+                    'min_duration_seconds' => self::MIN_DURATION_SECONDS,
+                    'min_played_fraction'  => self::MIN_PLAYED_FRACTION,
+                ]);
+            }
             return;
         }
-        $startTicks = $this->startPositions[$pairKey] ?? 0;
+
         $playedSeconds = PlaybackTicks::toSeconds(max(0, $event->finalPositionTicks - $startTicks));
 
         if (!$this->meetsScrobbleRules($duration, $playedSeconds)) {
@@ -376,17 +558,82 @@ class LastfmScrobbler
         // Last.fm wants the listen-start moment: anchor it to the listened
         // seconds, not to the playhead position.
         $startedAt = time() - $playedSeconds;
-        $outcome = $this->api->scrobble(
-            $session['session_key'],
-            $title,
-            $artist,
-            is_string($track['album'] ?? null) ? $track['album'] : null,
-            $startedAt,
-        );
+        $sessionKey = $session['session_key'];
+
+        if ($store !== null) {
+            try {
+                $won = $store->claimPair(
+                    $event->sessionId,
+                    $event->mediaItemId,
+                    $event->userId,
+                    $sessionKey,
+                    $title,
+                    $artist,
+                    $album,
+                    $startedAt,
+                );
+            } catch (\Throwable $t) {
+                // Durable dedupe is unavailable and cross-worker state is
+                // unknowable — skip the submission conservatively; the next
+                // event retries. A false submit is the worse failure.
+                $this->logger->warning('Last.fm scrobble state store unavailable — submission skipped', [
+                    'user_id'       => $event->userId,
+                    'media_item_id' => $event->mediaItemId,
+                    'exception'     => get_class($t),
+                    'error'         => LogSafety::boundedMessage($t),
+                ]);
+                return;
+            }
+            if (!$won) {
+                $this->logger->debug('Last.fm scrobble skipped: pair claimed concurrently', [
+                    'media_item_id' => $event->mediaItemId,
+                ]);
+                return;
+            }
+        }
+
+        try {
+            $outcome = $this->api->scrobble(
+                $sessionKey,
+                $title,
+                $artist,
+                $album,
+                $startedAt,
+            );
+        } catch (\Throwable $t) {
+            if ($store !== null) {
+                // The submission did not complete: release the claim so the
+                // pair re-admits on the next stop instead of waiting out
+                // the store TTL. Release failure is tolerated — the row
+                // expires on its own.
+                try {
+                    $store->releaseClaim($event->sessionId, $event->mediaItemId);
+                } catch (\Throwable) {
+                }
+            }
+            throw $t;
+        }
         // Twin of the now-playing path: failed submissions are logged,
         // never dropped.
         if ($outcome->success) {
-            $this->markPairScrobbled($pairKey);
+            if ($store !== null) {
+                try {
+                    $store->markDone($event->sessionId, $event->mediaItemId);
+                } catch (\Throwable $t) {
+                    // The API ACCEPTED the scrobble; a lost mark costs at
+                    // most one re-submission later (Last.fm dedups same-
+                    // timestamp replays) — never a crash path.
+                    $this->logger->warning('Last.fm scrobble state store unavailable — falling back to in-process state', [
+                        'hook'      => 'scrobble.mark-done',
+                        'user_id'   => $event->userId,
+                        'exception' => get_class($t),
+                        'error'     => LogSafety::boundedMessage($t),
+                    ]);
+                    $this->markPairScrobbled($pairKey);
+                }
+            } else {
+                $this->markPairScrobbled($pairKey);
+            }
             return;
         }
         $this->logger->warning('Last.fm scrobble submission failed', $outcome->logContext() + [
@@ -397,26 +644,78 @@ class LastfmScrobbler
             return;
         }
         // A transient failure is NOT the end of the story — queue the
-        // submission for replay (attempt 1 spent).
+        // submission for replay (attempt 1 spent). Queueing deliberately
+        // does NOT mark the pair: a lost queue entry must re-admit, not
+        // hide behind a suppression the submission never earned (018).
         if ($outcome->transient) {
-            $this->markPairScrobbled($pairKey);
+            if ($store !== null) {
+                try {
+                    $store->markQueued(
+                        $event->sessionId,
+                        $event->mediaItemId,
+                        1,
+                        (int) ceil(time() + self::retryBackoffSeconds($outcome->retryAfterSeconds, 0.0)),
+                    );
+                } catch (\Throwable $t) {
+                    $this->logger->warning('Last.fm scrobble state store unavailable — queue entry lost', [
+                        'user_id'       => $event->userId,
+                        'media_item_id' => $event->mediaItemId,
+                        'exception'     => get_class($t),
+                        'error'         => LogSafety::boundedMessage($t),
+                    ]);
+                    // Release so the pair re-admits on the next stop.
+                    try {
+                        $store->releaseClaim($event->sessionId, $event->mediaItemId);
+                    } catch (\Throwable) {
+                    }
+                    return;
+                }
+                $this->logger->warning('Last.fm scrobble queued for retry', [
+                    'user_id'             => $event->userId,
+                    'attempt'             => 1,
+                    'retry_after_seconds' => $outcome->retryAfterSeconds,
+                    'durable'             => true,
+                ]);
+                return;
+            }
             $this->enqueueScrobble([
                 'user_id'       => $event->userId,
                 'media_item_id' => $event->mediaItemId,
-                'session_key'   => $session['session_key'],
+                'session_key'   => $sessionKey,
                 'track'       => $title,
                 'artist'      => $artist,
-                'album'       => is_string($track['album'] ?? null) ? $track['album'] : null,
+                'album'       => $album,
                 'timestamp'   => $startedAt,
                 'attempts'    => 1,
                 'not_before'  => LastfmApi::monotonicSeconds() + self::retryBackoffSeconds($outcome->retryAfterSeconds, 0.0),
+                'pair_key'    => $pairKey,
             ]);
+            $this->queuedPairs[$pairKey] = true;
             $this->logger->warning('Last.fm scrobble queued for retry', [
                 'user_id'            => $event->userId,
                 'attempt'            => 1,
                 'retry_after_seconds' => $outcome->retryAfterSeconds,
                 'queue_size'         => count($this->scrobbleRetryQueue),
             ]);
+            return;
+        }
+        // Terminal rejection (019): mark the pair so repeat stops do not
+        // re-dispatch a doomed track forever. The one warning already fired
+        // above; every later repeat is a debug skip.
+        if ($store !== null) {
+            try {
+                $store->markTerminal($event->sessionId, $event->mediaItemId);
+            } catch (\Throwable $t) {
+                $this->logger->warning('Last.fm scrobble state store unavailable — falling back to in-process state', [
+                    'hook'      => 'scrobble.mark-terminal',
+                    'user_id'   => $event->userId,
+                    'exception' => get_class($t),
+                    'error'     => LogSafety::boundedMessage($t),
+                ]);
+                $this->markPairScrobbled($pairKey);
+            }
+        } else {
+            $this->markPairScrobbled($pairKey);
         }
     }
 
@@ -442,7 +741,7 @@ class LastfmScrobbler
     }
 
     /**
-     * Replay due entries of the transient retry queue.
+     * Replay due entries of the transient retry queue (in-process mode).
      *
      * Budgeted ({@see self::MAX_DRAIN_PER_EVENT} per event) so a long
      * outage cannot turn one stop event into a blocking burst; immature
@@ -473,6 +772,13 @@ class LastfmScrobbler
                 $job['timestamp'],
             );
             if ($outcome->success) {
+                // The queue entry earned its verdict: mark completed (the
+                // pair-key was carried by the live stop that queued it) and
+                // release the marker.
+                if (isset($job['pair_key'])) {
+                    $this->markPairScrobbled($job['pair_key']);
+                    unset($this->queuedPairs[$job['pair_key']]);
+                }
                 continue;
             }
             $this->logger->warning('Last.fm queued scrobble attempt failed', $outcome->logContext() + [
@@ -481,6 +787,9 @@ class LastfmScrobbler
             ]);
             if ($outcome->isInvalidSession()) {
                 $this->purgeSessionIfInvalid($outcome, $job['user_id'], $job['session_key']);
+                if (isset($job['pair_key'])) {
+                    unset($this->queuedPairs[$job['pair_key']]);
+                }
                 continue;
             }
             if ($outcome->transient && $job['attempts'] < self::MAX_SCROBBLE_ATTEMPTS) {
@@ -489,6 +798,12 @@ class LastfmScrobbler
                     + self::retryBackoffSeconds($outcome->retryAfterSeconds, self::DEFAULT_RETRY_BACKOFF_SECONDS);
                 $this->enqueueScrobble($job);
                 continue;
+            }
+            // Dropped: the scrobble is LOST, so it must NOT stay suppressed
+            // — clear the marker and let a future stop re-admit honestly
+            // (018: suppression outliving the queue entry was the bug).
+            if (isset($job['pair_key'])) {
+                unset($this->queuedPairs[$job['pair_key']]);
             }
             $this->logger->warning('Last.fm queued scrobble dropped after exhausting retries', [
                 'user_id'       => $job['user_id'],
@@ -500,16 +815,92 @@ class LastfmScrobbler
     }
 
     /**
+     * Replay due claims from the durable queue (store mode).
+     *
+     * Rows survive worker death and restarts — any worker drains them.
+     * Attempt semantics mirror {@see self::drainRetryQueue()}; the submit
+     * tuple (session-key snapshot, timestamp) persisted at queueing time
+     * makes the replay Last.fm-dedup-identical. A throw anywhere leaves
+     * rows untouched (strictly better than the in-process queue's
+     * swap-and-lose) and costs one warning.
+     */
+    private function drainDurableClaims(): void
+    {
+        $store = $this->state;
+        if ($store === null) {
+            return;
+        }
+        try {
+            $due = $store->dueClaims(self::MAX_DRAIN_PER_EVENT);
+            foreach ($due as $job) {
+                $outcome = $this->api->scrobble(
+                    $job['session_key'],
+                    $job['track'],
+                    $job['artist'],
+                    $job['album'],
+                    $job['timestamp'],
+                );
+                if ($outcome->success) {
+                    $store->markDone($job['session_id'], $job['media_item_id']);
+                    continue;
+                }
+                $this->logger->warning('Last.fm queued scrobble attempt failed', $outcome->logContext() + [
+                    'user_id'  => $job['user_id'],
+                    'attempts' => $job['attempts'],
+                ]);
+                if ($outcome->isInvalidSession()) {
+                    $this->purgeSessionIfInvalid($outcome, $job['user_id'], $job['session_key']);
+                    try {
+                        $store->releaseClaim($job['session_id'], $job['media_item_id']);
+                    } catch (\Throwable) {
+                    }
+                    continue;
+                }
+                if ($outcome->transient && $job['attempts'] < self::MAX_SCROBBLE_ATTEMPTS) {
+                    $store->markQueued(
+                        $job['session_id'],
+                        $job['media_item_id'],
+                        $job['attempts'] + 1,
+                        (int) ceil(time() + self::retryBackoffSeconds($outcome->retryAfterSeconds, self::DEFAULT_RETRY_BACKOFF_SECONDS)),
+                    );
+                    continue;
+                }
+                // Terminal / exhausted: mark so the pair stops re-dispatching
+                // (019 law); the WARNING carries NO track/artist (privacy
+                // pins mirrored from the in-process drain).
+                $store->markTerminal($job['session_id'], $job['media_item_id']);
+                $this->logger->warning('Last.fm queued scrobble dropped after exhausting retries', [
+                    'user_id'       => $job['user_id'],
+                    'attempts'      => $job['attempts'],
+                    'media_item_id' => $job['media_item_id'],
+                    'max_attempts'  => self::MAX_SCROBBLE_ATTEMPTS,
+                ]);
+            }
+        } catch (\Throwable $t) {
+            $this->logger->warning('Last.fm scrobble state store unavailable — falling back to in-process state', [
+                'hook'      => 'scrobble.drain',
+                'exception' => get_class($t),
+                'error'     => LogSafety::boundedMessage($t),
+            ]);
+        }
+    }
+
+    /**
      * Append to the bounded queue, evicting the oldest entry (loudly) past
      * the ceiling.
      *
-     * @param array{user_id:string,media_item_id:string,session_key:string,track:string,artist:string,album:?string,timestamp:int,attempts:int,not_before:float} $job
+     * @param array{user_id:string,media_item_id:string,session_key:string,track:string,artist:string,album:?string,timestamp:int,attempts:int,not_before:float,pair_key?:string} $job
      */
     private function enqueueScrobble(array $job): void
     {
         $this->scrobbleRetryQueue[] = $job;
         while (count($this->scrobbleRetryQueue) > self::MAX_RETRY_QUEUE_SIZE) {
-            array_shift($this->scrobbleRetryQueue);
+            $evicted = array_shift($this->scrobbleRetryQueue);
+            if (isset($evicted['pair_key'])) {
+                // The evicted job is LOST — its marker must go too, or the
+                // pair hides behind a suppression no queue entry backs (018).
+                unset($this->queuedPairs[$evicted['pair_key']]);
+            }
             $this->logger->warning('Last.fm scrobble retry queue overflow — oldest submission dropped', [
                 'max_queue_size' => self::MAX_RETRY_QUEUE_SIZE,
             ]);
@@ -518,14 +909,47 @@ class LastfmScrobbler
 
     /**
      * A dead credential's pending replays are dead too: drop the user's
-     * queued jobs when their session is purged.
+     * queued jobs when their session is purged (markers go with them —
+     * re-connection and a fresh start re-arm the pair).
      */
     private function dropQueuedForUser(string $userId): void
     {
         $this->scrobbleRetryQueue = array_values(array_filter(
             $this->scrobbleRetryQueue,
-            static fn (array $job): bool => $job['user_id'] !== $userId,
+            function (array $job) use ($userId): bool {
+                if ($job['user_id'] === $userId) {
+                    if (isset($job['pair_key'])) {
+                        unset($this->queuedPairs[$job['pair_key']]);
+                    }
+                    return false;
+                }
+                return true;
+            },
         ));
+    }
+
+    /**
+     * Queue dispositions for the disable-time disclosure
+     * ({@see LastfmPlugin::onDisable()}) — one snapshot line, never throws:
+     * the durable count is best-effort (null when the store is absent or
+     * unreachable at that moment).
+     *
+     * @return array{in_process:int,durable_queued:int|null}
+     */
+    public function pendingDispositions(): array
+    {
+        $durable = null;
+        if ($this->state !== null) {
+            try {
+                $durable = $this->state->queuedClaimCount();
+            } catch (\Throwable) {
+                $durable = null;
+            }
+        }
+        return [
+            'in_process'     => count($this->scrobbleRetryQueue),
+            'durable_queued' => $durable,
+        ];
     }
 
     /**
@@ -569,6 +993,9 @@ class LastfmScrobbler
             }
             $this->sessions->delete($userId);
             $this->dropQueuedForUser($userId);
+            if ($this->state !== null) {
+                $this->state->deleteClaimsForUser($userId);
+            }
             $this->logger->warning('Last.fm session cleared — the API rejected the stored session key; reconnect required', [
                 'user_id'    => $userId,
                 'error_code' => $outcome->errorCode,

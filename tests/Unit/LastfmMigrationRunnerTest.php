@@ -82,16 +82,22 @@ final class LastfmMigrationRunnerTest extends TestCase
 
         $ddl = $this->ddlOf($queries);
         self::assertCount(
-            2,
+            6,
             $ddl,
-            'run() should issue its migration each call while the pre-check reports the table absent',
+            'run() should issue BOTH migrations each call while the pre-checks report the tables absent (three tables x two runs)',
         );
         foreach ($ddl as $sql) {
             self::assertMatchesRegularExpression(
-                '/CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+`lastfm_sessions`/i',
+                '/CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+`(lastfm_sessions|lastfm_playback_start|lastfm_scrobble_claim)`/i',
                 $sql,
-                'migration must be idempotent (CREATE TABLE IF NOT EXISTS)',
+                'migrations must be idempotent (CREATE TABLE IF NOT EXISTS)',
             );
+        }
+        foreach (['lastfm_sessions', 'lastfm_playback_start', 'lastfm_scrobble_claim'] as $table) {
+            self::assertCount(2, array_values(array_filter(
+                $ddl,
+                static fn (string $q): bool => (bool) preg_match('/`' . $table . '`/i', $q),
+            )), $table . ' is created once per run()');
         }
     }
 
@@ -136,7 +142,7 @@ final class LastfmMigrationRunnerTest extends TestCase
 
         self::assertSame([], $this->ddlOf($queries), 'a present table must mean zero CREATE reaches the server');
         self::assertSame([], $this->alterOf($queries), 'a canonical VARCHAR(36) column must mean zero ALTER');
-        self::assertCount(2, $queries, 'only the two read-only probes are issued');
+        self::assertCount(4, $queries, 'read-only probes only: sessions SHOW, parity info probe, and the two playback-state SHOW probes');
     }
 
     /**
@@ -158,7 +164,7 @@ final class LastfmMigrationRunnerTest extends TestCase
 
         (new LastfmMigrationRunner($conn))->run();
 
-        self::assertCount(1, $this->ddlOf($queries), 'an unproven table still gets the idempotent CREATE');
+        self::assertCount(3, $this->ddlOf($queries), 'unproven tables still get the idempotent CREATEs (sessions + both playback-state legs)');
     }
 
     /**
@@ -176,15 +182,22 @@ final class LastfmMigrationRunnerTest extends TestCase
         (new LastfmMigrationRunner($conn))->run();
 
         $ddl = $this->ddlOf($queries);
-        self::assertCount(1, $ddl, 'one migration is issued per run() when the probe reports the table absent');
+        self::assertCount(3, $ddl, 'three CREATEs per fresh run(): sessions + playback start + scrobble claim');
+        $sessions = '';
+        foreach ($ddl as $sql) {
+            if (str_contains($sql, '`lastfm_sessions`')) {
+                $sessions = $sql;
+            }
+        }
+        self::assertNotSame('', $sessions, 'the sessions CREATE must be among the fresh-install DDL');
         self::assertStringContainsString(
             'When the user authorized access',
-            $ddl[0],
+            $sessions,
             'the connected_at comment must use the repo register (American "authorized")',
         );
         self::assertStringNotContainsString(
             'authorised',
-            $ddl[0],
+            implode(' ', $ddl),
             'no British variant may ship into the fresh-install schema',
         );
     }
@@ -286,5 +299,75 @@ final class LastfmMigrationRunnerTest extends TestCase
             self::assertStringNotContainsString('username', $sql);
             self::assertStringNotContainsString('idx_lastfm_sessions_username', $sql);
         }
+    }
+
+    /**
+     * S-03 legs: a fresh install creates BOTH plugin-owned playback tables
+     * behind the SHOW pre-check, in the replay-safe IF NOT EXISTS spelling.
+     */
+    public function testPlaybackStateLegsCreateBothPluginTablesBehindShowGates(): void
+    {
+        $queries = [];
+        $conn = $this->createMock(\Workerman\MySQL\Connection::class);
+        $this->recorder($conn, $queries);
+
+        (new LastfmMigrationRunner($conn))->run();
+
+        $ddl = $this->ddlOf($queries);
+        $start = array_values(array_filter(
+            $ddl,
+            static fn (string $sql): bool => (bool) preg_match('/CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+`lastfm_playback_start`/i', $sql),
+        ));
+        $claim = array_values(array_filter(
+            $ddl,
+            static fn (string $sql): bool => (bool) preg_match('/CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+`lastfm_scrobble_claim`/i', $sql),
+        ));
+        self::assertCount(1, $start, 'the start-state table ships behind the SHOW pre-check');
+        self::assertCount(1, $claim, 'the claim table ships behind the SHOW pre-check');
+    }
+
+    /** When every table is already present, run() touches no DDL at all. */
+    public function testPlaybackStateLegsIssueNoDdlWhenAllTablesPresent(): void
+    {
+        $queries = [];
+        $conn = $this->createMock(\Workerman\MySQL\Connection::class);
+        $conn->method('query')->willReturnCallback(static function (string $sql) use (&$queries): array {
+            $queries[] = $sql;
+            if (preg_match('/SHOW\s+TABLES/i', $sql)) {
+                return [['Tables_in_phlix' => 'anything']];
+            }
+            if (preg_match('/information_schema/i', $sql)) {
+                return [['COLUMN_TYPE' => 'varchar(36)']];
+            }
+            return [];
+        });
+
+        (new LastfmMigrationRunner($conn))->run();
+
+        self::assertSame([], $this->ddlOf($queries), 'no CREATE when all three tables are proven present');
+        self::assertSame([], $this->alterOf($queries), 'no ALTER when the sessions column already matches');
+    }
+
+    /** down() for the playback duo is the uninstall leg: replay-safe drops only. */
+    public function testPlaybackStateDownDropsBothPluginTablesIdempotently(): void
+    {
+        $queries = [];
+        $conn = $this->createMock(\Workerman\MySQL\Connection::class);
+        $this->recorder($conn, $queries);
+
+        $migration = new \Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmPlaybackStateTable();
+        $migration->down($conn);
+        $migration->down($conn);
+
+        self::assertSame(
+            [
+                'DROP TABLE IF EXISTS `lastfm_playback_start`',
+                'DROP TABLE IF EXISTS `lastfm_scrobble_claim`',
+                'DROP TABLE IF EXISTS `lastfm_playback_start`',
+                'DROP TABLE IF EXISTS `lastfm_scrobble_claim`',
+            ],
+            $queries,
+            'down() must issue only the replay-safe drops, in create order',
+        );
     }
 }

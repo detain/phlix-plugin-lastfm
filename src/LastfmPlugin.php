@@ -119,12 +119,18 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
         // schema-ensure hook instead of running migrations here. The
         // migration fires lazily on the first playback event this worker
         // actually processes — never across ~14 workers at boot.
+        //
+        // The durable playback-state store (starts + atomic claims shared
+        // across workers) is resolved the same lazy way: constructing it
+        // performs zero I/O, and when the host has no binding the
+        // scrobbler stays in its honest process-local mode.
         $this->scrobbler = new LastfmScrobbler(
             $api,
             $sessions,
             $resolveTrack,
             $this->logger,
             $this->makeSchemaEnsurer($container),
+            $this->resolvePlaybackState($container),
         );
 
         $this->logger->info('Last.fm plugin enabled');
@@ -141,10 +147,30 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * (replay-safe `DROP TABLE IF EXISTS`). Plugin runtime never drops
      * the table: the host mirrors its shape, and enable/disable toggles
      * must not destroy members' session keys.
+     *
+     * Pending scrobbles get a disposition line (018): durable queued rows
+     * survive for any worker's next drain; in-process queue entries die
+     * with the object — the count is logged so the loss is loud, never
+     * silent.
      */
     public function onDisable(): void
     {
+        $scrobbler = $this->scrobbler;
         $this->scrobbler = null;
+        if ($scrobbler === null) {
+            return;
+        }
+        try {
+            $dispositions = $scrobbler->pendingDispositions();
+            $this->logger->info('Last.fm plugin disabled — pending scrobble state', [
+                'in_process_queued' => $dispositions['in_process'],
+                'durable_queued'    => $dispositions['durable_queued'],
+            ]);
+        } catch (\Throwable $t) {
+            $this->logger->debug('Last.fm pending-scrobble disposition log failed', [
+                'error' => LogSafety::boundedMessage($t),
+            ]);
+        }
     }
 
     /**
@@ -187,6 +213,33 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
     public function getPluginName(): string
     {
         return self::PLUGIN_NAME;
+    }
+
+    /**
+     * Resolve the durable {@see LastfmPlaybackStateStore} from the
+     * container, or null when the host has no binding.
+     *
+     * Boot-safe by construction: resolving the MySQL-backed store hands
+     * over a live `Connection` reference but issues ZERO queries — the
+     * schema-ensure hook (deferred to the first event, see
+     * {@see self::makeSchemaEnsurer()}) creates the tables before the
+     * store's first write. A missing or broken binding degrades the
+     * plugin to its honest process-local mode rather than refusing to
+     * enable: scrobbling keeps working exactly as it did before durable
+     * state existed.
+     */
+    private function resolvePlaybackState(ContainerInterface $container): ?LastfmPlaybackStateStore
+    {
+        try {
+            $store = $container->get(LastfmMysqlPlaybackStateStore::class);
+        } catch (\Throwable $e) {
+            $this->logger->debug('Last.fm playback state store unavailable — using in-process state', [
+                'error' => LogSafety::boundedMessage($e),
+            ]);
+            return null;
+        }
+
+        return $store instanceof LastfmPlaybackStateStore ? $store : null;
     }
 
     /**

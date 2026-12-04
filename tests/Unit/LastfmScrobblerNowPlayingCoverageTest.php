@@ -150,6 +150,10 @@ final class LastfmScrobblerNowPlayingCoverageTest extends TestCase
             'title' => 'Song Title', 'artist' => 'Artist', 'album' => 'The Album', 'duration_seconds' => 200,
         ]);
 
+        // S-lastfm-03 law: a stop is measured from a RECORDED start — the
+        // session began at position zero here.
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+
         // User plays 120 seconds out of 200 = 60% which is > 50%, and duration > 30s
         $scrobbler->onPlaybackStopped(
             new PlaybackStopped('s', 'u1', 'm', 'd', 1_200_000_000, true)
