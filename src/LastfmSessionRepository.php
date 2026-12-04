@@ -31,9 +31,11 @@ use Workerman\MySQL\Connection;
  * owns the table and the live writer, and the cipher leg the host could
  * wire is server-internal (trakt's `SodiumTokenCipher` shape) with no
  * phlix-shared interface yet — a plugin cannot depend on either directly.
- * This repository performs NO decryption: reads return the stored value
- * verbatim, so callers must not point it at rows written by a future host
- * cipher until that seam lands.
+ * This repository performs NO decryption: a well-formed stored value is
+ * read back as stored (subject only to the shared session-field boundary
+ * of {@see LastfmApi::normalizeSessionField()} — trim, byte cap, and
+ * control/format rejection, phlix-lastfm-028), so callers must not point
+ * it at rows written by a future host cipher until that seam lands.
  *
  * @package Phlix\Plugins\Scrobbler\Lastfm
  * @since 1.1.0
@@ -53,9 +55,15 @@ class LastfmSessionRepository
      * @param string $userId Phlix user UUID.
      *
      * @return array{user_id: string, session_key: string, connected_at: string}|null
-     *         Session row or null when the user has not connected Last.fm.
-     *         `session_key` is returned verbatim from storage — there is no
-     *         decrypt leg here (see the class docblock's at-rest posture).
+     *         Session row or null when the user has not connected Last.fm —
+     *         or when the stored `session_key` fails the shared
+     *         session-field boundary {@see LastfmApi::normalizeSessionField()}
+     *         (phlix-lastfm-028: a malformed stored row refuses to load,
+     *         so scrobbling goes inert instead of feeding a corrupt key
+     *         into signed dispatch). There is still NO decrypt leg here:
+     *         a well-formed stored value is returned as stored, subject to
+     *         the same trim the wire path applies (see the class
+     *         docblock's at-rest posture).
      */
     public function findByUserId(string $userId): ?array
     {
@@ -71,9 +79,15 @@ class LastfmSessionRepository
             return null;
         }
         $userIdVal = $row['user_id'] ?? null;
-        $sessionKey = $row['session_key'] ?? null;
         $connectedAt = $row['connected_at'] ?? null;
-        if (!is_string($userIdVal) || !is_string($sessionKey) || $sessionKey === '' || !is_string($connectedAt)) {
+        if (!is_string($userIdVal) || !is_string($connectedAt)) {
+            return null;
+        }
+        // One boundary, both roads: the SAME parse the wire answer gets in
+        // LastfmApi::getSession() guards the read path here, so the DB is
+        // never trusted more loosely than the API response (phlix-lastfm-028).
+        $sessionKey = LastfmApi::normalizeSessionField($row['session_key'] ?? null);
+        if ($sessionKey === null) {
             return null;
         }
         return [

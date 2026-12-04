@@ -104,6 +104,40 @@ final class LastfmSessionRepositoryEdgeCasesTest extends TestCase
     }
 
     /**
+     * phlix-lastfm-028: a stored key that trims to empty is the same
+     * refusal the wire path issues — it must not load as a session.
+     */
+    public function testFindByUserIdRefusesWhitespaceOnlyStoredSessionKey(): void
+    {
+        $this->db->expects(self::once())
+            ->method('query')
+            ->willReturn([
+                ['user_id' => 'user-1', 'session_key' => " \t\n ", 'connected_at' => '2024-01-01 00:00:00'],
+            ]);
+
+        $this->assertNull($this->repo->findByUserId('user-1'));
+    }
+
+    /**
+     * phlix-lastfm-028: the shared guard TRIMS before it judges, so a
+     * stored key with surrounding whitespace loads as its trimmed value
+     * (the wire path stores what the caller saw after the same trim).
+     */
+    public function testFindByUserIdLoadsTrimmedStoredSessionKey(): void
+    {
+        $this->db->expects(self::once())
+            ->method('query')
+            ->willReturn([
+                ['user_id' => 'user-1', 'session_key' => ' SK-7 ', 'connected_at' => '2024-01-01 00:00:00'],
+            ]);
+
+        $result = $this->repo->findByUserId('user-1');
+
+        $this->assertNotNull($result);
+        $this->assertSame('SK-7', $result['session_key']);
+    }
+
+    /**
      * Test that delete issues the correct query with userId parameter.
      */
     public function testDeleteCallsQueryWithCorrectUserId(): void

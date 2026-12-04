@@ -217,13 +217,21 @@ class LastfmApi
     }
 
     /**
-     * Parse a session field arriving from the wire into the shape the
-     * VARCHAR(64) columns accept — trimmed, non-empty, ≤64 bytes, and
-     * rejected outright if it carries a C0, DEL, C1, or Unicode format
-     * (\p{Cf}) character — or refuse it (null) at the boundary. Detection
-     * is delegated to {@see LogSafety::containsControlOrFormatCharacter()},
-     * the same character class {@see LogSafety::scrubbed()} neutralizes in
-     * response text (phlix-lastfm-026).
+     * Parse a session field into the shape the VARCHAR(64) columns accept —
+     * trimmed, non-empty, ≤64 bytes, and rejected outright if it carries a
+     * C0, DEL, C1, or Unicode format (\p{Cf}) character — or refuse it
+     * (null) at the boundary. Detection is delegated to
+     * {@see LogSafety::containsControlOrFormatCharacter()}, the same
+     * character class {@see LogSafety::scrubbed()} neutralizes in response
+     * text (phlix-lastfm-026).
+     *
+     * This is the ONE session-field boundary, applied on both roads into
+     * the plugin: the wire answer in {@see self::getSession()} and the
+     * stored row read back by `LastfmSessionRepository::findByUserId()`
+     * (phlix-lastfm-028 — the read path previously admitted any non-empty
+     * string, so an oversized or control-bearing row — however it got
+     * into the table, e.g. a manual SQL write — flowed straight into
+     * signed dispatch and logs).
      *
      * The byte cap is deliberately stricter than the column's character
      * count. The guarantees this boundary holds are exactly trim, the byte
@@ -236,7 +244,7 @@ class LastfmApi
      * persisted write is host-mirrored reference code with zero runtime
      * callers — the live writer is the host.
      */
-    private static function normalizeSessionField(mixed $value): ?string
+    public static function normalizeSessionField(mixed $value): ?string
     {
         if (!is_string($value)) {
             return null;

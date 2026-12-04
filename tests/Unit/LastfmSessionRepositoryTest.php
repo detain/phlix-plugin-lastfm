@@ -13,6 +13,7 @@ namespace Phlix\Tests\Unit\Plugins\Scrobbler\Lastfm;
 
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmSessionRepository;
 use Workerman\MySQL\Connection;
@@ -64,6 +65,61 @@ final class LastfmSessionRepositoryTest extends TestCase
     public function testFindByUserIdReturnsNullWhenColumnsMistyped(): void
     {
         $this->db->method('query')->willReturn([['user_id' => 1, 'session_key' => null, 'connected_at' => null]]);
+        $this->assertNull($this->repo->findByUserId('user-1'));
+    }
+
+    /**
+     * phlix-lastfm-028: the read path applies the SAME session-field
+     * boundary as the wire path (LastfmApi::normalizeSessionField —
+     * trim / ≤64 bytes / no control or format characters). A stored row
+     * exceeding the byte cap refuses to load (null ⇒ scrobble inert)
+     * instead of flowing into signed dispatch and logs.
+     */
+    public function testFindByUserIdRefusesOversizedStoredSessionKey(): void
+    {
+        $this->db->method('query')->willReturn([
+            ['user_id' => 'user-1', 'session_key' => str_repeat('A', 65), 'connected_at' => '2024-01-01 00:00:00'],
+        ]);
+        $this->assertNull($this->repo->findByUserId('user-1'));
+    }
+
+    /**
+     * The byte cap is ≤, not <: a key at exactly the ceiling loads
+     * unchanged, pinning the shared constant rather than an off-by-one.
+     */
+    public function testFindByUserIdAcceptsSessionKeyAtExactByteCeiling(): void
+    {
+        $key = str_repeat('A', 64);
+        $this->db->method('query')->willReturn([
+            ['user_id' => 'user-1', 'session_key' => $key, 'connected_at' => '2024-01-01 00:00:00'],
+        ]);
+        $row = $this->repo->findByUserId('user-1');
+        $this->assertNotNull($row);
+        $this->assertSame($key, $row['session_key']);
+    }
+
+    /**
+     * phlix-lastfm-028: control characters baked into a stored row (C0,
+     * C1 as legal UTF-8, or a Unicode format char — the class widened by
+     * S-lastfm-08) reject the load outright.
+     */
+    public static function provideStoredSessionKeysCarryingForbiddenCharacters(): array
+    {
+        return [
+            'C0 byte (ESC)' => ["SK\u{001B}1337"],
+            'C0 byte (NUL-class SOH)' => ["SK\x01injected"],
+            'DEL' => ["SK\x7F"],
+            'C1 as legal UTF-8 (CSI)' => ["SK\u{009B}0m"],
+            'Unicode format char (zero-width space)' => ["SK\u{200B}"],
+        ];
+    }
+
+    #[DataProvider('provideStoredSessionKeysCarryingForbiddenCharacters')]
+    public function testFindByUserIdRefusesControlCharBearingStoredSessionKey(string $stored): void
+    {
+        $this->db->method('query')->willReturn([
+            ['user_id' => 'user-1', 'session_key' => $stored, 'connected_at' => '2024-01-01 00:00:00'],
+        ]);
         $this->assertNull($this->repo->findByUserId('user-1'));
     }
 
