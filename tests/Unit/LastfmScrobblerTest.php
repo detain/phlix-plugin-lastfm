@@ -1199,14 +1199,16 @@ final class LastfmScrobblerTest extends TestCase
     /**
      * @param callable(string): ?array{title: string, artist: string, album: ?string, duration_seconds: ?int} $resolveTrack
      * @param (callable(): void)|null $ensurer Deferred schema-ensure hook (LFM-13 tests).
+     * @param (callable(array, callable): bool)|null $deferred Deferred dispatch seam (S-lastfm-04b tests).
      */
     private function buildScrobbler(
         callable $resolveTrack,
         ?\Psr\Log\LoggerInterface $logger = null,
         ?callable $ensurer = null,
         ?LastfmPlaybackStateStore $store = null,
+        ?callable $deferred = null,
     ): LastfmScrobbler {
-        return new LastfmScrobbler($this->api, $this->sessions, $resolveTrack, $logger, $ensurer, $store);
+        return new LastfmScrobbler($this->api, $this->sessions, $resolveTrack, $logger, $ensurer, $store, $deferred);
     }
 
     /**
@@ -2440,6 +2442,437 @@ final class LastfmScrobblerTest extends TestCase
     }
 
     /** @return callable(string): ?array<string, mixed> */
+    /**
+     * Seam factory for the S-lastfm-04b tests: records every submission,
+     * exposes the completion hooks, and accepts only the named methods
+     * (anything else declines so the handler falls back to inline dispatch
+     * with the unconstrained api mock answering it).
+     *
+     * @param array<int, array<string, mixed>> $submissions
+     * @param array<int, callable(?\Throwable, ?LastfmOutcome): void> $completes
+     *
+     * @return (callable(array, callable): bool)
+     */
+    private function deferredSeam(array &$submissions, array &$completes, string ...$accept): callable
+    {
+        return static function (array $submission, callable $complete) use (&$submissions, &$completes, $accept): bool {
+            $submissions[] = $submission;
+
+            if (!in_array($submission['method'], $accept, true)) {
+                return false;
+            }
+
+            $completes[] = $complete;
+
+            return true;
+        };
+    }
+
+    /**
+     * @param array<int, array<string, mixed>> $submissions
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    private function scrobbleOnly(array $submissions): array
+    {
+        return array_values(array_filter(
+            $submissions,
+            static fn (array $s): bool => $s['method'] === 'scrobble',
+        ));
+    }
+
+    /** phlix-lastfm-004 leg 1: an accepted submission means ZERO inline dispatch on the request. */
+    public function testDeferredAcceptedHandlerReturnsWithoutAwaitingVerdict(): void
+    {
+        $this->stubConnectedSession();
+        $this->api->expects(self::never())->method('scrobble');
+        $this->api->expects(self::never())->method('updateNowPlaying');
+
+        /** @var array<int, array<string, mixed>> $submissions */
+        $submissions = [];
+        /** @var array<int, callable(?\Throwable, ?LastfmOutcome): void> $completes */
+        $completes = [];
+        $scrobbler = $this->buildScrobbler(
+            $this->track(200),
+            null,
+            null,
+            null,
+            $this->deferredSeam($submissions, $completes, 'scrobble', 'now-playing'),
+        );
+
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+
+        $this->assertCount(2, $submissions);
+        $this->assertSame('now-playing', $submissions[0]['method']);
+        $this->assertSame('scrobble', $submissions[1]['method']);
+        $this->assertSame('SK', $submissions[1]['session_key']);
+        $this->assertSame('Song', $submissions[1]['track']);
+        $this->assertSame('Artist', $submissions[1]['artist']);
+        $this->assertIsInt($submissions[1]['timestamp']);
+        $this->assertCount(2, $completes);
+    }
+
+    /** Durable: deferred success settles onto the claim row like an inline verdict. */
+    public function testDeferredCompletionSuccessMarksDurableClaim(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $this->stubConnectedSession();
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
+        $this->api->expects(self::never())->method('scrobble');
+
+        /** @var array<int, array<string, mixed>> $submissions */
+        $submissions = [];
+        /** @var array<int, callable(?\Throwable, ?LastfmOutcome): void> $completes */
+        $completes = [];
+        $scrobbler = $this->buildScrobbler(
+            $this->track(200),
+            null,
+            null,
+            $store,
+            $this->deferredSeam($submissions, $completes, 'scrobble'),
+        );
+
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+        $this->assertSame('submitting', $store->readClaimState('s', 'm'));
+
+        ($completes[0])(null, LastfmOutcome::success());
+        $this->assertSame('done', $store->readClaimState('s', 'm'));
+
+        // Repeat stop after the verdict: hoisted durable skip, no re-dispatch.
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+        $this->assertCount(1, $this->scrobbleOnly($submissions));
+    }
+
+    /** Durable: a deferred transient queues exactly like the inline table, attempts=1. */
+    public function testDeferredCompletionTransientQueuesDurable(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $this->stubConnectedSession();
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
+
+        /** @var array<int, array<string, mixed>> $submissions */
+        $submissions = [];
+        /** @var array<int, callable(?\Throwable, ?LastfmOutcome): void> $completes */
+        $completes = [];
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        $scrobbler = $this->buildScrobbler(
+            $this->track(200),
+            $this->warningCollector($warnings),
+            null,
+            $store,
+            $this->deferredSeam($submissions, $completes, 'scrobble'),
+        );
+
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+
+        ($completes[0])(null, LastfmOutcome::failure(8, 'Operation failed', true, 30));
+
+        $this->assertSame('queued', $store->readClaimState('s', 'm'));
+        $this->assertSame(1, $store->claims['s|m']['attempts']);
+        $this->assertGreaterThanOrEqual(time() + 29, $store->claims['s|m']['not_before_at']);
+        $this->assertContains('Last.fm scrobble queued for retry', array_column($warnings, 'message'));
+
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+        $this->assertCount(1, $this->scrobbleOnly($submissions));
+    }
+
+    /** Durable: the deferred invalid-session arm purges through the snapshot key. */
+    public function testDeferredCompletionInvalidSessionPurgesSnapshot(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $this->stubConnectedSession();
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
+        $this->sessions->expects(self::once())->method('delete')->with('u1', 'SK');
+
+        /** @var array<int, array<string, mixed>> $submissions */
+        $submissions = [];
+        /** @var array<int, callable(?\Throwable, ?LastfmOutcome): void> $completes */
+        $completes = [];
+        $scrobbler = $this->buildScrobbler(
+            $this->track(200),
+            null,
+            null,
+            $store,
+            $this->deferredSeam($submissions, $completes, 'scrobble'),
+        );
+
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+        ($completes[0])(null, LastfmOutcome::failure(9, 'Invalid session key - Please re-authenticate'));
+    }
+
+    /** Durable: the transport-error arm releases the claim and NEVER rethrows into a handler that already returned. */
+    public function testDeferredTransportErrorReleasesClaim(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $this->stubConnectedSession();
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
+        $this->api->expects(self::never())->method('scrobble');
+
+        /** @var array<int, array<string, mixed>> $submissions */
+        $submissions = [];
+        /** @var array<int, callable(?\Throwable, ?LastfmOutcome): void> $completes */
+        $completes = [];
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        $scrobbler = $this->buildScrobbler(
+            $this->track(200),
+            $this->warningCollector($warnings),
+            null,
+            $store,
+            $this->deferredSeam($submissions, $completes, 'scrobble'),
+        );
+
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+
+        ($completes[0])(new \RuntimeException('boom'), null);
+
+        $this->assertNull($store->readClaimState('s', 'm'));
+        $this->assertArrayNotHasKey('s|m', $store->claims);
+        $this->assertContains('Last.fm deferred scrobble transport failed', array_column($warnings, 'message'));
+    }
+
+    /** In-process: a repeat stop while a deferred submission is in flight rides the marker (zero re-dispatch). */
+    public function testInFlightDeferredMarkerSuppressesRepeatStop(): void
+    {
+        $this->stubConnectedSession();
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
+
+        /** @var array<int, array<string, mixed>> $submissions */
+        $submissions = [];
+        /** @var array<int, callable(?\Throwable, ?LastfmOutcome): void> $completes */
+        $completes = [];
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $debugs */
+        $debugs = [];
+        $scrobbler = $this->buildScrobbler(
+            $this->track(200),
+            $this->debugCollector($debugs),
+            null,
+            null,
+            $this->deferredSeam($submissions, $completes, 'scrobble'),
+        );
+
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        $stop = new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true);
+        $scrobbler->onPlaybackStopped($stop);
+        $scrobbler->onPlaybackStopped($stop);
+
+        $this->assertCount(1, $this->scrobbleOnly($submissions));
+        $this->assertContains('Last.fm scrobble skipped: deferred submission awaits its verdict', array_column($debugs, 'message'));
+
+        ($completes[0])(null, LastfmOutcome::success());
+
+        // After the success verdict the pair is marked; a third stop skips
+        // through the already-scrobbled arm, never re-dispatching.
+        $scrobbler->onPlaybackStopped($stop);
+        $this->assertCount(1, $this->scrobbleOnly($submissions));
+        $this->assertContains('Last.fm scrobble skipped: pair already scrobbled', array_column($debugs, 'message'));
+    }
+
+    /** In-process: a deferred transient feeds the same queue marker the inline table uses. */
+    public function testDeferredInProcessTransientQueuesWithMarker(): void
+    {
+        $this->stubConnectedSession();
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
+
+        /** @var array<int, array<string, mixed>> $submissions */
+        $submissions = [];
+        /** @var array<int, callable(?\Throwable, ?LastfmOutcome): void> $completes */
+        $completes = [];
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        $scrobbler = $this->buildScrobbler(
+            $this->track(200),
+            $this->warningCollector($warnings),
+            null,
+            null,
+            $this->deferredSeam($submissions, $completes, 'scrobble'),
+        );
+
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        $stop = new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true);
+        $scrobbler->onPlaybackStopped($stop);
+        ($completes[0])(null, LastfmOutcome::failure(8, 'Operation failed', true, 30));
+
+        $queued = array_values(array_filter(
+            $warnings,
+            static fn (array $w): bool => $w['message'] === 'Last.fm scrobble queued for retry',
+        ));
+        $this->assertCount(1, $queued);
+        $this->assertSame(1, $queued[0]['context']['queue_size']);
+
+        // queuedPairs now suppresses the repeat stop; the in-flight marker
+        // was cleared by the settled verdict.
+        $scrobbler->onPlaybackStopped($stop);
+        $this->assertCount(1, $this->scrobbleOnly($submissions));
+    }
+
+    /** Supersede law: a new start drops the marker; the stale verdict is discarded, not remembered. */
+    public function testSupersededDeferredVerdictIsDiscarded(): void
+    {
+        $this->stubConnectedSession();
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
+
+        /** @var array<int, array<string, mixed>> $submissions */
+        $submissions = [];
+        /** @var array<int, callable(?\Throwable, ?LastfmOutcome): void> $completes */
+        $completes = [];
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $debugs */
+        $debugs = [];
+        $scrobbler = $this->buildScrobbler(
+            $this->track(200),
+            $this->debugCollector($debugs),
+            null,
+            null,
+            $this->deferredSeam($submissions, $completes, 'scrobble'),
+        );
+
+        $stop = new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true);
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        $scrobbler->onPlaybackStopped($stop);
+
+        // A fresh listen re-arms before the first verdict lands.
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        $scrobbler->onPlaybackStopped($stop);
+        $this->assertCount(2, $this->scrobbleOnly($submissions));
+
+        ($completes[0])(null, LastfmOutcome::success());
+        $this->assertContains(
+            'Last.fm deferred scrobble verdict discarded: submission superseded',
+            array_column($debugs, 'message'),
+        );
+
+        // The stale success must NOT have entered dedupe memory: the second
+        // submission is still live and settles normally.
+        ($completes[1])(null, LastfmOutcome::success());
+        $scrobbler->onPlaybackStopped($stop);
+        $this->assertCount(2, $this->scrobbleOnly($submissions));
+    }
+
+    /** Seam decline is a scheduling fact, not a failure: silent fallback to inline dispatch. */
+    public function testSeamDeclineFallsBackToInlineDispatch(): void
+    {
+        $this->stubConnectedSession();
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
+        $this->api->expects(self::once())
+            ->method('scrobble')
+            ->with('SK', 'Song', 'Artist', null, self::isInt())
+            ->willReturn(LastfmOutcome::success());
+
+        /** @var array<int, array<string, mixed>> $submissions */
+        $submissions = [];
+        /** @var array<int, callable(?\Throwable, ?LastfmOutcome): void> $declines */
+        $declines = [];
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        // Accepts nothing — every method declines.
+        $scrobbler = $this->buildScrobbler(
+            $this->track(200),
+            $this->warningCollector($warnings),
+            null,
+            null,
+            $this->deferredSeam($submissions, $declines, 'no-such-method'),
+        );
+
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+
+        $this->assertCount(2, $submissions);
+        $this->assertSame([], $warnings);
+    }
+
+    /** A throwing seam warns once and keeps the submission (inline), never drops it. */
+    public function testThrowingSeamWarnsAndFallsBackInline(): void
+    {
+        $this->stubConnectedSession();
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
+        $this->api->expects(self::once())->method('scrobble')->willReturn(LastfmOutcome::success());
+
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        $seam = static function (array $submission, callable $complete): bool {
+            if ($submission['method'] === 'scrobble') {
+                throw new \RuntimeException('seam exploded');
+            }
+
+            return false;
+        };
+        $scrobbler = $this->buildScrobbler($this->track(200), $this->warningCollector($warnings), null, null, $seam);
+
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+
+        $this->assertContains(
+            'Last.fm deferred dispatch seam failed — submitting inline instead',
+            array_column($warnings, 'message'),
+        );
+    }
+
+    /** Now-playing: accepted submission awaits its verdict off-path; a stale-session completion purges. */
+    public function testNowPlayingDeferredCompletionPurgesStaleSession(): void
+    {
+        $this->stubConnectedSession();
+        $this->api->expects(self::never())->method('updateNowPlaying');
+        $this->sessions->expects(self::once())->method('delete')->with('u1', 'SK');
+
+        /** @var array<int, array<string, mixed>> $submissions */
+        $submissions = [];
+        /** @var array<int, callable(?\Throwable, ?LastfmOutcome): void> $completes */
+        $completes = [];
+        $scrobbler = $this->buildScrobbler(
+            $this->track(200),
+            null,
+            null,
+            null,
+            $this->deferredSeam($submissions, $completes, 'now-playing'),
+        );
+
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+
+        $this->assertCount(1, $submissions);
+        $this->assertNull($submissions[0]['timestamp']);
+
+        ($completes[0])(null, LastfmOutcome::failure(17, 'Invalid session'));
+    }
+
+    /** Now-playing transport error: warning only — ephemeral, never retried, no breaker credit. */
+    public function testNowPlayingDeferredTransportErrorWarnsEphemeral(): void
+    {
+        $this->stubConnectedSession();
+        $this->api->expects(self::never())->method('updateNowPlaying');
+
+        /** @var array<int, array<string, mixed>> $submissions */
+        $submissions = [];
+        /** @var array<int, callable(?\Throwable, ?LastfmOutcome): void> $completes */
+        $completes = [];
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        $scrobbler = $this->buildScrobbler(
+            $this->track(200),
+            $this->warningCollector($warnings),
+            null,
+            null,
+            $this->deferredSeam($submissions, $completes, 'now-playing'),
+        );
+
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        ($completes[0])(new \RuntimeException('boom'), null);
+
+        $this->assertContains('Last.fm now-playing deferred transport failed', array_column($warnings, 'message'));
+
+        // No session purge and no scrobble-path queueing from a now-playing error.
+        $this->sessions->expects(self::never())->method('delete');
+        $this->assertNotContains(
+            'Last.fm scrobble queued for retry',
+            array_column($warnings, 'message'),
+        );
+    }
+
     private function track(int $duration): callable
     {
         return static fn (string $_id): array => [

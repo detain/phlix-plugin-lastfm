@@ -681,6 +681,181 @@ final class LastfmPluginTest extends TestCase
             'createAsyncHttpRunner() must construct the Client from asyncClientOptions()',
         );
     }
+
+    /**
+     * S-lastfm-04b: with no spawn primitive (the unit venue today, any host
+     * whose Swoole build lacks Coroutine::create) the seam is null and the
+     * scrobbler keeps dispatching inline — honest degradation, never a
+     * crash. On a Swoole host WITHOUT a live coroutine the closure exists
+     * but must decline and never run the task.
+     */
+    public function testCoroutineSpawnIsAbsentOrDecliningOutsideALiveCoroutine(): void
+    {
+        $spawn = LastfmPlugin::coroutineSpawn();
+
+        if ($spawn === null) {
+            $this->assertTrue(
+                !class_exists('Swoole\\Coroutine') || !method_exists('Swoole\\Coroutine', 'create'),
+                'a null spawn must mean no usable spawn primitive',
+            );
+
+            return;
+        }
+
+        $ran = false;
+        $this->assertFalse($spawn(static function () use (&$ran): void {
+            $ran = true;
+        }));
+        $this->assertFalse($ran, 'a declined spawn must never execute the task');
+    }
+
+    public function testBuildDeferredDispatchWithoutSpawnIsNull(): void
+    {
+        $api = $this->createMock(LastfmApi::class);
+        $this->assertNull(LastfmPlugin::buildDeferredDispatch($api, null));
+    }
+
+    public function testBuildDeferredDispatchRoutesScrobbleThroughTheApi(): void
+    {
+        $outcome = \Phlix\Plugins\Scrobbler\Lastfm\LastfmOutcome::success();
+        $api = $this->createMock(LastfmApi::class);
+        $api->expects(self::once())
+            ->method('scrobble')
+            ->with('SK', 'Song', 'Artist', null, 123)
+            ->willReturn($outcome);
+
+        $task = null;
+        $spawn = static function (callable $t) use (&$task): bool {
+            $task = $t;
+
+            return true;
+        };
+        $seam = LastfmPlugin::buildDeferredDispatch($api, $spawn);
+        self::assertNotNull($seam);
+
+        $settled = [];
+        $accepted = $seam(
+            ['method' => 'scrobble', 'session_key' => 'SK', 'track' => 'Song', 'artist' => 'Artist', 'album' => null, 'timestamp' => 123],
+            static function (?\Throwable $t, ?\Phlix\Plugins\Scrobbler\Lastfm\LastfmOutcome $o) use (&$settled): void {
+                $settled = [$t, $o];
+            },
+        );
+
+        $this->assertTrue($accepted);
+        self::assertNotNull($task);
+        $task();
+        $this->assertSame([null, $outcome], $settled);
+    }
+
+    public function testBuildDeferredDispatchRoutesNowPlayingWithoutTimestamp(): void
+    {
+        $api = $this->createMock(LastfmApi::class);
+        $api->expects(self::once())
+            ->method('updateNowPlaying')
+            ->with('SK', 'Song', 'Artist', 'Album')
+            ->willReturn(\Phlix\Plugins\Scrobbler\Lastfm\LastfmOutcome::success());
+
+        $task = null;
+        $seam = LastfmPlugin::buildDeferredDispatch($api, static function (callable $t) use (&$task): bool {
+            $task = $t;
+
+            return true;
+        });
+        self::assertNotNull($seam);
+
+        $this->assertTrue($seam(
+            ['method' => 'now-playing', 'session_key' => 'SK', 'track' => 'Song', 'artist' => 'Artist', 'album' => 'Album', 'timestamp' => null],
+            static function (?\Throwable $t, ?\Phlix\Plugins\Scrobbler\Lastfm\LastfmOutcome $o): void {
+            },
+        ));
+        self::assertNotNull($task);
+        $task();
+    }
+
+    /** A throw inside the task settles the ERROR arm — no submission outlives its verdict. */
+    public function testBuildDeferredDispatchTaskThrowSettlesErrorArm(): void
+    {
+        $api = $this->createMock(LastfmApi::class);
+        $api->method('scrobble')->willThrowException(new \RuntimeException('task exploded'));
+
+        $task = null;
+        $seam = LastfmPlugin::buildDeferredDispatch($api, static function (callable $t) use (&$task): bool {
+            $task = $t;
+
+            return true;
+        });
+        self::assertNotNull($seam);
+
+        $settled = [];
+        $this->assertTrue($seam(
+            ['method' => 'scrobble', 'session_key' => 'SK', 'track' => 'Song', 'artist' => 'Artist', 'album' => null, 'timestamp' => 1],
+            static function (?\Throwable $t, ?\Phlix\Plugins\Scrobbler\Lastfm\LastfmOutcome $o) use (&$settled): void {
+                $settled = [$t, $o];
+            },
+        ));
+        self::assertNotNull($task);
+        $task();
+
+        $this->assertInstanceOf(\RuntimeException::class, $settled[0]);
+        $this->assertNull($settled[1]);
+    }
+
+    /** A throwing completion hook must not escape the task that only carries the verdict. */
+    public function testBuildDeferredDispatchContainsThrowingCompletion(): void
+    {
+        $api = $this->createMock(LastfmApi::class);
+        $api->method('scrobble')->willReturn(\Phlix\Plugins\Scrobbler\Lastfm\LastfmOutcome::success());
+
+        $task = null;
+        $seam = LastfmPlugin::buildDeferredDispatch($api, static function (callable $t) use (&$task): bool {
+            $task = $t;
+
+            return true;
+        });
+        self::assertNotNull($seam);
+
+        $this->assertTrue($seam(
+            ['method' => 'scrobble', 'session_key' => 'SK', 'track' => 'Song', 'artist' => 'Artist', 'album' => null, 'timestamp' => 1],
+            static function (?\Throwable $t, ?\Phlix\Plugins\Scrobbler\Lastfm\LastfmOutcome $o): void {
+                throw new \LogicException('completion hook defect');
+            },
+        ));
+        self::assertNotNull($task);
+        $task();
+    }
+
+    /** Declined or throwing spawns report a FALSE seam return and never run the task. */
+    public function testBuildDeferredDispatchSpawnDeclineReturnsFalse(): void
+    {
+        $api = $this->createMock(LastfmApi::class);
+        $api->expects(self::never())->method('scrobble');
+
+        $ran = false;
+        $taskGuarded = static function () use (&$ran): void {
+            $ran = true;
+        };
+
+        $seam = LastfmPlugin::buildDeferredDispatch($api, static fn (callable $t): bool => false);
+        self::assertNotNull($seam);
+        $this->assertFalse($seam(
+            ['method' => 'scrobble', 'session_key' => 'SK', 'track' => 'Song', 'artist' => 'Artist', 'album' => null, 'timestamp' => 1],
+            static function (?\Throwable $t, ?\Phlix\Plugins\Scrobbler\Lastfm\LastfmOutcome $o) use ($taskGuarded): void {
+                $taskGuarded();
+            },
+        ));
+
+        $seamThrows = LastfmPlugin::buildDeferredDispatch($api, static function (callable $t): bool {
+            throw new \RuntimeException('spawn exploded');
+        });
+        self::assertNotNull($seamThrows);
+        $this->assertFalse($seamThrows(
+            ['method' => 'scrobble', 'session_key' => 'SK', 'track' => 'Song', 'artist' => 'Artist', 'album' => null, 'timestamp' => 1],
+            static function (?\Throwable $t, ?\Phlix\Plugins\Scrobbler\Lastfm\LastfmOutcome $o): void {
+            },
+        ));
+
+        $this->assertFalse($ran);
+    }
 }
 
 /**

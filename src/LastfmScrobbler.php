@@ -109,9 +109,15 @@ use Psr\Log\NullLogger;
  * replay, deferring other users' queued submissions to the next event
  * that passes the dedupe — accepted deliberately: 033's cheap early
  * return outranks one event's replay share, and the durable queue (S-03)
- * keeps nothing waiting on this path. The remaining off-request-path
- * leg — fire-and-forget dispatch so no verdict is awaited on the request
- * at all — continues in S-lastfm-04b.
+ * keeps nothing waiting on this path. The off-request-path leg is SHIPPED
+ * (S-lastfm-04b): when the plugin wires a deferred dispatch seam (async
+ * transport live AND a coroutine scheduler to hand the request to), the
+ * scrobble/now-playing submission is fired through it and the event handler
+ * returns WITHOUT awaiting the verdict — the completion callback applies the
+ * exact same verdict table, queueing, breaker and purge laws off-path.
+ * Without a seam, or when scheduling declines (no coroutine context), the
+ * handler performs the inline submission as before: honest degradation,
+ * never a lost submission.
  *
  * @package Phlix\Plugins\Scrobbler\Lastfm
  * @since 1.1.0
@@ -173,6 +179,28 @@ class LastfmScrobbler
      * @var array<string, true>
      */
     private array $queuedPairs = [];
+
+    /**
+     * Pairs with a DEFERRED (fire-and-forget) submission handed to the
+     * dispatch seam and no verdict yet (`sessionId|mediaItemId` =>
+     * submission token). Process-local only — durable mode carries the same
+     * role through the claim row's `submitting` state, so the map stays
+     * empty there. A repeat stop skips the pair while its submission is
+     * in flight; every settled or superseded verdict drops the marker:
+     * a new start re-arms (033's "start supersedes verdicts" law), and a
+     * late completion whose token no longer matches is DISCARDED rather
+     * than applied — writing a stale verdict into dedupe memory would
+     * falsely suppress the fresher listen that replaced it (the same
+     * reasoning covers the rare LRU eviction of an in-flight marker: the
+     * network attempt already happened, and losing only its local record
+     * is the safe side of the false-dedupe/false-resubmit trade).
+     *
+     * @var array<string, int>
+     */
+    private array $inFlightDeferred = [];
+
+    /** Monotonic token source for {@see self::$inFlightDeferred}. */
+    private int $deferredSubmissionSequence = 0;
 
     /**
      * Bound of the in-process transient scrobble retry queue. Overflow
@@ -387,6 +415,28 @@ class LastfmScrobbler
     private ?LastfmPlaybackStateStore $state;
 
     /**
+     * Deferred (fire-and-forget) dispatch seam, phlix-lastfm-004's final
+     * leg: hands a signed submission to the plugin's async transport and
+     * returns immediately, calling the completion hook with the eventual
+     * verdict instead of the handler waiting for one.
+     *
+     * Contract — `callable(array $submission, callable(?\Throwable,
+     * ?LastfmOutcome): void $complete): bool`. The submission array is
+     * `array{method: 'scrobble'|'now-playing', session_key: string,
+     * track: string, artist: string, album: ?string, timestamp: ?int}`.
+     * TRUE means the seam took ownership: `$complete` will fire exactly
+     * once — with the transport error and a null outcome when the request
+     * itself failed, or with (null, outcome) when Last.fm answered (the
+     * outcome table is the single verdict path either way). FALSE (or a
+     * throw) means nothing was scheduled and the handler falls through to
+     * the inline submission. Null seam (host without async transport,
+     * tests) keeps every dispatch inline — the pre-04b behavior.
+     *
+     * @var (callable(array{method: string, session_key: string, track: string, artist: string, album: ?string, timestamp: ?int}, callable(?\Throwable, ?LastfmOutcome): void): bool)|null
+     */
+    private $deferredDispatch;
+
+    /**
      * @param LastfmApi               $api          Last.fm HTTP client.
      * @param LastfmSessionRepository $sessions     Per-user session-key store.
      * @param callable(string): ?array{
@@ -398,6 +448,9 @@ class LastfmScrobbler
      *        {@see self::$ensureSchema}). Null = schema managed elsewhere.
      * @param LastfmPlaybackStateStore|null $state  Durable start/claim
      *        store; null = process-local mode (tests, minimal hosts).
+     * @param (callable(array{method: string, session_key: string, track: string, artist: string, album: ?string, timestamp: ?int}, callable(?\Throwable, ?LastfmOutcome): void): bool)|null $deferredDispatch
+     *        Fire-and-forget dispatch seam (004); null keeps every
+     *        submission inline on the request path.
      */
     public function __construct(
         private readonly LastfmApi $api,
@@ -406,11 +459,13 @@ class LastfmScrobbler
         ?LoggerInterface $logger = null,
         ?callable $ensureSchema = null,
         ?LastfmPlaybackStateStore $state = null,
+        ?callable $deferredDispatch = null,
     ) {
         $this->resolveTrack = $resolveTrack;
         $this->logger = $logger ?? new NullLogger();
         $this->ensureSchema = $ensureSchema;
         $this->state = $state;
+        $this->deferredDispatch = $deferredDispatch;
     }
 
     /**
@@ -576,31 +631,99 @@ class LastfmScrobbler
         if ($title === null || $artist === null) {
             return;
         }
+        $album = is_string($track['album'] ?? null) ? $track['album'] : null;
+        // Fire-and-forget leg (004): when a seam is wired it takes the
+        // submission and completes off-path; otherwise the inline call
+        // below runs exactly as it always did.
+        if ($this->attemptDeferred([
+            'method'      => 'now-playing',
+            'session_key' => (string) $session['session_key'],
+            'track'       => $title,
+            'artist'      => $artist,
+            'album'       => $album,
+            'timestamp'   => null,
+        ], function (?\Throwable $t, ?LastfmOutcome $outcome) use ($event, $session): void {
+            if ($outcome === null) {
+                // Deferred transport failure: one log line, ephemeral
+                // state abandoned — the same not-retried law as any
+                // now-playing failure, and the scrobble-only breaker
+                // stays untouched by design.
+                $this->logger->warning('Last.fm now-playing deferred transport failed', [
+                    'user_id'   => $event->userId,
+                    'exception' => $t !== null ? get_class($t) : 'unknown',
+                    'error'     => $t !== null ? LogSafety::boundedMessage($t) : 'no outcome reported',
+                ]);
+                return;
+            }
+            $this->applyNowPlayingVerdict($outcome, (string) $event->userId, (string) $session['session_key']);
+        })) {
+            return;
+        }
         $outcome = $this->api->updateNowPlaying(
             $session['session_key'],
             $title,
             $artist,
-            is_string($track['album'] ?? null) ? $track['album'] : null,
+            $album,
         );
-        // The bool verdict used to be
-        // discarded — a rejected now-playing update vanished without a
-        // trace. Every failure now leaves a log line (typed outcome
-        // context is response-side only: no credentials).
-        if (!$outcome->success) {
-            $this->logger->warning('Last.fm now-playing update failed', $outcome->logContext() + [
-                'user_id' => $event->userId,
+        $this->applyNowPlayingVerdict($outcome, (string) $event->userId, (string) $session['session_key']);
+    }
+
+    /**
+     * Apply a now-playing verdict — the post-dispatch block of
+     * {@see self::handlePlaybackStarted()}, shared by the inline
+     * submission and the deferred completion callback (004). The bool
+     * verdict used to be discarded — a rejected now-playing update
+     * vanished without a trace. Every failure now leaves a log line
+     * (typed outcome context is response-side only: no credentials).
+     */
+    private function applyNowPlayingVerdict(LastfmOutcome $outcome, string $userId, string $sessionKey): void
+    {
+        if ($outcome->success) {
+            return;
+        }
+        $this->logger->warning('Last.fm now-playing update failed', $outcome->logContext() + [
+            'user_id' => $userId,
+        ]);
+        if ($outcome->isInvalidSignature()) {
+            $this->warnInvalidSignatureConfig($outcome, 'now-playing', $userId);
+        }
+        // Pass the snapshot key this call actually used (phlix-lastfm-015):
+        // if the user rotated their session during the API round-trip,
+        // the purge must see a mismatched stored key and skip deleting
+        // the fresh credential.
+        $this->purgeSessionIfInvalid($outcome, $userId, $sessionKey);
+        // Note: transient now-playing failures are deliberately NOT
+        // retried — "now playing" is ephemeral state that the next
+        // event supersedes; replaying stale status would be a lie.
+    }
+
+    /**
+     * Hand a signed submission to the deferred dispatch seam (004).
+     *
+     * TRUE only when the seam accepted ownership; FALSE (or a throw out
+     * of the seam) means nothing was scheduled and the caller must
+     * dispatch inline. A scheduling failure is NOT a transport failure:
+     * no breaker credit, no claim release — the inline path performs the
+     * very same submission the deferred one would have.
+     *
+     * @param array{method: string, session_key: string, track: string, artist: string, album: ?string, timestamp: ?int} $submission
+     * @param callable(?\Throwable, ?LastfmOutcome): void $complete
+     */
+    private function attemptDeferred(array $submission, callable $complete): bool
+    {
+        $seam = $this->deferredDispatch;
+        if ($seam === null) {
+            return false;
+        }
+        try {
+            return $seam($submission, $complete) === true;
+        } catch (\Throwable $t) {
+            $this->logger->warning('Last.fm deferred dispatch seam failed — submitting inline instead', [
+                'method'    => $submission['method'],
+                'exception' => get_class($t),
+                'error'     => LogSafety::boundedMessage($t),
             ]);
-            if ($outcome->isInvalidSignature()) {
-                $this->warnInvalidSignatureConfig($outcome, 'now-playing', (string) $event->userId);
-            }
-            // Pass the snapshot key this call actually used (phlix-lastfm-015):
-            // if the user rotated their session during the API round-trip,
-            // the purge must see a mismatched stored key and skip deleting
-            // the fresh credential.
-            $this->purgeSessionIfInvalid($outcome, (string) $event->userId, (string) $session['session_key']);
-            // Note: transient now-playing failures are deliberately NOT
-            // retried — "now playing" is ephemeral state that the next
-            // event supersedes; replaying stale status would be a lie.
+            return false;
         }
     }
 
@@ -610,8 +733,10 @@ class LastfmScrobbler
      * A negative client offset is clamped at the source: subtracting a
      * negative would inflate the listened time measured at stop. A new
      * start re-arms the pair: it clears BOTH the completion verdict and a
-     * stale queue marker (the previous submission's identity is the past
-     * session, not this one). The write re-inserts at the young end so the
+     * stale queue marker, and drops any in-flight deferred marker (the
+     * previous submission's identity is the past session, not this one —
+     * its late verdict self-discards on the token guard). The write
+     * re-inserts at the young end so the
      * cache order stays least-recently-used-first.
      */
     private function recordStartOffset(PlaybackStarted $event): void
@@ -619,7 +744,7 @@ class LastfmScrobbler
         $key = $event->sessionId . '|' . $event->mediaItemId;
         unset($this->startPositions[$key]);
         $this->startPositions[$key] = max(0, $event->positionTicks);
-        unset($this->scrobbledPairs[$key], $this->queuedPairs[$key]);
+        unset($this->scrobbledPairs[$key], $this->queuedPairs[$key], $this->inFlightDeferred[$key]);
 
         while (count($this->startPositions) > self::MAX_START_CACHE) {
             array_shift($this->startPositions);
@@ -745,6 +870,12 @@ class LastfmScrobbler
             }
             if (isset($this->queuedPairs[$pairKey])) {
                 $this->logger->debug('Last.fm scrobble skipped: pair has an outstanding submission awaiting replay', [
+                    'media_item_id' => $event->mediaItemId,
+                ]);
+                return;
+            }
+            if (isset($this->inFlightDeferred[$pairKey])) {
+                $this->logger->debug('Last.fm scrobble skipped: deferred submission awaits its verdict', [
                     'media_item_id' => $event->mediaItemId,
                 ]);
                 return;
@@ -887,6 +1018,48 @@ class LastfmScrobbler
             }
         }
 
+        // Fire-and-forget leg (004): a seam that takes ownership returns
+        // here and completes through the EXACT verdict table below, off
+        // the request path. Process-local mode arms an in-flight marker
+        // so a repeat stop dedupes while the submission is pending;
+        // durable mode carries that role through the claim row's
+        // `submitting` state (token 0 — no process marker, the late
+        // verdict always settles onto the row: the store's per-pair
+        // update law is unchanged).
+        $deferredToken = 0;
+        if ($store === null) {
+            $this->deferredSubmissionSequence++;
+            $deferredToken = $this->deferredSubmissionSequence;
+        }
+        if ($this->attemptDeferred([
+            'method'      => 'scrobble',
+            'session_key' => (string) $sessionKey,
+            'track'       => $title,
+            'artist'      => $artist,
+            'album'       => $album,
+            'timestamp'   => $startedAt,
+        ], function (?\Throwable $t, ?LastfmOutcome $outcome) use (
+            $store,
+            $pairKey,
+            $deferredToken,
+            $event,
+            $sessionKey,
+            $title,
+            $artist,
+            $album,
+            $startedAt
+        ): void {
+            $this->completeDeferredScrobble($t, $outcome, $store, $pairKey, $deferredToken, $event, (string) $sessionKey, (string) $title, (string) $artist, $album, $startedAt);
+        })) {
+            if ($store === null) {
+                $this->inFlightDeferred[$pairKey] = $deferredToken;
+                while (count($this->inFlightDeferred) > self::MAX_START_CACHE) {
+                    array_shift($this->inFlightDeferred);
+                }
+            }
+            return;
+        }
+
         try {
             $outcome = $this->api->scrobble(
                 $sessionKey,
@@ -911,20 +1084,129 @@ class LastfmScrobbler
             }
             throw $t;
         }
+        $this->applyScrobbleVerdict(
+            $outcome,
+            $store,
+            $pairKey,
+            (string) $event->sessionId,
+            (string) $event->mediaItemId,
+            (string) $event->userId,
+            (string) $sessionKey,
+            (string) $title,
+            (string) $artist,
+            $album,
+            $startedAt,
+        );
+    }
+
+    /**
+     * Settle the verdict of a DEFERRED scrobble submission (004) — the
+     * completion callback the dispatch seam promises to fire exactly once.
+     *
+     * Token guard first: in process-local mode a marker whose token no
+     * longer matches means a newer start (or a re-submission after one)
+     * superseded this attempt — its verdict describes the past session,
+     * so it is discarded rather than written into dedupe memory (applying
+     * it could falsely suppress the fresher listen, the exact inversion
+     * start-re-arm guards). Durable mode carries no marker (token 0): the
+     * verdict always settles onto the pair's claim row, whose TTL +
+     * per-pair update law is unchanged from the inline path.
+     *
+     * A null outcome is the transport-error arm: no rethrow — the handler
+     * already returned, there is no catcher on this path — so it mirrors
+     * what the inline catch did in order: breaker credit, claim release,
+     * loud warning.
+     */
+    private function completeDeferredScrobble(
+        ?\Throwable $t,
+        ?LastfmOutcome $outcome,
+        ?LastfmPlaybackStateStore $store,
+        string $pairKey,
+        int $token,
+        PlaybackStopped $event,
+        string $sessionKey,
+        string $title,
+        string $artist,
+        ?string $album,
+        int $startedAt,
+    ): void {
+        if ($token !== 0 && ($this->inFlightDeferred[$pairKey] ?? null) !== $token) {
+            $this->logger->debug('Last.fm deferred scrobble verdict discarded: submission superseded', [
+                'media_item_id' => $event->mediaItemId,
+            ]);
+            return;
+        }
+        if ($token !== 0) {
+            unset($this->inFlightDeferred[$pairKey]);
+        }
+        if ($outcome === null) {
+            $this->noteTransientScrobbleFailure();
+            if ($store !== null) {
+                try {
+                    $store->releaseClaim($event->sessionId, $event->mediaItemId);
+                } catch (\Throwable) {
+                }
+            }
+            $this->logger->warning('Last.fm deferred scrobble transport failed', [
+                'user_id'   => $event->userId,
+                'exception' => $t !== null ? get_class($t) : 'unknown',
+                'error'     => $t !== null ? LogSafety::boundedMessage($t) : 'no outcome reported',
+            ]);
+            return;
+        }
+        $this->applyScrobbleVerdict(
+            $outcome,
+            $store,
+            $pairKey,
+            (string) $event->sessionId,
+            (string) $event->mediaItemId,
+            (string) $event->userId,
+            $sessionKey,
+            $title,
+            $artist,
+            $album,
+            $startedAt,
+        );
+    }
+
+    /**
+     * The scrobble verdict table — every consequence of a settled outcome
+     * (success marks, failures log + classify, transients queue, terminals
+     * suppress). Moved verbatim out of {@see self::handlePlaybackStopped()}
+     * so the inline submission and the deferred completion (004) share one
+     * SSOT; the inline path's semantics are unchanged.
+     *
+     * Durable verdict writes are per-pair row updates; a late verdict
+     * landing after a new start deleted the row simply updates zero rows
+     * (pre-existing store law, cross-worker as much as cross-attempt).
+     */
+    private function applyScrobbleVerdict(
+        LastfmOutcome $outcome,
+        ?LastfmPlaybackStateStore $store,
+        string $pairKey,
+        string $sessionId,
+        string $mediaItemId,
+        string $userId,
+        string $sessionKey,
+        string $title,
+        string $artist,
+        ?string $album,
+        int $startedAt,
+    ): void {
         $this->recordScrobbleOutcome($outcome);
         // Twin of the now-playing path: failed submissions are logged,
         // never dropped.
         if ($outcome->success) {
             if ($store !== null) {
                 try {
-                    $store->markDone($event->sessionId, $event->mediaItemId);
+                    $store->markDone($sessionId, $mediaItemId);
                 } catch (\Throwable $t) {
                     // The API ACCEPTED the scrobble; a lost mark costs at
                     // most one re-submission later (Last.fm dedups same-
                     // timestamp replays) — never a crash path.
                     $this->logger->warning('Last.fm scrobble state store unavailable — falling back to in-process state', [
                         'hook'      => 'scrobble.mark-done',
-                        'user_id'   => $event->userId,
+                        'user_id'   => $userId,
                         'exception' => get_class($t),
                         'error'     => LogSafety::boundedMessage($t),
                     ]);
@@ -936,16 +1218,16 @@ class LastfmScrobbler
             return;
         }
         $this->logger->warning('Last.fm scrobble submission failed', $outcome->logContext() + [
-            'user_id' => $event->userId,
+            'user_id' => $userId,
         ]);
         if ($outcome->isInvalidSignature()) {
-            $this->warnInvalidSignatureConfig($outcome, 'scrobble', (string) $event->userId);
+            $this->warnInvalidSignatureConfig($outcome, 'scrobble', $userId);
         }
         if ($outcome->isInvalidSession()) {
             // Snapshot-qualified purge (phlix-lastfm-015): only the key this
             // submission used may be deleted, never a credential rotated
             // during the round-trip.
-            $this->purgeSessionIfInvalid($outcome, (string) $event->userId, (string) $sessionKey);
+            $this->purgeSessionIfInvalid($outcome, $userId, $sessionKey);
             return;
         }
         // A transient failure is NOT the end of the story — queue the
@@ -956,27 +1238,27 @@ class LastfmScrobbler
             if ($store !== null) {
                 try {
                     $store->markQueued(
-                        $event->sessionId,
-                        $event->mediaItemId,
+                        $sessionId,
+                        $mediaItemId,
                         1,
                         (int) ceil(time() + self::retryBackoffSeconds($outcome->retryAfterSeconds)),
                     );
                 } catch (\Throwable $t) {
                     $this->logger->warning('Last.fm scrobble state store unavailable — queue entry lost', [
-                        'user_id'       => $event->userId,
-                        'media_item_id' => $event->mediaItemId,
+                        'user_id'       => $userId,
+                        'media_item_id' => $mediaItemId,
                         'exception'     => get_class($t),
                         'error'         => LogSafety::boundedMessage($t),
                     ]);
                     // Release so the pair re-admits on the next stop.
                     try {
-                        $store->releaseClaim($event->sessionId, $event->mediaItemId);
+                        $store->releaseClaim($sessionId, $mediaItemId);
                     } catch (\Throwable) {
                     }
                     return;
                 }
                 $this->logger->warning('Last.fm scrobble queued for retry', [
-                    'user_id'             => $event->userId,
+                    'user_id'             => $userId,
                     'attempt'             => 1,
                     'retry_after_seconds' => $outcome->retryAfterSeconds,
                     'durable'             => true,
@@ -984,8 +1266,8 @@ class LastfmScrobbler
                 return;
             }
             $this->enqueueScrobble([
-                'user_id'       => $event->userId,
-                'media_item_id' => $event->mediaItemId,
+                'user_id'       => $userId,
+                'media_item_id' => $mediaItemId,
                 'session_key'   => $sessionKey,
                 'track'       => $title,
                 'artist'      => $artist,
@@ -997,7 +1279,7 @@ class LastfmScrobbler
             ]);
             $this->queuedPairs[$pairKey] = true;
             $this->logger->warning('Last.fm scrobble queued for retry', [
-                'user_id'            => $event->userId,
+                'user_id'            => $userId,
                 'attempt'            => 1,
                 'retry_after_seconds' => $outcome->retryAfterSeconds,
                 'queue_size'         => count($this->scrobbleRetryQueue),
@@ -1009,11 +1291,11 @@ class LastfmScrobbler
         // above; every later repeat is a debug skip.
         if ($store !== null) {
             try {
-                $store->markTerminal($event->sessionId, $event->mediaItemId);
+                $store->markTerminal($sessionId, $mediaItemId);
             } catch (\Throwable $t) {
                 $this->logger->warning('Last.fm scrobble state store unavailable — falling back to in-process state', [
                     'hook'      => 'scrobble.mark-terminal',
-                    'user_id'   => $event->userId,
+                    'user_id'   => $userId,
                     'exception' => get_class($t),
                     'error'     => LogSafety::boundedMessage($t),
                 ]);

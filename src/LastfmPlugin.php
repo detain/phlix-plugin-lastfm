@@ -44,6 +44,15 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
     private LastfmConfig $config;
 
     /**
+     * Set once by {@see self::createAsyncHttpRunner()} when the async
+     * http-client transport was actually built (workerman/http-client
+     * present). The fire-and-forget seam of phlix-lastfm-004 is wired only
+     * for such hosts: without an event-loop transport there is nothing to
+     * defer onto, and the scrobbler correctly keeps dispatching inline.
+     */
+    private bool $asyncTransportLive = false;
+
+    /**
      * The constructor MUST stay autowirable — the host loader instantiates the
      * entry class through its PSR-11 container, which cannot build a
      * {@see LastfmConfig} (its `apiKey`/`sharedSecret` are required, un-guessable
@@ -109,11 +118,23 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
         }
         $resolveTrack = $this->resolveTrackResolver($container);
 
+        $httpRunner = $this->createAsyncHttpRunner();
+
         $api = new LastfmApi(
             $this->config->apiKey,
             $this->config->sharedSecret,
             $this->logger,
-            $this->createAsyncHttpRunner()
+            $httpRunner
+        );
+
+        // Fire-and-forget seam (phlix-lastfm-004): only when the async
+        // transport is live AND this build's Swoole exposes a spawn
+        // primitive does the scrobbler hand submissions to the scheduler;
+        // otherwise it dispatches inline exactly as before (S-lastfm-14
+        // owns making the transport a runtime require estate-wide).
+        $deferredDispatch = self::buildDeferredDispatch(
+            $api,
+            $this->asyncTransportLive ? self::coroutineSpawn() : null
         );
         // Boot-safe split: hand the scrobbler a DEFERRED, idempotent
         // schema-ensure hook instead of running migrations here. The
@@ -137,6 +158,7 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
             $this->logger,
             $this->makeSchemaEnsurer($container),
             $this->resolvePlaybackState($container),
+            $deferredDispatch,
         );
 
         $this->logger->info('Last.fm plugin enabled');
@@ -192,9 +214,15 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * session SELECT or track resolve for a pair with an already-decided
      * verdict, and its replay leg runs only after the session gate admits
      * the event's own user — admitting at most one queued submission under
-     * the count + total-time drain windows. The remainder of the finding —
-     * dispatching off the request entirely so no verdict is awaited here —
-     * continues in S-lastfm-04b.
+     * the count + total-time drain windows. The shipped S-lastfm-04b leg
+     * closes the finding: where the async transport is live and a
+     * coroutine scheduler is reachable, the submission itself is handed
+     * off (fire-and-forget) and no verdict is awaited on the request at
+     * all — the completion callback settles it under the same queueing,
+     * breaker and purge laws. On hosts without that transport (the
+     * --no-dev install default, phlix-lastfm-006) submissions stay inline
+     * on the worker, bounded by the pacing floor; S-lastfm-14 owns
+     * flipping that posture.
      *
      * @return array<class-string, callable>
      */
@@ -431,6 +459,10 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
         // outside one, the channel pop blocks the whole worker instead of
         // yielding. Outside a coroutine the blocking stream runner is the
         // only honest choice — the gate routes accordingly and warns once.
+        // Record that a scheduler-backed transport exists — the fire-and-
+        // forget seam (phlix-lastfm-004) is wired only on such hosts.
+        $this->asyncTransportLive = true;
+
         return self::contextGatedRunner(
             self::buildCooperativeRunner($client, self::HTTP_MAX_WAIT_SECONDS, null, $this->logger),
             LastfmApi::defaultHttp(),
@@ -749,5 +781,132 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
                 return $settled;
             },
         ];
+    }
+
+    /**
+     * Fire-and-forget spawn seam (phlix-lastfm-004): a callable that hands
+     * $task to the live Swoole coroutine scheduler and reports whether it
+     * was accepted, or null when this runtime cannot host deferred
+     * dispatch at all (no Swoole, or a build without `Coroutine::create` —
+     * the scrobbler then stays fully inline, the honest degradation
+     * phlix-lastfm-006 documents; S-lastfm-14 owns the runtime-require
+     * flip).
+     *
+     * Reflection form (not literal static calls), same discipline as
+     * {@see self::coroutineContextProbe()} and
+     * {@see self::defaultRendezvous()}: swoole is optional at runtime and
+     * absent from static-analysis venues without its stubs. `create` is
+     * the one spawn primitive present on every supported Swoole line
+     * (<= 5 legacy and 6.x alike). The returned callable re-checks
+     * cooperativeContextAvailable() at every call — the scheduler must
+     * actually be entered before a coroutine is spawned — and a rejected
+     * spawn (false) routes the submission to the scrobbler's inline
+     * fallback, never dropping it.
+     */
+    public static function coroutineSpawn(string $spawnClass = 'Swoole\\Coroutine'): ?callable
+    {
+        // Probed through an opaque string parameter (same discipline as
+        // coroutineEntryApiShape): a hard-coded class literal in the guard
+        // would be pre-resolved by static analysis, and a missing-extension
+        // runtime would then differ from the analyzer's proof.
+        if (!class_exists($spawnClass) || !method_exists($spawnClass, 'create')) {
+            return null;
+        }
+
+        $create = new \ReflectionMethod($spawnClass, 'create');
+
+        return static function (callable $task) use ($create): bool {
+            if (!self::cooperativeContextAvailable()) {
+                return false;
+            }
+
+            try {
+                $cid = $create->invoke(null, $task);
+            } catch (\Throwable) {
+                return false;
+            }
+
+            return is_int($cid) && $cid >= 0;
+        };
+    }
+
+    /**
+     * Build the deferred-dispatch seam handed to the scrobbler
+     * (phlix-lastfm-004 leg 1).
+     *
+     * The seam accepts a submission, wraps it as a task on the SAME typed
+     * LastfmApi calls the inline path makes — the signature stays inside
+     * LastfmApi (phlix-lastfm-029's no-public-signing-oracle law), and the
+     * API's cooperative runner parks the coroutine on its rendezvous
+     * exactly as today, just no longer on the request — and reports TRUE
+     * only once the spawn accepted the task. $complete then fires exactly
+     * once from the coroutine's resume point: (null, outcome) on a
+     * classified response, (throwable, null) if the task itself threw
+     * (dispatch normally classifies instead of throwing; the belt still
+     * settles the verdict so no claim or in-flight marker outlives its
+     * submission). A refused spawn (false) sends the handler to its inline
+     * fallback — declining to schedule is not a transport failure and
+     * earns no breaker credit.
+     *
+     * @param (callable(callable): bool)|null $spawn
+     *
+     * @return (callable(
+     *     array{method: string, session_key: string, track: string, artist: string, album: ?string, timestamp: ?int},
+     *     callable(?\Throwable, ?LastfmOutcome): void
+     * ): bool)|null
+     */
+    public static function buildDeferredDispatch(LastfmApi $api, ?callable $spawn): ?callable
+    {
+        if ($spawn === null) {
+            return null;
+        }
+
+        return static function (array $submission, callable $complete) use ($api, $spawn): bool {
+            $task = static function () use ($api, $submission, $complete): void {
+                try {
+                    $outcome = $submission['method'] === 'scrobble'
+                        ? $api->scrobble(
+                            $submission['session_key'],
+                            $submission['track'],
+                            $submission['artist'],
+                            $submission['album'],
+                            $submission['timestamp'],
+                        )
+                        : $api->updateNowPlaying(
+                            $submission['session_key'],
+                            $submission['track'],
+                            $submission['artist'],
+                            $submission['album'],
+                        );
+
+                    self::completeQuietly($complete, null, $outcome);
+                } catch (\Throwable $t) {
+                    self::completeQuietly($complete, $t, null);
+                }
+            };
+
+            try {
+                return $spawn($task) === true;
+            } catch (\Throwable) {
+                return false;
+            }
+        };
+    }
+
+    /**
+     * Invoke a completion hook without letting its own failures escape the
+     * coroutine that exists only to carry the verdict; every branch the
+     * hook reaches logs its own containment (mark/queue warnings, the
+     * releaseClaim try/catch), and a defect there must not kill the loop.
+     */
+    private static function completeQuietly(callable $complete, ?\Throwable $t, ?LastfmOutcome $outcome): void
+    {
+        try {
+            $complete($t, $outcome);
+        } catch (\Throwable) {
+            // Swallowed by design — see docblock. The scrobbler's durable
+            // claim row ages out under the store TTL, same pre-existing
+            // crash-window law as any lost verdict (phlix-lastfm-003).
+        }
     }
 }
