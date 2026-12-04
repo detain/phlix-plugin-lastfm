@@ -122,8 +122,14 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
         //
         // The durable playback-state store (starts + atomic claims shared
         // across workers) is resolved the same lazy way: constructing it
-        // performs zero I/O, and when the host has no binding the
-        // scrobbler stays in its honest process-local mode.
+        // performs zero I/O. The MySQL store is a concrete class whose sole
+        // constructor parameter is the host-bound Workerman MySQL
+        // Connection, so container autowiring resolves it wherever that
+        // binding exists — durable mode goes live at deploy, and its two
+        // tables are created by the same deferred schema-ensure that
+        // lazily created lastfm_sessions. Only hosts without a bound
+        // Connection (minimal or test containers) fall back to the
+        // scrobbler's honest process-local mode.
         $this->scrobbler = new LastfmScrobbler(
             $api,
             $sessions,
@@ -217,16 +223,20 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
 
     /**
      * Resolve the durable {@see LastfmPlaybackStateStore} from the
-     * container, or null when the host has no binding.
+     * container, or null when no MySQL connection can back it.
      *
-     * Boot-safe by construction: resolving the MySQL-backed store hands
-     * over a live `Connection` reference but issues ZERO queries — the
-     * schema-ensure hook (deferred to the first event, see
-     * {@see self::makeSchemaEnsurer()}) creates the tables before the
-     * store's first write. A missing or broken binding degrades the
-     * plugin to its honest process-local mode rather than refusing to
-     * enable: scrobbling keeps working exactly as it did before durable
-     * state existed.
+     * Boot-safe by construction: resolving the store hands over a live
+     * `Connection` reference but issues ZERO queries — the schema-ensure
+     * hook (deferred to the first event, see
+     * {@see self::makeSchemaEnsurer()}) creates the playback-state tables
+     * before the store's first write. The concrete MySQL store has that
+     * Connection as its sole constructor parameter, so autowiring resolves
+     * it wherever the host binds a connection (the production container
+     * does) — durable mode needs NO explicit registration and activates at
+     * deploy. Only hosts without that binding (minimal or test containers)
+     * degrade to the plugin's honest process-local mode rather than
+     * refusing to enable: scrobbling keeps working exactly as it did
+     * before durable state existed.
      */
     private function resolvePlaybackState(ContainerInterface $container): ?LastfmPlaybackStateStore
     {

@@ -834,6 +834,27 @@ final class LastfmScrobblerTest extends TestCase
     }
 
     /**
+     * @param array<int, array{message: string, context: array<string, mixed>}> $debugs
+     */
+    private function debugCollector(array &$debugs): NullLogger
+    {
+        return new class ($debugs) extends NullLogger {
+            /** @var array<int, array{message: string, context: array<string, mixed>}> */
+            private array $debugsRef;
+
+            public function __construct(array &$debugsRef)
+            {
+                $this->debugsRef = &$debugsRef;
+            }
+
+            public function debug($message, array $context = []): void
+            {
+                $this->debugsRef[] = ['message' => (string) $message, 'context' => $context];
+            }
+        };
+    }
+
+    /**
      * @param callable(string): ?array{title: string, artist: string, album: ?string, duration_seconds: ?int} $resolveTrack
      * @param (callable(): void)|null $ensurer Deferred schema-ensure hook (LFM-13 tests).
      */
@@ -1176,6 +1197,63 @@ final class LastfmScrobblerTest extends TestCase
         $this->assertSame([], $store->claims, 'a purged user leaves no durable claims behind');
     }
 
+    /**
+     * r1 MINOR-3: the head-gate (readClaimState) and the atomic INSERT
+     * IGNORE (claimPair) are independent layers. A genuine race has the
+     * other worker's row NOT yet visible when this worker's head-gate
+     * reads null, but already present by the time claimPair runs — so the
+     * head-gate PASSES and only the claim-loss arm (:587) rejects. Isolates
+     * that layer: strip it and this test submits (reddens).
+     */
+    public function testClaimLossAfterHeadGateSkipsWithConcurrentDebug(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        // Head-gate sees nothing (claims empty) → null → falls through.
+        // claimPair then loses the race: forceClaimLoss returns false
+        // without a row, exactly as a concurrent winner's INSERT IGNORE
+        // would leave this worker's duplicate ignored.
+        $store->forceClaimLoss = true;
+        $this->stubConnectedSession();
+        $this->api->expects(self::never())->method('scrobble');
+
+        $debugs = [];
+        $scrobbler = $this->buildScrobbler($this->track(200), $this->debugCollector($debugs), null, $store);
+        // A fresh in-process start so the unknown-start refusal never fires.
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+
+        $this->assertContains(
+            'Last.fm scrobble skipped: pair claimed concurrently',
+            array_column($debugs, 'message'),
+            'the claim-loss arm (not the head-gate) must reject this submission',
+        );
+        $this->assertNull($store->readClaimState('s', 'm'));
+    }
+
+    /**
+     * r1 MINOR-2: the operator-facing reconnect WARNING must survive a sick
+     * durable store. When deleteClaimsForUser throws AFTER the warning
+     * fired, both the 'session cleared' warning and the 'cleanup failed'
+     * warning appear; the diagnostic is never swallowed.
+     */
+    public function testPurgeWarningSurvivesSickClaimWipe(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $store->failClaimWipe = true;
+        $this->stubConnectedSession();
+        $this->sessions->expects(self::once())->method('delete')->with('u1');
+        $this->api->method('scrobble')->willReturn(LastfmOutcome::failure(9, 'Invalid session key'));
+
+        $warnings = [];
+        $scrobbler = $this->buildScrobbler($this->track(200), $this->warningCollector($warnings), null, $store);
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+
+        $messages = array_column($warnings, 'message');
+        $this->assertContains('Last.fm session cleared — the API rejected the stored session key; reconnect required', $messages);
+        $this->assertContains('Last.fm invalid-session cleanup failed', $messages);
+    }
+
     /** @return callable(string): ?array<string, mixed> */
     private function track(int $duration): callable
     {
@@ -1229,6 +1307,12 @@ final class InMemoryPlaybackStateStore implements LastfmPlaybackStateStore
     /** @var array<string, array<string, mixed>> */
     public array $claims = [];
 
+    /** Race-mode knob: claimPair loses the INSERT IGNORE without leaving a row. */
+    public bool $forceClaimLoss = false;
+
+    /** Sick-store knob: deleteClaimsForUser throws instead of wiping. */
+    public bool $failClaimWipe = false;
+
     public function recordStart(string $sessionId, string $mediaItemId, string $userId, int $startTicks, int $startedAt): void
     {
         $key = $sessionId . '|' . $mediaItemId;
@@ -1256,6 +1340,9 @@ final class InMemoryPlaybackStateStore implements LastfmPlaybackStateStore
         int $timestamp,
     ): bool {
         $key = $sessionId . '|' . $mediaItemId;
+        if ($this->forceClaimLoss) {
+            return false;
+        }
         if (isset($this->claims[$key])) {
             return false;
         }
@@ -1331,6 +1418,9 @@ final class InMemoryPlaybackStateStore implements LastfmPlaybackStateStore
 
     public function deleteClaimsForUser(string $userId): void
     {
+        if ($this->failClaimWipe) {
+            throw new \RuntimeException('durable claims wipe is down');
+        }
         foreach ($this->claims as $key => $claim) {
             if ($claim['user_id'] === $userId) {
                 unset($this->claims[$key]);

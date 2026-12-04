@@ -963,7 +963,10 @@ class LastfmScrobbler
      * connected is the host's read law); the user re-authenticates through
      * the normal OAuth flow. Cleanup failure is contained locally with its
      * own warning — it must never replace the diagnostic that already
-     * fired, and never throws into the `Throwable` boundary.
+     * fired, and never throws into the `Throwable` boundary. The durable
+     * claims wipe runs AFTER the reconnect warning and behind its own
+     * containment, so a sick store cannot hide the operator-facing line;
+     * any claims it strands expire on the store TTL.
      *
      * Replay-path guard: a queued job carries a session-key SNAPSHOT taken
      * at enqueue time. If the user reconnected since, the stored key was
@@ -993,13 +996,24 @@ class LastfmScrobbler
             }
             $this->sessions->delete($userId);
             $this->dropQueuedForUser($userId);
-            if ($this->state !== null) {
-                $this->state->deleteClaimsForUser($userId);
-            }
             $this->logger->warning('Last.fm session cleared — the API rejected the stored session key; reconnect required', [
                 'user_id'    => $userId,
                 'error_code' => $outcome->errorCode,
             ]);
+            if ($this->state !== null) {
+                try {
+                    $this->state->deleteClaimsForUser($userId);
+                } catch (\Throwable $wipeFailure) {
+                    // Post-diagnostic housekeeping: the reconnect WARNING
+                    // has already fired and a sick store must not swallow
+                    // it. Surviving durable rows expire on the store TTL.
+                    $this->logger->warning('Last.fm invalid-session cleanup failed', [
+                        'user_id'   => $userId,
+                        'exception' => get_class($wipeFailure),
+                        'error'     => LogSafety::boundedMessage($wipeFailure),
+                    ]);
+                }
+            }
         } catch (\Throwable $t) {
             $this->logger->warning('Last.fm invalid-session cleanup failed', [
                 'user_id'   => $userId,
