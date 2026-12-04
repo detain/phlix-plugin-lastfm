@@ -31,16 +31,40 @@ final class LastfmOutcome
 {
     /**
      * Last.fm envelope codes that mean the STORED SESSION is permanently
-     * rejected (re-authentication required): 4 = invalid session key per
-     * the legacy API docs, 9 = invalid session key / re-authenticate,
-     * 17 = login was required, 88 = invalid session key per the current
-     * docs. Everything else (permission, throttling, item availability)
-     * says nothing about session liveness. The typed classification
-     * replaces raw code branching in callers.
+     * rejected (re-authentication required): 9 = invalid session key /
+     * re-authenticate and 88 = invalid session key per the current docs
+     * (https://www.last.fm/api/errorcodes). 17 = "login was required" is
+     * treated as session-trust as well: it only surfaces when the API no
+     * longer trusts the stored session, so purging on it is correct. It is a
+     * plugin-convention code (not in that catalogue), pinned here
+     * deliberately.
+     *
+     * Code 4 is deliberately NOT in this set (phlix-lastfm-005): it is
+     * Last.fm's legacy INPUT/PARAMETER-CLASS rejection (invalid parameters —
+     * e.g. a malformed signature or an out-of-range argument), not a session
+     * error. A broken shared_secret answers code 4 for EVERY call while the
+     * stored key remains perfectly valid, so purging on it created an
+     * unbreakable reconnect loop that punished users for a configuration
+     * fault no reconnect can heal.
+     *
+     * Everything else (permission, throttling, item availability) says
+     * nothing about session liveness. The typed classification replaces raw
+     * code branching in callers.
      *
      * @var list<int>
      */
-    public const INVALID_SESSION_ERROR_CODES = [4, 9, 17, 88];
+    public const INVALID_SESSION_ERROR_CODES = [9, 17, 88];
+
+    /**
+     * Last.fm API error code 13 (INVALID_SIGNATURE): the configured
+     * shared-secret pairing is broken. This is a configuration fault, not a
+     * session fault — it never heals by reconnecting and the stored
+     * credential is not at fault, so callers surface it loudly and MUST NOT
+     * purge (phlix-lastfm-005).
+     *
+     * @see https://www.last.fm/api/errorcodes
+     */
+    public const INVALID_SIGNATURE_ERROR_CODE = 13;
 
     /**
      * @param bool        $success      True only when Last.fm accepted the call outright.
@@ -132,6 +156,18 @@ final class LastfmOutcome
     {
         return $this->errorCode !== null
             && in_array($this->errorCode, self::INVALID_SESSION_ERROR_CODES, true);
+    }
+
+    /**
+     * Whether this failure is the INVALID_SIGNATURE configuration error
+     * (code 13): the shared-secret pairing is broken, which no reconnect can
+     * heal and which says NOTHING about the stored session's validity.
+     * Callers surface it loudly and never purge (phlix-lastfm-005).
+     * Successes and other codes are never invalid-signature.
+     */
+    public function isInvalidSignature(): bool
+    {
+        return $this->errorCode === self::INVALID_SIGNATURE_ERROR_CODE;
     }
 
     /**

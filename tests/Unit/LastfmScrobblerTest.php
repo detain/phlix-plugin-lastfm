@@ -337,7 +337,7 @@ final class LastfmScrobblerTest extends TestCase
         $this->sessions->method('findByUserId')->willReturn([
             'user_id' => 'u1', 'session_key' => 'DEAD', 'connected_at' => '2024-01-01 00:00:00',
         ]);
-        $this->sessions->expects(self::once())->method('delete')->with('u1');
+        $this->sessions->expects(self::once())->method('delete')->with('u1', 'DEAD');
         $this->api->method('updateNowPlaying')
             ->willReturn(LastfmOutcome::failure(9, 'Invalid session key - Please re-authenticate'));
 
@@ -365,7 +365,7 @@ final class LastfmScrobblerTest extends TestCase
         $this->sessions->method('findByUserId')->willReturn([
             'user_id' => 'u1', 'session_key' => 'DEAD', 'connected_at' => '2024-01-01 00:00:00',
         ]);
-        $this->sessions->expects(self::once())->method('delete')->with('u1');
+        $this->sessions->expects(self::once())->method('delete')->with('u1', 'DEAD');
         $this->api->method('scrobble')->willReturn(LastfmOutcome::failure(88, 'Invalid session key'));
         $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
 
@@ -418,22 +418,253 @@ final class LastfmScrobblerTest extends TestCase
     }
 
     /**
-     * The typed facet itself: session-invalid codes are a closed set
-     * (4 = legacy docs invalid-session, 9, 88 current invalid session key,
-     * 17 = login required); other codes/unknown are never invalid-session.
+     * The typed facets themselves. invalid-session is a CLOSED set of
+     * session-trust codes (9/88 invalid session key, 17 login required);
+     * code 4 is NOT in it — phlix-lastfm-005: 4 is the legacy
+     * input-stream/parameter-class rejection, and a broken shared_secret
+     * makes Last.fm answer 4 for EVERY call while the stored key remains
+     * valid. Purging on 4 destroys good credentials in an unbreakable
+     * re-auth loop. Code 13 (INVALID_SIGNATURE) is a CONFIG fault: it is
+     * never invalid-session, and it owns the isInvalidSignature facet.
      */
     public function testOutcomeInvalidSessionFacetClassification(): void
     {
-        foreach ([4, 9, 17, 88] as $code) {
+        foreach ([9, 17, 88] as $code) {
             $this->assertTrue(
                 LastfmOutcome::failure($code, 'x')->isInvalidSession(),
                 "code {$code} must classify as invalid session",
             );
         }
+        $this->assertFalse(
+            LastfmOutcome::failure(4, 'x')->isInvalidSession(),
+            'code 4 (legacy input/param rejection) must NEVER classify as invalid session — it is not a credential fault',
+        );
         $this->assertFalse(LastfmOutcome::failure(16, 'x')->isInvalidSession());
         $this->assertFalse(LastfmOutcome::failure(8, 'x')->isInvalidSession());
+        $this->assertFalse(LastfmOutcome::failure(13, 'x')->isInvalidSession());
         $this->assertFalse(LastfmOutcome::failure()->isInvalidSession());
         $this->assertFalse(LastfmOutcome::success()->isInvalidSession());
+
+        $this->assertTrue(LastfmOutcome::failure(13, 'Invalid signature provided by client')->isInvalidSignature());
+        foreach ([4, 9, 16, 88] as $code) {
+            $this->assertFalse(
+                LastfmOutcome::failure($code, 'x')->isInvalidSignature(),
+                "code {$code} must not classify as invalid-signature",
+            );
+        }
+        $this->assertFalse(LastfmOutcome::failure()->isInvalidSignature());
+        $this->assertFalse(LastfmOutcome::success()->isInvalidSignature());
+        $this->assertSame([9, 17, 88], LastfmOutcome::INVALID_SESSION_ERROR_CODES);
+        $this->assertSame(13, LastfmOutcome::INVALID_SIGNATURE_ERROR_CODE);
+    }
+
+    /**
+     * phlix-lastfm-005 acceptance: a code-4 rejection on the now-playing
+     * path keeps the VALID stored session intact (no purge, no drop) and
+     * still surfaces the ordinary failure warning — fixing the credential
+     * is the operator's job, the plugin must not eat a good key.
+     */
+    public function testLegacyInputCodeFourKeepsValidSessionAndWarns(): void
+    {
+        $this->sessions->method('findByUserId')->willReturn([
+            'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
+        ]);
+        $this->sessions->expects(self::never())->method('delete');
+        $this->api->method('updateNowPlaying')
+            ->willReturn(LastfmOutcome::failure(4, 'Invalid input stream provided'));
+
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        $scrobbler = $this->buildScrobbler(static fn (string $_id) => [
+            'title' => 'Song', 'artist' => 'Artist', 'album' => null, 'duration_seconds' => 200,
+        ], $this->warningCollector($warnings));
+
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('sess', 'u1', 'media-1', 'device', 0));
+
+        $messages = array_column($warnings, 'message');
+        $this->assertContains('Last.fm now-playing update failed', $messages);
+        foreach ($warnings as $w) {
+            $this->assertStringNotContainsString('session cleared', $w['message']);
+        }
+    }
+
+    /**
+     * phlix-lastfm-005 acceptance: code 13 yields a loud ERROR-level config
+     * warning and ZERO credential deletion (reconnect cannot heal a config
+     * fault), on both the live now-playing path and the drain path.
+     */
+    public function testInvalidSignatureCodeThirteenWarnsLoudlyAndNeverPurges(): void
+    {
+        $this->sessions->method('findByUserId')->willReturn([
+            'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
+        ]);
+        $this->sessions->expects(self::never())->method('delete');
+        $this->api->method('updateNowPlaying')
+            ->willReturn(LastfmOutcome::failure(13, 'Invalid signature provided by client'));
+
+        /** @var array<int, array{level: string, message: string, context: array<string, mixed>}> $records */
+        $records = [];
+        $scrobbler = $this->buildScrobbler(static fn (string $_id) => [
+            'title' => 'Song', 'artist' => 'Artist', 'album' => null, 'duration_seconds' => 200,
+        ], $this->levelCollector($records));
+
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('sess', 'u1', 'media-1', 'device', 0));
+
+        $config = array_values(array_filter(
+            $records,
+            static fn (array $r): bool => str_contains($r['message'], 'INVALID_SIGNATURE'),
+        ));
+        $this->assertCount(1, $config);
+        $this->assertSame('error', $config[0]['level'], 'config fault must outrank routine warning-level noise');
+        $this->assertSame(13, $config[0]['context']['error_code']);
+        $this->assertSame('now-playing', $config[0]['context']['hook']);
+        $this->assertSame('u1', $config[0]['context']['user_id']);
+        foreach ($records as $r) {
+            $this->assertStringNotContainsString('session cleared', $r['message']);
+        }
+    }
+
+    /**
+     * phlix-lastfm-015 acceptance: the live now-playing path snapshots the
+     * key it READ; if a reconnect rotates the credential during the API
+     * round-trip, the purge guard sees stored != snapshot and the FRESH key
+     * survives — and the very next event dispatches with it.
+     */
+    public function testRotatedFreshKeySurvivesStaleSnapshotRejection(): void
+    {
+        $reads = 0;
+        $this->sessions->method('findByUserId')->willReturnCallback(
+            static function () use (&$reads): ?array {
+                $reads++;
+                // read 1 (now-playing lookup): stale key. read 2 (purge
+                // guard): user reconnected mid-round-trip — key rotated.
+                // read 3+: the rotated row is the live truth from here on.
+                return [
+                    'user_id' => 'u1',
+                    'session_key' => $reads >= 2 ? 'SK-FRESH' : 'SK-OLD',
+                    'connected_at' => '2024-01-01 00:00:00',
+                ];
+            }
+        );
+        $this->sessions->expects(self::never())->method('delete');
+        /** @var list<string> $usedKeys */
+        $usedKeys = [];
+        $this->api->method('updateNowPlaying')->willReturnCallback(
+            static function (string $key) use (&$usedKeys): LastfmOutcome {
+                $usedKeys[] = $key;
+                return $key === 'SK-OLD'
+                    ? LastfmOutcome::failure(9, 'Invalid session key - Please re-authenticate')
+                    : LastfmOutcome::success();
+            }
+        );
+
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        $scrobbler = $this->buildScrobbler(static fn (string $_id) => [
+            'title' => 'Song', 'artist' => 'Artist', 'album' => null, 'duration_seconds' => 200,
+        ], $this->warningCollector($warnings));
+
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('sess', 'u1', 'media-1', 'device', 0));
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('sess', 'u1', 'media-2', 'device', 0));
+
+        $this->assertSame(['SK-OLD', 'SK-FRESH'], $usedKeys, 'fresh key must be used on the next dispatch');
+        $messages = array_column($warnings, 'message');
+        $this->assertContains('Last.fm now-playing update failed', $messages);
+        foreach ($warnings as $w) {
+            $this->assertStringNotContainsString('session cleared', $w['message'], 'rotated credential must never be purged');
+        }
+    }
+
+    /**
+     * phlix-lastfm-014 acceptance: a mid-batch purge inside drainRetryQueue
+     * must stop the swapped-out batch from dispatching doomed calls with
+     * the just-deleted key. Two MATURE same-user jobs + a session-invalid
+     * answer: the first drains (purges once); the second is dropped by the
+     * guard WITHOUT an API call; the queue and pair markers end clean.
+     */
+    public function testMidBatchPurgeStopsDoomedSameUserDispatch(): void
+    {
+        $this->sessions->method('findByUserId')->willReturn([
+            'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
+        ]);
+        $this->sessions->expects(self::once())->method('delete')->with('u1', 'SK');
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
+        /** @var list<string> $dispatched */
+        $dispatched = [];
+        $this->api->expects(self::once())->method('scrobble')->willReturnCallback(
+            static function (string $key, string $track) use (&$dispatched): LastfmOutcome {
+                $dispatched[] = $track;
+                return LastfmOutcome::failure(9, 'Invalid session key');
+            }
+        );
+
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $debugs */
+        $debugs = [];
+        $scrobbler = $this->buildScrobbler($this->track(200), $this->dualCollector($warnings, $debugs));
+        $firstJob = $this->queuedJob('First');
+        $secondJob = $this->queuedJob('Second');
+        $secondJob['media_item_id'] = 'm-two';
+        $firstJob['pair_key'] = 's|m-one';
+        $secondJob['pair_key'] = 's|m-two';
+        $this->seedQueue($scrobbler, [$firstJob, $secondJob]);
+        // Mirror the real enqueue contract: every queued job carries its
+        // suppression marker (018 law — the marker must die WITH the job).
+        (new \ReflectionProperty(LastfmScrobbler::class, 'queuedPairs'))
+            ->setValue($scrobbler, ['s|m-one' => true, 's|m-two' => true]);
+
+        // 9 seconds played of a 200s track: rules gate refuses the LIVE
+        // scrobble, isolating the drain behaviour under test.
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(9), true));
+
+        $this->assertSame(['First'], $dispatched, 'second same-user job must not burn a doomed call');
+        $this->assertCount(0, $this->readQueue($scrobbler), 'doomed remainder is dropped, not re-queued');
+        $markers = (new \ReflectionProperty(LastfmScrobbler::class, 'queuedPairs'))->getValue($scrobbler);
+        $this->assertSame([], $markers, '018 law: markers must not outlive dropped jobs');
+        $this->assertContains('Last.fm session cleared — the API rejected the stored session key; reconnect required', array_column($warnings, 'message'));
+        $droppedDebug = array_values(array_filter(
+            $debugs,
+            static fn (array $d): bool => str_contains($d['message'], 'dropped: session purged mid-drain'),
+        ));
+        $this->assertCount(1, $droppedDebug);
+        $this->assertSame('m-two', $droppedDebug[0]['context']['media_item_id'], 'the doomed second job is the one reported dropped');
+    }
+
+    /**
+     * phlix-lastfm-014 durable twin: dueClaims fetches the whole batch
+     * BEFORE the loop, so the same mid-batch guard must stop the durable
+     * drain from re-dispatching a user's remaining claims after their
+     * session was just purged (and their claims just wiped).
+     */
+    public function testDurableMidBatchPurgeSkipsRemainingClaims(): void
+    {
+        $this->stubConnectedSession();
+        $this->sessions->expects(self::once())->method('delete')->with('u1', 'SK');
+        $store = new InMemoryPlaybackStateStore();
+        $store->claims = [
+            's|m-one' => ['state' => 'queued', 'user_id' => 'u1', 'session_key' => 'SK', 'track' => 'First', 'artist' => 'Artist', 'album' => null, 'timestamp' => time() - 300, 'attempts' => 1, 'not_before_at' => 0],
+            's|m-two' => ['state' => 'queued', 'user_id' => 'u1', 'session_key' => 'SK', 'track' => 'Second', 'artist' => 'Artist', 'album' => null, 'timestamp' => time() - 300, 'attempts' => 1, 'not_before_at' => 0],
+        ];
+        /** @var list<string> $dispatched */
+        $dispatched = [];
+        $this->api->expects(self::once())->method('scrobble')->willReturnCallback(
+            static function (string $key, string $track) use (&$dispatched): LastfmOutcome {
+                $dispatched[] = $track;
+                return LastfmOutcome::failure(9, 'Invalid session key');
+            }
+        );
+
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        $scrobbler = $this->buildScrobbler($this->track(200), $this->warningCollector($warnings), null, $store);
+
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(9), true));
+
+        $this->assertSame(['First'], $dispatched, 'durable remainder must not dispatch doomed calls post-purge');
+        $this->assertSame([], $store->claims, 'purge wipes the user claims; skipped job is already gone');
     }
 
     /**
@@ -705,7 +936,7 @@ final class LastfmScrobblerTest extends TestCase
         $this->sessions->method('findByUserId')->willReturn([
             'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
         ]);
-        $this->sessions->expects(self::atLeastOnce())->method('delete')->with('u1');
+        $this->sessions->expects(self::atLeastOnce())->method('delete')->with('u1', 'SK');
         $this->api->method('scrobble')->willReturn(LastfmOutcome::failure(88, 'Invalid session key', true, null));
         $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
 
@@ -755,7 +986,7 @@ final class LastfmScrobblerTest extends TestCase
         $this->sessions->method('findByUserId')->willReturn([
             'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
         ]);
-        $this->sessions->expects(self::atLeastOnce())->method('delete')->with('u1');
+        $this->sessions->expects(self::atLeastOnce())->method('delete')->with('u1', 'SK');
         $this->api->method('scrobble')->willReturn(LastfmOutcome::failure(9, 'Invalid session key', false, null));
         $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
         $scrobbler = $this->buildScrobbler(static fn (string $_id) => [
@@ -868,6 +1099,75 @@ final class LastfmScrobblerTest extends TestCase
             public function __construct(array &$debugsRef)
             {
                 $this->debugsRef = &$debugsRef;
+            }
+
+            public function debug($message, array $context = []): void
+            {
+                $this->debugsRef[] = ['message' => (string) $message, 'context' => $context];
+            }
+        };
+    }
+
+    /**
+     * Level-capture collector: records every message at warning, error and
+     * debug level with its PSR-3 level name (013/005 config-warning pins
+     * must be able to prove ERROR-level loudness, not just presence).
+     *
+     * @param array<int, array{level: string, message: string, context: array<string, mixed>}> $records
+     */
+    private function levelCollector(array &$records): NullLogger
+    {
+        return new class ($records) extends NullLogger {
+            /** @var array<int, array{level: string, message: string, context: array<string, mixed>}> */
+            private array $recordsRef;
+
+            public function __construct(array &$recordsRef)
+            {
+                $this->recordsRef = &$recordsRef;
+            }
+
+            public function warning($message, array $context = []): void
+            {
+                $this->recordsRef[] = ['level' => 'warning', 'message' => (string) $message, 'context' => $context];
+            }
+
+            public function error($message, array $context = []): void
+            {
+                $this->recordsRef[] = ['level' => 'error', 'message' => (string) $message, 'context' => $context];
+            }
+
+            public function debug($message, array $context = []): void
+            {
+                $this->recordsRef[] = ['level' => 'debug', 'message' => (string) $message, 'context' => $context];
+            }
+        };
+    }
+
+    /**
+     * Warning + debug capture in one logger (014 guard: doomed-dispatch
+     * drops are DEBUG lines while the purge itself is a WARNING).
+     *
+     * @param array<int, array{message: string, context: array<string, mixed>}> $warnings
+     * @param array<int, array{message: string, context: array<string, mixed>}> $debugs
+     */
+    private function dualCollector(array &$warnings, array &$debugs): NullLogger
+    {
+        return new class ($warnings, $debugs) extends NullLogger {
+            /** @var array<int, array{message: string, context: array<string, mixed>}> */
+            private array $warningsRef;
+
+            /** @var array<int, array{message: string, context: array<string, mixed>}> */
+            private array $debugsRef;
+
+            public function __construct(array &$warningsRef, array &$debugsRef)
+            {
+                $this->warningsRef = &$warningsRef;
+                $this->debugsRef = &$debugsRef;
+            }
+
+            public function warning($message, array $context = []): void
+            {
+                $this->warningsRef[] = ['message' => (string) $message, 'context' => $context];
             }
 
             public function debug($message, array $context = []): void

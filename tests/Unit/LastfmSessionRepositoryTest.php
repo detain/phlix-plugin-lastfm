@@ -129,4 +129,18 @@ final class LastfmSessionRepositoryTest extends TestCase
             ->willReturn([]);
         $this->repo->delete('user-1');
     }
+
+    /**
+     * phlix-lastfm-015: the key-qualified arm deletes ONLY the row holding
+     * the rejected snapshot key — a rotated credential on the same user_id
+     * is structurally undeletable through this path.
+     */
+    public function testDeleteKeyQualifiedArmOnlyMatchesTheStaleSessionKey(): void
+    {
+        $this->db->expects(self::once())
+            ->method('query')
+            ->with('DELETE FROM lastfm_sessions WHERE user_id = ? AND session_key = ?', ['user-1', 'SK-OLD'])
+            ->willReturn([]);
+        $this->repo->delete('user-1', 'SK-OLD');
+    }
 }

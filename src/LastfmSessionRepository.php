@@ -131,10 +131,24 @@ class LastfmSessionRepository
      * Remove a user's Last.fm session — used when the user disconnects and
      * by the scrobbler's invalid-session self-heal.
      *
-     * @param string $userId Phlix user UUID.
+     * Two arms (phlix-lastfm-015): with a $sessionKey, the delete is
+     * key-qualified and removes ONLY that stale credential — a session
+     * rotated during the API round-trip (reconnect mid-request) survives,
+     * and a stale-key delete degrades to a harmless no-op instead of
+     * destroying the fresh credential. Without one (explicit disconnect),
+     * the user's stored session is removed unconditionally by user_id.
+     *
+     * @param string      $userId     Phlix user UUID.
+     * @param string|null $sessionKey Stale session key to qualify the delete;
+     *                                null deletes by user_id alone.
      */
-    public function delete(string $userId): void
+    public function delete(string $userId, ?string $sessionKey = null): void
     {
-        $this->db->query('DELETE FROM lastfm_sessions WHERE user_id = ?', [$userId]);
+        if ($sessionKey === null) {
+            $this->db->query('DELETE FROM lastfm_sessions WHERE user_id = ?', [$userId]);
+            return;
+        }
+
+        $this->db->query('DELETE FROM lastfm_sessions WHERE user_id = ? AND session_key = ?', [$userId, $sessionKey]);
     }
 }

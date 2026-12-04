@@ -389,7 +389,14 @@ class LastfmScrobbler
             $this->logger->warning('Last.fm now-playing update failed', $outcome->logContext() + [
                 'user_id' => $event->userId,
             ]);
-            $this->purgeSessionIfInvalid($outcome, $event->userId);
+            if ($outcome->isInvalidSignature()) {
+                $this->warnInvalidSignatureConfig($outcome, 'now-playing', (string) $event->userId);
+            }
+            // Pass the snapshot key this call actually used (phlix-lastfm-015):
+            // if the user rotated their session during the API round-trip,
+            // the purge must see a mismatched stored key and skip deleting
+            // the fresh credential.
+            $this->purgeSessionIfInvalid($outcome, (string) $event->userId, (string) $session['session_key']);
             // Note: transient now-playing failures are deliberately NOT
             // retried — "now playing" is ephemeral state that the next
             // event supersedes; replaying stale status would be a lie.
@@ -708,8 +715,14 @@ class LastfmScrobbler
         $this->logger->warning('Last.fm scrobble submission failed', $outcome->logContext() + [
             'user_id' => $event->userId,
         ]);
+        if ($outcome->isInvalidSignature()) {
+            $this->warnInvalidSignatureConfig($outcome, 'scrobble', (string) $event->userId);
+        }
         if ($outcome->isInvalidSession()) {
-            $this->purgeSessionIfInvalid($outcome, $event->userId);
+            // Snapshot-qualified purge (phlix-lastfm-015): only the key this
+            // submission used may be deleted, never a credential rotated
+            // during the round-trip.
+            $this->purgeSessionIfInvalid($outcome, (string) $event->userId, (string) $sessionKey);
             return;
         }
         // A transient failure is NOT the end of the story — queue the
@@ -907,8 +920,26 @@ class LastfmScrobbler
         $this->scrobbleRetryQueue = [];
         $budget = self::MAX_DRAIN_PER_EVENT;
         $now = LastfmApi::monotonicSeconds();
+        // Users whose session was purged by an EARLIER job in this swapped-out
+        // batch (phlix-lastfm-014): dropQueuedForUser only sees the live
+        // property, which the swap just emptied, so remaining same-user jobs
+        // in $pending would dispatch doomed calls against the just-deleted
+        // key — each re-triggering the purge and burning pace budget.
+        $purgedDuringDrain = [];
 
         foreach ($pending as $job) {
+            if (isset($purgedDuringDrain[$job['user_id']])) {
+                // The job is LOST with its session, so its marker must go
+                // too (018: suppression must not outlive the queue entry).
+                if (isset($job['pair_key'])) {
+                    unset($this->queuedPairs[$job['pair_key']]);
+                }
+                $this->logger->debug('Last.fm queued scrobble dropped: session purged mid-drain', [
+                    'user_id'       => $job['user_id'],
+                    'media_item_id' => $job['media_item_id'],
+                ]);
+                continue;
+            }
             if ($budget <= 0 || $job['not_before'] > $now) {
                 $this->scrobbleRetryQueue[] = $job;
                 continue;
@@ -936,8 +967,13 @@ class LastfmScrobbler
                 'user_id'  => $job['user_id'],
                 'attempts' => $job['attempts'],
             ]);
+            if ($outcome->isInvalidSignature()) {
+                $this->warnInvalidSignatureConfig($outcome, 'drain', (string) $job['user_id']);
+            }
             if ($outcome->isInvalidSession()) {
-                $this->purgeSessionIfInvalid($outcome, $job['user_id'], $job['session_key']);
+                if ($this->purgeSessionIfInvalid($outcome, $job['user_id'], $job['session_key'])) {
+                    $purgedDuringDrain[$job['user_id']] = true;
+                }
                 if (isset($job['pair_key'])) {
                     unset($this->queuedPairs[$job['pair_key']]);
                 }
@@ -983,7 +1019,19 @@ class LastfmScrobbler
         }
         try {
             $due = $store->dueClaims(self::MAX_DRAIN_PER_EVENT);
+            // Same mid-batch law as the in-process drain (phlix-lastfm-014):
+            // once a user's session is purged, their remaining due claims
+            // this batch are doomed — skip dispatch, the purge already
+            // wiped the user's claims via deleteClaimsForUser.
+            $purgedDuringDrain = [];
             foreach ($due as $job) {
+                if (isset($purgedDuringDrain[$job['user_id']])) {
+                    $this->logger->debug('Last.fm durable claim skipped: session purged mid-drain', [
+                        'user_id'       => $job['user_id'],
+                        'media_item_id' => $job['media_item_id'],
+                    ]);
+                    continue;
+                }
                 $outcome = $this->api->scrobble(
                     $job['session_key'],
                     $job['track'],
@@ -1000,8 +1048,13 @@ class LastfmScrobbler
                     'user_id'  => $job['user_id'],
                     'attempts' => $job['attempts'],
                 ]);
+                if ($outcome->isInvalidSignature()) {
+                    $this->warnInvalidSignatureConfig($outcome, 'drain', (string) $job['user_id']);
+                }
                 if ($outcome->isInvalidSession()) {
-                    $this->purgeSessionIfInvalid($outcome, $job['user_id'], $job['session_key']);
+                    if ($this->purgeSessionIfInvalid($outcome, $job['user_id'], $job['session_key'])) {
+                        $purgedDuringDrain[$job['user_id']] = true;
+                    }
                     try {
                         $store->releaseClaim($job['session_id'], $job['media_item_id']);
                     } catch (\Throwable) {
@@ -1105,6 +1158,31 @@ class LastfmScrobbler
     }
 
     /**
+     * Loud, NON-destructive disclosure of the INVALID_SIGNATURE (code 13)
+     * configuration fault (phlix-lastfm-005).
+     *
+     * A broken shared-secret pairing makes Last.fm reject EVERY call with
+     * code 13 while the stored session remains valid — no reconnect can
+     * heal it, so it must never reach the purge path. The line is logged at
+     * ERROR level: it outranks routine per-event warnings precisely because
+     * the fix is operator-visible configuration, and it is the single
+     * terminal disclosure (the caller's own failure warning still fires;
+     * nothing deletes credentials here).
+     *
+     * The scrobble circuit breaker (S-lastfm-06) stays coherent by
+     * construction: code 13 is non-transient, and
+     * {@see self::recordScrobbleOutcome()} resets the failure streak on any
+     * non-transient outcome — this helper feeds nothing.
+     */
+    private function warnInvalidSignatureConfig(LastfmOutcome $outcome, string $hook, string $userId): void
+    {
+        $this->logger->error(
+            'Last.fm INVALID_SIGNATURE — configured API secret pairing is broken; fix config, no reconnect can heal it; stored session NOT purged',
+            $outcome->logContext() + ['hook' => $hook, 'user_id' => $userId]
+        );
+    }
+
+    /**
      * Self-heal a permanently rejected session.
      *
      * When the API answers with an invalid-session envelope code, the
@@ -1124,7 +1202,16 @@ class LastfmScrobbler
      * at enqueue time. If the user reconnected since, the stored key was
      * rotated and the stale snapshot's rejection says nothing about the
      * fresh credential, so when `$staleSnapshotKey` differs from the stored
-     * key the purge is skipped.
+     * key the purge is skipped. Live callers now pass their own snapshot
+     * too (phlix-lastfm-015), and the delete itself is key-qualified: even
+     * if a rotation lands between the guard read and the DELETE, the
+     * qualified statement closes the race in the database — the fresh
+     * credential can never be removed by a stale-key purge.
+     *
+     * The return value drives the mid-drain doomed-dispatch stop
+     * (phlix-lastfm-014): TRUE only when credentials were actually
+     * removed, so drain loops can drop the purged user's remaining
+     * same-batch jobs instead of dispatching them against a dead key.
      *
      * Trust note (LFM-13): the invalid-session verdict is trusted as
      * delivered by the API client, i.e. it depends on the TLS identity of
@@ -1132,21 +1219,28 @@ class LastfmScrobbler
      * verification). A spoofed endpoint could force a purge; the cost is a
      * reconnect, and no logic here compensates for it.
      *
-     * @param string|null $staleSnapshotKey Session key the failing call used, when it may be older than the stored one (retry drain); null for live calls.
+     * @param string|null $staleSnapshotKey Session key the failing call used, when it may be older than the stored one (retry drain AND live calls); null only when no key is known.
+     *
+     * @return bool True when the stored session was actually deleted.
      */
-    private function purgeSessionIfInvalid(LastfmOutcome $outcome, string $userId, ?string $staleSnapshotKey = null): void
+    private function purgeSessionIfInvalid(LastfmOutcome $outcome, string $userId, ?string $staleSnapshotKey = null): bool
     {
         if (!$outcome->isInvalidSession()) {
-            return;
+            return false;
         }
         try {
             if ($staleSnapshotKey !== null) {
-                $stored = $this->sessions->findByUserId($userId);
-                if ($stored !== null && $stored['session_key'] !== $staleSnapshotKey) {
-                    return;
+                $stored = null;
+                try {
+                    $stored = $this->sessions->findByUserId($userId);
+                } catch (\Throwable) {
+                    $stored = null;
+                }
+                if (is_array($stored) && $stored['session_key'] !== $staleSnapshotKey) {
+                    return false;
                 }
             }
-            $this->sessions->delete($userId);
+            $this->sessions->delete($userId, $staleSnapshotKey);
             $this->dropQueuedForUser($userId);
             $this->logger->warning('Last.fm session cleared — the API rejected the stored session key; reconnect required', [
                 'user_id'    => $userId,
@@ -1166,12 +1260,14 @@ class LastfmScrobbler
                     ]);
                 }
             }
+            return true;
         } catch (\Throwable $t) {
             $this->logger->warning('Last.fm invalid-session cleanup failed', [
                 'user_id'   => $userId,
                 'exception' => get_class($t),
                 'error'     => LogSafety::boundedMessage($t),
             ]);
+            return false;
         }
     }
 
