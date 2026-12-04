@@ -2269,10 +2269,68 @@ final class LastfmScrobblerTest extends TestCase
         $store->claims['s|m'] = self::claimRow('done');
         $this->sessions->expects(self::never())->method('findByUserId');
 
-        $scrobbler = $this->buildScrobbler($this->track(200), null, null, $store);
+        $resolves = 0;
+        $resolve = static function (string $_id) use (&$resolves): ?array {
+            $resolves++;
+
+            return null;
+        };
+
+        $scrobbler = $this->buildScrobbler($resolve, null, null, $store);
         $this->api->expects(self::never())->method('scrobble');
 
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+        $this->assertSame(0, $resolves, 'the hoisted verdict short-circuits before the resolver');
+    }
+
+    /**
+     * 033 (durable, queued form): an outstanding claim is a hoisted verdict
+     * too — the repeat stop pays no session SELECT, no resolve, no
+     * dispatch.
+     */
+    public function testDurableQueuedRepeatStopSkipsBeforeSessionRead(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $store->claims['s|m'] = self::claimRow('queued');
+        $this->sessions->expects(self::never())->method('findByUserId');
+
+        $resolves = 0;
+        $resolve = static function (string $_id) use (&$resolves): ?array {
+            $resolves++;
+
+            return null;
+        };
+
+        $scrobbler = $this->buildScrobbler($resolve, null, null, $store);
+        $this->api->expects(self::never())->method('scrobble');
+
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+        $this->assertSame(0, $resolves, 'the hoisted verdict short-circuits before the resolver');
+    }
+
+    /**
+     * 033 (in-process, queued form): the outstanding-submission marker is
+     * a hoisted verdict — the repeat stop pays neither the session read
+     * nor a track resolve.
+     */
+    public function testQueuedMarkerRepeatStopSkipsBeforeSessionRead(): void
+    {
+        $resolves = 0;
+        $resolve = static function (string $_id) use (&$resolves): ?array {
+            $resolves++;
+
+            return null;
+        };
+
+        $scrobbler = $this->buildScrobbler($resolve);
+        $this->sessions->expects(self::never())->method('findByUserId');
+        $this->api->expects(self::never())->method('scrobble');
+
+        (new \ReflectionProperty(LastfmScrobbler::class, 'queuedPairs'))
+            ->setValue($scrobbler, ['s|m' => true]);
+
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+        $this->assertSame(0, $resolves, 'the marker verdict short-circuits before the resolver');
     }
 
     /**
@@ -2311,6 +2369,74 @@ final class LastfmScrobblerTest extends TestCase
         $this->assertFalse($law->invoke(null, 1002.0, 1002.0), 'the stamp itself expires the memo');
         $this->assertFalse($law->invoke(null, 1002.0, 1002.5), 'a past-due stamp admits a fresh read');
         $this->assertFalse($law->invoke(null, null, 1002.0), 'no memoized absence never blocks the read');
+    }
+
+    /**
+     * 022 LRU teeth: a resolve miss caches NOTHING — an item not yet
+     * ingested must resolve again once it arrives, and only the positive
+     * answer memoizes from then on.
+     */
+    public function testNullTrackLookupIsNotMemoized(): void
+    {
+        $this->stubConnectedSession();
+
+        $resolves = 0;
+        $ingested = ['now' => false];
+        $resolve = static function (string $_id) use (&$resolves, &$ingested): ?array {
+            $resolves++;
+            if (!$ingested['now']) {
+                return null;
+            }
+
+            return ['title' => 'Song', 'artist' => 'Artist', 'album' => null, 'duration_seconds' => 200];
+        };
+
+        $scrobbler = $this->buildScrobbler($resolve);
+        $start = new PlaybackStarted('s', 'u1', 'm', 'd', 0);
+
+        $scrobbler->onPlaybackStarted($start); // miss → nothing memoized
+        $scrobbler->onPlaybackStarted($start); // pays the resolver AGAIN
+        $this->assertSame(2, $resolves, 'a null resolve is never memoized');
+
+        $ingested['now'] = true;
+        $scrobbler->onPlaybackStarted($start); // resolves once (ingested)...
+        $scrobbler->onPlaybackStarted($start); // ...and the positive answer memoizes
+        $this->assertSame(3, $resolves, 'the positive resolve is reused after ingestion');
+    }
+
+    /**
+     * 022: the track memo is bounded at MAX_TRACK_CACHE and LRU-touched —
+     * a hit moves its row to the young end, so eviction drops the
+     * least-recently-resolved item, not the most-recently-played one.
+     */
+    public function testTrackMemoIsBoundedWithLruTouch(): void
+    {
+        $this->stubConnectedSession();
+
+        /** @var array<string, int> $resolves */
+        $resolves = [];
+        $resolve = static function (string $id) use (&$resolves): array {
+            $resolves[$id] = ($resolves[$id] ?? 0) + 1;
+
+            return ['title' => $id, 'artist' => 'Artist', 'album' => null, 'duration_seconds' => 200];
+        };
+
+        $scrobbler = $this->buildScrobbler($resolve);
+        $cap = LastfmScrobbler::MAX_TRACK_CACHE;
+
+        for ($n = 1; $n <= $cap; $n++) { // fill: i1 is the oldest row
+            $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'i' . $n, 'd', 0));
+        }
+        $this->assertCount($cap, $resolves, 'the fill paid exactly one resolve per item');
+
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'i1', 'd', 0)); // touch → young end
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'i' . ($cap + 1), 'd', 0)); // overflow
+
+        $before = $resolves;
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'i1', 'd', 0)); // survived (was touched)
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'i2', 'd', 0)); // evicted (true LRU head)
+        $this->assertSame($before['i1'], $resolves['i1'], 'the touched row survived eviction');
+        $this->assertSame(($before['i2'] ?? 0) + 1, $resolves['i2'], 'the least-recently-used row was evicted');
     }
 
     /** @return callable(string): ?array<string, mixed> */
