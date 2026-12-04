@@ -99,6 +99,43 @@ final class LastfmSessionRepositoryTest extends TestCase
     }
 
     /**
+     * S-lastfm-09 review MINOR-1: the ceiling is BYTES, not characters.
+     * Every other ceiling pin (this file and LastfmApiTest) uses ASCII
+     * payloads where bytes == chars, so a strlen -> mb_strlen "cleanup"
+     * at the shared boundary would silently widen the cap to 64
+     * multibyte characters and the suite would stay green. These pins
+     * convict that mutation: the payload is asserted to carry MORE BYTES
+     * than the cap while carrying exactly the cap's CHARACTER count —
+     * byte semantics must refuse it.
+     */
+    public function testFindByUserIdRefusesMultibyteKeyOverByteCeiling(): void
+    {
+        $key = str_repeat("\u{00E9}", 64); // 64 chars, 128 bytes.
+        self::assertSame(64, mb_strlen($key, 'UTF-8'));
+        self::assertSame(128, strlen($key));
+
+        $this->db->method('query')->willReturn([
+            ['user_id' => 'user-1', 'session_key' => $key, 'connected_at' => '2024-01-01 00:00:00'],
+        ]);
+        $this->assertNull($this->repo->findByUserId('user-1'));
+    }
+
+    /** The multibyte counterpart: exactly 64 BYTES (32 chars) is at the cap and loads unchanged. */
+    public function testFindByUserIdAcceptsMultibyteKeyAtExactByteCeiling(): void
+    {
+        $key = str_repeat("\u{00E9}", 32); // 32 chars, exactly 64 bytes.
+        self::assertSame(32, mb_strlen($key, 'UTF-8'));
+        self::assertSame(64, strlen($key));
+
+        $this->db->method('query')->willReturn([
+            ['user_id' => 'user-1', 'session_key' => $key, 'connected_at' => '2024-01-01 00:00:00'],
+        ]);
+        $row = $this->repo->findByUserId('user-1');
+        $this->assertNotNull($row);
+        $this->assertSame($key, $row['session_key']);
+    }
+
+    /**
      * phlix-lastfm-028: control characters baked into a stored row (C0,
      * C1 as legal UTF-8, or a Unicode format char — the class widened by
      * S-lastfm-08) reject the load outright.
