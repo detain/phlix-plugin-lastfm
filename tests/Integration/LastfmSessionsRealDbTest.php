@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace Phlix\Tests\Integration\Plugins\Scrobbler\Lastfm;
 
+use PDO;
 use PDOException;
 use Phlix\Plugins\Scrobbler\Lastfm\Database\LastfmMigrationRunner;
 use Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmPlaybackStateTable;
@@ -31,11 +32,25 @@ use Workerman\MySQL\Connection;
  * server. That is exactly the gap this suite closes — it executes the
  * final migration set (S-19 down() contract included), the PDO named-bind
  * path, and the reference save→find→delete round-trip against a real
- * MySQL 8.x, and it proves the save path stays clean of the VALUES()
- * deprecation Warning 1287 (the reason the row-alias `AS new` spelling is
- * load-bearing: MySQL 8.0.20 deprecated `VALUES(col)` inside ON DUPLICATE
- * KEY UPDATE, and a silent regression to that spelling — or to a server
- * that rejects the row-alias form — would otherwise never be caught).
+ * MySQL 8.x.
+ *
+ * The row-alias `AS new` spelling is load-bearing — MySQL 8.0.20
+ * deprecated `VALUES(col)` inside ON DUPLICATE KEY UPDATE (Warning 1287) —
+ * and that deprecation is a TEXT-protocol observable: under the native
+ * prepared-statement protocol the vendor Connection uses
+ * (ATTR_EMULATE_PREPARES=false), the server refuses every
+ * INSERT ... ON DUPLICATE KEY UPDATE at prepare time with Error 1295
+ * regardless of spelling, and that 1295 is what the session condition list
+ * structurally reports; mysqlnd then falls back to COM_QUERY, which is why
+ * the statements still execute (the functional both-arms pin observes
+ * exactly that). The vendor-path test therefore pins [1295] verbatim —
+ * spelling-blind, honestly labelled, carrying no 1287 information — and the
+ * convicting 1287 teeth live in the emulated-protocol arm, which replays
+ * save()'s OWN captured statement text: the shipped row-alias must draw
+ * zero conditions there while a VALUES()-spelled control draws the
+ * deprecation (measured 2-vs-0 on MySQL 8.0.46). A silent regression to
+ * the deprecated spelling reddens a named test; the control arm proves the
+ * detection method itself is not vacuous.
  *
  * Estate doctrine (mirrors phlix-server `RequiresRealDatabase` /
  * `IntegrationDbGuard` support classes; they live in the server repo, so
@@ -242,13 +257,23 @@ final class LastfmSessionsRealDbTest extends TestCase
     }
 
     /**
-     * The reference save path, live: the row-alias upsert executes on both
-     * arms (fresh INSERT, then the real duplicate-key UPDATE after the
-     * rotate) with named binds over PDO prepared statements, and neither
-     * arm ever emits MySQL Warning 1287 — the deprecation that the VALUES()
-     * spelling draws and the `AS new` form avoids.
+     * The reference save path, live, under the vendor's native protocol:
+     * the row-alias upsert executes on both arms (fresh INSERT, then the
+     * real duplicate-key UPDATE after the rotate) with named binds — the
+     * key swap is the functional conviction a mock never could deliver
+     * (reviewer MUTATION-A reddens this leg via server 1062). The condition
+     * readout is pinned to EXACTLY the structural [1295]: MySQL's native
+     * prepared-statement protocol refuses INSERT ... ON DUPLICATE KEY UPDATE
+     * at prepare for EVERY spelling — the `AS new` row-alias form and the
+     * deprecated VALUES() form alike (measured on 8.0.46 in review r1) — and
+     * mysqlnd's COM_QUERY fallback is what actually persists the row. That
+     * readout is therefore spelling-blind by physics; Warning 1287 is
+     * convicted where it genuinely surfaces, in the emulated-protocol arm
+     * below. (S-lastfm-12 r1: the former assertNotContains(1287) theater on
+     * this path could never fire and hid nothing — replaced with the honest
+     * full condition set.)
      */
-    public function test_reference_save_path_executes_row_alias_upsert_without_1287(): void
+    public function test_row_alias_upsert_executes_both_arms_under_the_native_protocol(): void
     {
         $this->ensureSchema();
         $repo = new LastfmSessionRepository(self::db());
@@ -258,10 +283,10 @@ final class LastfmSessionsRealDbTest extends TestCase
 
         $repo->save($uid, $first);
         $codes = $this->warningCodes();
-        self::assertNotContains(
-            1287,
+        self::assertSame(
+            [1295],
             $codes,
-            'Warning 1287 (VALUES() deprecation) fired on the INSERT arm — live codes [' . implode(', ', $codes) . ']; the row-alias form is the load-bearing spelling this pin guards'
+            'the native protocol refuses every ODKU spelling at prepare — the vendor condition readout must be exactly the structural [1295] (mysqlnd COM_QUERY fallback still executed the statement; the row below is the proof). Live codes [' . implode(', ', $codes) . ']; Warning 1287 is convicted where it actually surfaces: the emulated-protocol arm'
         );
         $row = $repo->findByUserId($uid);
         self::assertIsArray($row, 'named-bind findByUserId must return the fresh row on a live server');
@@ -270,14 +295,136 @@ final class LastfmSessionsRealDbTest extends TestCase
 
         $repo->save($uid, $rotated);
         $codes = $this->warningCodes();
-        self::assertNotContains(
-            1287,
+        self::assertSame(
+            [1295],
             $codes,
-            'Warning 1287 fired on the ON DUPLICATE KEY UPDATE arm — live codes [' . implode(', ', $codes) . ']'
+            'the duplicate-key arm must land the same structural [1295] readout on the native protocol (spelling-blind). Live codes [' . implode(', ', $codes) . ']'
         );
         $row = $repo->findByUserId($uid);
         self::assertIsArray($row);
         self::assertSame($rotated, $row['session_key'], 'the duplicate-key arm must actually execute the row-alias UPDATE (key swap is the proof; mock pins never could be)');
+    }
+
+    /**
+     * Where Warning 1287 actually lives (S-lastfm-12 r1 cure, MAJOR): the
+     * deprecation surfaces only on the TEXT protocol — the native
+     * prepared-statement protocol refuses ODKU outright for every spelling
+     * (reviewer r1 measured: both forms draw Error 1295 at prepare, and
+     * mysqlnd's COM_QUERY fallback executes them while SHOW WARNINGS sticks
+     * at the structural [1295]). So the acceptance premise 'no Warning-1287
+     * regression on the reference save path' is guarded where it is
+     * observable: this arm replays save()'s OWN captured composed statement
+     * (production text, not a hand-copy) through PDO with
+     * ATTR_EMULATE_PREPARES=true against the same scratch schema. The
+     * shipped row-alias must draw ZERO conditions on both arms; a VALUES()
+     * control spelling must draw 1287 (measured warning_count=2 on 8.0.46).
+     * A rewrite of save() to the deprecated spelling reddens THIS test by
+     * name (reviewer MUTATION-B), and the control proves the detection is
+     * non-vacuous in both directions.
+     */
+    public function test_emulated_protocol_arm_convicts_values_spelling_warning_1287_and_clears_the_shipped_row_alias(): void
+    {
+        $this->ensureSchema();
+
+        // Capture the SHIPPED statement text + named bind map by pointing the
+        // repository at a recording Connection (never contacts a server).
+        $probe = new class extends Connection
+        {
+            public string $capturedSql = '';
+            /** @var array<string,string> */
+            public array $capturedParams = [];
+
+            public function __construct()
+            {
+                // Deliberately skip the parent ctor: no PDO handle is ever
+                // opened; this recorder only observes the composed call.
+            }
+
+            public function query($query = '', $params = null, $fetchmode = PDO::FETCH_ASSOC)
+            {
+                $this->capturedSql = (string) $query;
+                $this->capturedParams = is_array($params) ? $params : [];
+
+                return [];
+            }
+        };
+
+        (new LastfmSessionRepository($probe))->save($this->uid('l12-probe'), $this->sessionKey('probe'));
+
+        self::assertNotSame('', $probe->capturedSql, 'the recorder arm failed to capture save()\'s composed statement — the replay premise is dead');
+        self::assertStringContainsString('ON DUPLICATE KEY UPDATE', $probe->capturedSql, 'capture premise — the recorded statement must be the upsert itself');
+        self::assertStringContainsString('AS new', $probe->capturedSql, 'the shipped save() must emit the row-alias `AS new` spelling — a rewrite to VALUES() lands HERE as a named regression (S-lastfm-12 r1, reviewer MUTATION-B)');
+        self::assertSame(['user_id', 'session_key'], array_keys($probe->capturedParams), 'the recorder must observe save()\'s named bind map — renamed/extra parameters demand a conscious update of this replay arm');
+
+        $controlSql = str_replace(
+            ['new.session_key', 'new.connected_at'],
+            ['VALUES(session_key)', 'VALUES(connected_at)'],
+            $probe->capturedSql
+        );
+        self::assertNotSame(
+            $probe->capturedSql,
+            $controlSql,
+            'the control transform was a no-op — save() no longer carries the `new.` references the control rewrites, so the shipped spelling already regressed; this named guard convicted that too'
+        );
+
+        [$host, $port, $user, $password] = self::databaseConfig();
+        $pdo = new PDO(
+            sprintf('mysql:host=%s;port=%d;dbname=%s;charset=utf8mb4', $host, $port, self::$scratchDb),
+            $user,
+            $password,
+            [
+                PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                PDO::ATTR_EMULATE_PREPARES => true,
+                PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+            ]
+        );
+
+        // SHIPPED arm: the production statement, both upsert arms, text
+        // protocol — every condition-free. This is the pin with teeth.
+        $uidShip = $this->uid('l12-emu-ship');
+        $shipRotated = $this->sessionKey('ship2');
+        foreach ([$this->sessionKey('ship'), $shipRotated] as $arm => $key) {
+            $stmt = $pdo->prepare($probe->capturedSql);
+            $stmt->bindValue(':user_id', $uidShip);
+            $stmt->bindValue(':session_key', $key);
+            $stmt->execute();
+            self::assertSame(
+                [],
+                $this->warningCodesOn($pdo),
+                sprintf('the shipped row-alias statement drew conditions on the text protocol (%s arm) — zero-warning is the load-bearing posture this arm exists for', $arm === 0 ? 'INSERT' : 'ON DUPLICATE KEY UPDATE')
+            );
+        }
+
+        // CONTROL arm: the deprecated VALUES() spelling — must draw 1287.
+        $uidCtl = $this->uid('l12-emu-ctl');
+        $controlCodes = [];
+        foreach ([$this->sessionKey('ctl'), $this->sessionKey('ctl2')] as $key) {
+            $stmt = $pdo->prepare($controlSql);
+            $stmt->bindValue(':user_id', $uidCtl);
+            $stmt->bindValue(':session_key', $key);
+            $stmt->execute();
+            $controlCodes = $this->warningCodesOn($pdo);
+        }
+        self::assertGreaterThan(
+            0,
+            count($controlCodes),
+            'the VALUES() control drew NO conditions on the text protocol — the detection method itself is broken, which would have made every 1287 pin vacuous (reviewer measured warning_count=2 for this spelling on MySQL 8.0.46)'
+        );
+        self::assertContains(
+            1287,
+            $controlCodes,
+            'the deprecated VALUES() spelling must draw MySQL Warning 1287 on the text protocol — live codes [' . implode(', ', $controlCodes) . '] (positive control: the shipped arm above is clean, this one is not)'
+        );
+
+        // Functional sanity: the replayed statements really persisted through
+        // the text protocol — read back over the vendor connection.
+        $repo = new LastfmSessionRepository(self::db());
+        $row = $repo->findByUserId($uidShip);
+        self::assertIsArray($row, 'the emulated-arm replayed statement must have actually persisted through COM_QUERY');
+        self::assertSame($shipRotated, $row['session_key'], 'the text-protocol upsert must have executed BOTH arms (rotate swap)');
+
+        $repo->delete($uidShip);
+        $repo->delete($uidCtl);
     }
 
     /**
@@ -438,6 +585,20 @@ final class LastfmSessionsRealDbTest extends TestCase
     {
         $rows = self::db()->query('SHOW WARNINGS');
         self::assertIsArray($rows);
+
+        return array_map(
+            static fn (array $row): int => (int) ($row['Code'] ?? 0),
+            $rows
+        );
+    }
+
+    /**
+     * @return list<int> SHOW WARNINGS codes read on a raw PDO connection
+     *                  (the text-protocol arm's condition readout).
+     */
+    private function warningCodesOn(PDO $pdo): array
+    {
+        $rows = $pdo->query('SHOW WARNINGS')->fetchAll(PDO::FETCH_ASSOC);
 
         return array_map(
             static fn (array $row): int => (int) ($row['Code'] ?? 0),
