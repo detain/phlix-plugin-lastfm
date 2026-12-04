@@ -44,7 +44,7 @@ final class LastfmSessionRepositoryTest extends TestCase
     {
         $this->db->expects(self::once())
             ->method('query')
-            ->with(self::stringContains('SELECT user_id, session_key'), ['user-1'])
+            ->with(self::stringContains('SELECT user_id, session_key'), ['user_id' => 'user-1'])
             ->willReturn([
                 ['user_id' => 'user-1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00'],
             ]);
@@ -166,7 +166,7 @@ final class LastfmSessionRepositoryTest extends TestCase
             ->method('query')
             ->with(
                 self::stringContains('ON DUPLICATE KEY UPDATE'),
-                ['user-1', 'SK'],
+                ['user_id' => 'user-1', 'session_key' => 'SK'],
             )
             ->willReturn([]);
         $this->repo->save('user-1', 'SK');
@@ -186,8 +186,9 @@ final class LastfmSessionRepositoryTest extends TestCase
         $this->repo->save('user-1', 'SK');
 
         $this->assertIsArray($captured);
-        $this->assertSame(['user-1', 'SK'], $captured[1]);
-        $this->assertSame(2, substr_count($captured[0], '?'));
+        // S-lastfm-11: both values travel as named binds; no positional slot remains.
+        $this->assertSame(['user_id' => 'user-1', 'session_key' => 'SK'], $captured[1]);
+        $this->assertSame(0, substr_count($captured[0], '?'));
     }
 
     public function testSaveUsesRowAliasUpsertNotDeprecatedValuesFunction(): void
@@ -211,14 +212,14 @@ final class LastfmSessionRepositoryTest extends TestCase
         $this->assertStringNotContainsString('= VALUES(', $captured[0]);
         $this->assertStringContainsString('session_key = new.session_key', $captured[0]);
         $this->assertStringContainsString('connected_at = new.connected_at', $captured[0]);
-        $this->assertSame(['user-1', 'SK'], $captured[1]);
+        $this->assertSame(['user_id' => 'user-1', 'session_key' => 'SK'], $captured[1]);
     }
 
     public function testDeleteIssuesDelete(): void
     {
         $this->db->expects(self::once())
             ->method('query')
-            ->with('DELETE FROM lastfm_sessions WHERE user_id = ?', ['user-1'])
+            ->with('DELETE FROM lastfm_sessions WHERE user_id = :user_id', ['user_id' => 'user-1'])
             ->willReturn([]);
         $this->repo->delete('user-1');
     }
@@ -232,7 +233,10 @@ final class LastfmSessionRepositoryTest extends TestCase
     {
         $this->db->expects(self::once())
             ->method('query')
-            ->with('DELETE FROM lastfm_sessions WHERE user_id = ? AND session_key = ?', ['user-1', 'SK-OLD'])
+            ->with(
+                'DELETE FROM lastfm_sessions WHERE user_id = :user_id AND session_key = :session_key',
+                ['user_id' => 'user-1', 'session_key' => 'SK-OLD']
+            )
             ->willReturn([]);
         $this->repo->delete('user-1', 'SK-OLD');
     }

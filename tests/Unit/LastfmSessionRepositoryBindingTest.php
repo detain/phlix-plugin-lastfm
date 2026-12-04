@@ -55,11 +55,12 @@ final class LastfmFakePdoStatement
 
     /**
      * Mirrors the real signature loosely (the vendor calls it with two
-     * positional arguments only). Note the vendor's list-argument path
-     * binds 0-based offsets — see the disclosure rider in
-     * tests/Unit/.../W-min52 report: a real PDOStatement rejects
-     * index 0 with a ValueError, so this fake records what the vendor
-     * sends rather than what live MySQL would accept.
+     * positional arguments only). Disclosure rider from W-min52, updated
+     * by S-lastfm-11: the vendor's LIST-argument path binds 0-based
+     * offsets which a real PDOStatement rejects with a ValueError — the
+     * repository now binds by NAME (associative params arrays), so every
+     * `which` recorded here is a `:placeholder` string that a real
+     * PDOStatement accepts under either prepare mode.
      */
     public function bindParam(mixed $which, mixed $value): bool
     {
@@ -141,6 +142,14 @@ final class LastfmBindingProbeConnection extends Connection
  * workerman/mysql binding path (the sibling suites mock `query()` and
  * therefore cannot see it).
  *
+ * S-lastfm-11 (findings phlix-lastfm-010, phlix-lastfm-011): the
+ * repository now binds named `:placeholders` with associative params
+ * arrays — the one shape correct on BOTH binding roads (pristine vendor
+ * and the host's PhlixMySQLConnection override) — and the prepare-model
+ * claim is stated as composed truth (vendor native default, host emulated
+ * override for coroutine safety) instead of asserting native prepares as
+ * the binding contract.
+ *
  * @package Phlix\Tests\Unit\Plugins\Scrobbler\Lastfm
  * @since 1.2.0
  */
@@ -166,15 +175,18 @@ final class LastfmSessionRepositoryBindingTest extends TestCase
         $row = $repository->findByUserId($hostile);
 
         $this->assertSame([
-            'SELECT user_id, session_key, connected_at FROM lastfm_sessions WHERE user_id = ?',
-        ], $recorder->prepareCalls, 'the prepared statement must be the constant ?-placeholder SQL');
+            'SELECT user_id, session_key, connected_at FROM lastfm_sessions WHERE user_id = :user_id',
+        ], $recorder->prepareCalls, 'the prepared statement must be the constant named-placeholder SQL');
         $this->assertStringNotContainsString('DROP TABLE', $recorder->prepareCalls[0]);
         $this->assertStringNotContainsString($hostile, $recorder->prepareCalls[0]);
-        $this->assertSame(1, substr_count($recorder->prepareCalls[0], '?'));
-        // The vendor stores list-argument keys 0-based (bind()/bindMore()
-        // verified bytes): recording that raw index is the point — the
-        // value travelled through bindParam, not through the SQL text.
-        $this->assertSame([[0, $hostile]], $recorder->binds);
+        // S-lastfm-11 (phlix-lastfm-010): named shape, zero positional slots.
+        $this->assertSame(0, substr_count($recorder->prepareCalls[0], '?'));
+        $this->assertStringContainsString('= :user_id', $recorder->prepareCalls[0]);
+        // The vendor bind() prefixes the string array key, so the hostile
+        // value reaches bindParam() as `:user_id` — the name-correct shape
+        // both binding roads honour. The value travelled through the bind
+        // log, never through the SQL text.
+        $this->assertSame([[':user_id', $hostile]], $recorder->binds);
         $this->assertSame(1, $recorder->executeCount);
         $this->assertIsArray($row);
         $this->assertSame('SK', $row['session_key']);
@@ -197,9 +209,11 @@ final class LastfmSessionRepositoryBindingTest extends TestCase
         $this->assertCount(1, $recorder->prepareCalls);
         $sql = $recorder->prepareCalls[0];
         $this->assertStringStartsWith('INSERT INTO lastfm_sessions', $sql);
-        $this->assertSame(2, substr_count($sql, '?'), 'exactly two placeholder slots for the two values');
+        // S-lastfm-11: two named slots, no positional placeholder anywhere.
+        $this->assertSame(0, substr_count($sql, '?'), 'zero ? slots remain in the upsert text');
+        $this->assertStringContainsString('VALUES (:user_id, :session_key, NOW())', $sql);
         $this->assertStringNotContainsString($hostile, $sql);
-        $this->assertSame([[0, 'user-1'], [1, $hostile]], $recorder->binds);
+        $this->assertSame([[':user_id', 'user-1'], [':session_key', $hostile]], $recorder->binds);
         $this->assertSame(1, $recorder->executeCount);
     }
 
@@ -214,20 +228,56 @@ final class LastfmSessionRepositoryBindingTest extends TestCase
 
         $repository->delete($hostile);
 
-        $this->assertSame(['DELETE FROM lastfm_sessions WHERE user_id = ?'], $recorder->prepareCalls);
+        $this->assertSame(
+            ['DELETE FROM lastfm_sessions WHERE user_id = :user_id'],
+            $recorder->prepareCalls
+        );
         $this->assertStringNotContainsString($hostile, $recorder->prepareCalls[0]);
-        $this->assertSame([[0, $hostile]], $recorder->binds);
+        $this->assertSame([[':user_id', $hostile]], $recorder->binds);
+        $this->assertSame(1, $recorder->executeCount);
+    }
+
+    /** The key-qualified arm (phlix-lastfm-015) binds BOTH values by name. */
+    public function testDeleteKeyQualifiedArmBindsBothValuesByName(): void
+    {
+        $recorder = new LastfmBindingRecorder();
+        $repository = new LastfmSessionRepository(
+            new LastfmBindingProbeConnection(new LastfmFakePdo($recorder))
+        );
+        $hostileKey = "sk'; DELETE FROM lastfm_sessions; --";
+
+        $repository->delete('user-1', $hostileKey);
+
+        $this->assertSame(
+            ['DELETE FROM lastfm_sessions WHERE user_id = :user_id AND session_key = :session_key'],
+            $recorder->prepareCalls
+        );
+        $this->assertStringNotContainsString($hostileKey, $recorder->prepareCalls[0]);
+        $this->assertSame(
+            [[':user_id', 'user-1'], [':session_key', $hostileKey]],
+            $recorder->binds
+        );
         $this->assertSame(1, $recorder->executeCount);
     }
 
     /**
-     * The vendor's own connect() disables emulated prepares, which is
-     * what makes `COM_STMT_PREPARE` binding the live contract rather
-     * than client-side text substitution. Pinned against the vendored
-     * source bytes (composer.lock pins the package, so this is a
-     * hermetic file read, not a live-server probe).
+     * Prepare-model truth, stated COMPOSED (S-lastfm-11, finding
+     * phlix-lastfm-011). The pristine vendor connect() defaults to NATIVE
+     * prepares — pinned below against the vendored source bytes (hermetic:
+     * composer.lock pins the package). The deployed road is NOT that
+     * default: the host's PhlixMySQLConnection (phlix-server
+     * src/Common/Database/) re-connects through the vendor path and then
+     * forces ATTR_EMULATE_PREPARES=true, because under the Swoole
+     * coroutine runtime native per-statement server state on the shared
+     * socket leaks across yields and wedges the connection. Asserting
+     * "native prepares are the binding contract" was therefore false to
+     * the composed system. What keeps values out of SQL text is
+     * bindParam(), which both modes use — and the second pin below
+     * anchors the exact vendor line that turns an associative key into a
+     * `:name` bind, the shape this suite pins and the host override
+     * passes through untouched.
      */
-    public function testVendorConnectionRunsNativePreparedStatements(): void
+    public function testVendorNativeDefaultAndHostEmulatedOverrideBothBindByParam(): void
     {
         $source = file_get_contents(
             \dirname(__DIR__, 2) . '/vendor/workerman/mysql/src/Connection.php'
@@ -237,7 +287,13 @@ final class LastfmSessionRepositoryBindingTest extends TestCase
         $this->assertStringContainsString(
             'setAttribute(PDO::ATTR_EMULATE_PREPARES, false)',
             $source,
-            'native (server-side) prepared statements are the binding contract this suite pins'
+            'the pristine vendor default is native prepares — documented as a default, '
+            . 'not as this repository\'s safety contract (the host subclass overrides it to emulated)'
+        );
+        $this->assertStringContainsString(
+            'array(":" . $para, $value)',
+            $source,
+            'the named-bind road: vendor bind() prefixes string params keys with ":" before bindParam()'
         );
     }
 }

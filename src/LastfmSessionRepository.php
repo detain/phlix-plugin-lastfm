@@ -43,7 +43,18 @@ use Workerman\MySQL\Connection;
 class LastfmSessionRepository
 {
     /**
-     * @param Connection $db Workerman MySQL connection (positional params).
+     * @param Connection $db MySQL connection — the pristine `workerman/mysql`
+     *     class or the host's `PhlixMySQLConnection` subclass (phlix-server
+     *     `src/Common/Database/`), which extends it. Both honour ONE bind
+     *     contract, and every query below keeps it: an associative params
+     *     array against named `:placeholders`. The vendor `bindMore()` →
+     *     `bind()` path prefixes each string key with `:` (key `user_id`
+     *     binds `:user_id`); the pristine LIST path instead feeds
+     *     `bindParam()` raw 0-based offsets that a PHP 8 PDOStatement
+     *     rejects outright, and the host override only repairs THAT shape
+     *     (re-keying lists to 1-based) while passing associative arrays
+     *     through untouched. Named binds are thus the one form correct on
+     *     both roads (finding phlix-lastfm-010, S-lastfm-11).
      */
     public function __construct(private readonly Connection $db)
     {
@@ -68,8 +79,8 @@ class LastfmSessionRepository
     public function findByUserId(string $userId): ?array
     {
         $rows = $this->db->query(
-            'SELECT user_id, session_key, connected_at FROM lastfm_sessions WHERE user_id = ?',
-            [$userId]
+            'SELECT user_id, session_key, connected_at FROM lastfm_sessions WHERE user_id = :user_id',
+            ['user_id' => $userId]
         );
         if (!is_array($rows) || count($rows) === 0) {
             return null;
@@ -134,10 +145,10 @@ class LastfmSessionRepository
     {
         $this->db->query(
             'INSERT INTO lastfm_sessions (user_id, session_key, connected_at)
-             VALUES (?, ?, NOW()) AS new
+             VALUES (:user_id, :session_key, NOW()) AS new
              ON DUPLICATE KEY UPDATE session_key = new.session_key,
                                       connected_at = new.connected_at',
-            [$userId, $sessionKey]
+            ['user_id' => $userId, 'session_key' => $sessionKey]
         );
     }
 
@@ -159,10 +170,16 @@ class LastfmSessionRepository
     public function delete(string $userId, ?string $sessionKey = null): void
     {
         if ($sessionKey === null) {
-            $this->db->query('DELETE FROM lastfm_sessions WHERE user_id = ?', [$userId]);
+            $this->db->query(
+                'DELETE FROM lastfm_sessions WHERE user_id = :user_id',
+                ['user_id' => $userId]
+            );
             return;
         }
 
-        $this->db->query('DELETE FROM lastfm_sessions WHERE user_id = ? AND session_key = ?', [$userId, $sessionKey]);
+        $this->db->query(
+            'DELETE FROM lastfm_sessions WHERE user_id = :user_id AND session_key = :session_key',
+            ['user_id' => $userId, 'session_key' => $sessionKey]
+        );
     }
 }

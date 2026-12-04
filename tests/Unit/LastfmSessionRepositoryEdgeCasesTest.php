@@ -145,8 +145,8 @@ final class LastfmSessionRepositoryEdgeCasesTest extends TestCase
         $this->db->expects(self::once())
             ->method('query')
             ->with(
-                'DELETE FROM lastfm_sessions WHERE user_id = ?',
-                ['test-user-id']
+                'DELETE FROM lastfm_sessions WHERE user_id = :user_id',
+                ['user_id' => 'test-user-id']
             )
             ->willReturn([]);
 
@@ -162,7 +162,8 @@ final class LastfmSessionRepositoryEdgeCasesTest extends TestCase
             ->method('query')
             ->with(
                 self::stringContains('INSERT INTO lastfm_sessions'),
-                ['user-1', 'SK'] // user_id, session_key — connected_at is a NOW() literal
+                // Named binds (S-lastfm-11); connected_at stays a NOW() literal.
+                ['user_id' => 'user-1', 'session_key' => 'SK']
             )
             ->willReturn([]);
 
