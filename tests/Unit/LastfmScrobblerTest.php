@@ -2441,7 +2441,6 @@ final class LastfmScrobblerTest extends TestCase
         $this->assertSame(($before['i2'] ?? 0) + 1, $resolves['i2'], 'the least-recently-used row was evicted');
     }
 
-    /** @return callable(string): ?array<string, mixed> */
     /**
      * Seam factory for the S-lastfm-04b tests: records every submission,
      * exposes the completion hooks, and accepts only the named methods
@@ -2873,6 +2872,7 @@ final class LastfmScrobblerTest extends TestCase
         );
     }
 
+    /** @return callable(string): ?array<string, mixed> */
     private function track(int $duration): callable
     {
         return static fn (string $_id): array => [
