@@ -153,8 +153,10 @@ only consumes the rows the host persists. The journey:
 
 A freshly connected user can take up to 60 seconds to scrobble if this worker
 had recently cached their no-session state (`NEGATIVE_SESSION_CACHE_SECONDS`);
-the cache self-heals on that TTL, and disconnect/invalid-session paths purge
-it immediately.
+the cache self-heals on that TTL. The invalid-session self-heal (the
+session-cleared path in Troubleshooting) purges a cached absence immediately;
+an admin disconnect only removes the stored row, so any cached absence there
+ages out on the same TTL.
 
 ## Verify
 
