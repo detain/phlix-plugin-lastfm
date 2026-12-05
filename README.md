@@ -88,8 +88,11 @@ Configure these in the Phlix admin **Plugins → Configure** dialog.
 >   pair while scrobbles are signed with the dialog's copy: every scrobble is
 >   rejected with Last.fm error 13 (`INVALID_SIGNATURE`) — a terminal config
 >   fault that never self-heals — or surfaces as invalid-session codes
->   (4, 9, 17, 88), which purge the **host-owned** `lastfm_sessions` row on
->   every reconnect: a silent purge loop.
+>   (9, 17, 88), which purge the **host-owned** `lastfm_sessions` row on
+>   every reconnect: a silent purge loop. A broken pairing can also answer
+>   legacy code 4 (input/parameter-class rejection); that code is
+>   deliberately **not** purged, so seeing it never means the stored session
+>   went bad.
 >
 > This wording is interim and finalizes when the overlay retirement
 > (phlix-server S-34) lands.
