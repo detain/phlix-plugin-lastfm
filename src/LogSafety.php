@@ -12,17 +12,26 @@ declare(strict_types=1);
 namespace Phlix\Plugins\Scrobbler\Lastfm;
 
 /**
- * Bound for exception text forwarded into log context.
+ * Bounds and character-class guards for text leaving the plugin.
  *
- * The host connection class forces PDO emulated prepares, which
- * re-materializes bound parameters as quoted literals inside SQL exception
- * messages. Today the plugin's live statements bind only the user UUID —
- * session keys never pass through a plugin-side bound write (`save()` is
- * host-mirrored reference code with zero runtime callers) — but a log line
- * that forwards `getMessage()` verbatim turns any future bound-value choice
- * into a potential log leak and an unbounded line. Truncating at the catch
- * boundary keeps the diagnostic head (error class, SQLSTATE, the first clause)
- * for triage while capping both effects at once.
+ * Three members, one shared control/format character class, two ceilings:
+ *
+ *  - {@see self::boundedMessage()} caps exception text forwarded into log
+ *    context. The host connection class forces PDO emulated prepares, which
+ *    re-materializes bound parameters as quoted literals inside SQL exception
+ *    messages. Today the plugin's live statements bind only the user UUID —
+ *    session keys never pass through a plugin-side bound write (`save()` is
+ *    host-mirrored reference code with zero runtime callers) — but a log line
+ *    that forwards `getMessage()` verbatim turns any future bound-value choice
+ *    into a potential log leak and an unbounded line. Truncating at the catch
+ *    boundary keeps the diagnostic head (error class, SQLSTATE, the first clause)
+ *    while capping both effects at once.
+ *  - {@see self::scrubbed()} neutralizes and caps RESPONSE-sourced strings
+ *    (envelope message, ignore reason) on their way to outcomes, logs, and
+ *    queue records, bounded by {@see self::MAX_RESPONSE_STRING_BYTES}.
+ *  - {@see self::containsControlOrFormatCharacter()} is the wire-boundary
+ *    probe — it rejects rather than repairs, and
+ *    `LastfmApi::normalizeSessionField()` shares it for stored session keys.
  *
  * @package Phlix\Plugins\Scrobbler\Lastfm
  */
@@ -100,7 +109,7 @@ final class LogSafety
     {
         if ($maxBytes <= 0) {
             throw new \InvalidArgumentException(
-                'A log-message bound must be positive, got ' . $maxBytes . '.',
+                'A response-string bound must be positive, got ' . $maxBytes . '.',
             );
         }
 

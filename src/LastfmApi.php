@@ -403,7 +403,7 @@ class LastfmApi
     /**
      * Test seam for the Last.fm documentation worked example.
      *
-     * Performs steps 1-3 of {@see self::signParams()}'s algorithm — drop
+     * Performs steps 1-3 of the {@see self::signParams()} algorithm — drop
      * `format`, `callback` and any pre-existing `api_sig`, sort the
      * remaining keys alphabetically, concatenate `key . value` in order —
      * and returns that parameter-derived string WITHOUT the shared secret
@@ -621,7 +621,7 @@ class LastfmApi
      * Trust window for reading an ok-shaped body as success: only 2xx
      * answers qualify (S-lastfm-21 r1). Anything else — a 3xx smuggling a
      * documented success shape, or a non-2xx body without an error
-     * envelope — belongs to {@see self::failureOutcome()}'s classification,
+     * envelope — belongs to the classification in {@see self::failureOutcome()},
      * where the 3xx law rules every redirect terminal.
      */
     private static function isSuccessStatus(int $status): bool

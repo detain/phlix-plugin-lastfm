@@ -16,11 +16,11 @@ Connects a Phlix server to your Last.fm account:
   enforcing Last.fm's official rule (track longer than 30 seconds **and** more
   than 50% *played*) measured from where playback started on this server, so
   resuming a half-finished track cannot credit its unplayed beginning.
-- Connects each Phlix user to Last.fm through the **web auth** flow served by
-  the host: the host performs the authorize + callback handshake and persists
-  one session key per user into `lastfm_sessions`; the plugin signs
-  authenticated calls with your shared secret and consumes those stored
-  session keys when scrobbling.
+- **Per-user connection** — connects each Phlix user to Last.fm through the
+  **web-auth** flow served by the host: the host performs the authorize +
+  callback handshake and persists one session key per user into
+  `lastfm_sessions`; the plugin signs authenticated calls with your shared
+  secret and consumes those stored session keys when scrobbling.
 
 It subscribes to `phlix.playback.started` and `phlix.playback.stopped`.
 
@@ -66,14 +66,14 @@ Configure these in the Phlix admin **Plugins → Configure** dialog.
 
 | Setting | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `enabled` | bool | no | `false` | Master on/off for Last.fm scrobbling. Parsed strictly: a real bool, or a canonical boolean string (`'true'`, `'1'`, `'on'`, `'yes'` — case-insensitive) enables it; the canonical false strings (`'false'`, `'0'`, `'off'`, `'no'`, `''`) disable it, and any other value — junk strings such as `'banana'`, numbers other than `1`/`0`, `null`, arrays — also stays disabled. |
+| `enabled` | bool | no | `false` | Master on/off for Last.fm scrobbling. Parsing is strict. A real bool, or a canonical true string (`'true'`, `'1'`, `'on'`, `'yes'` — case-insensitive), enables it. The canonical false strings (`'false'`, `'0'`, `'off'`, `'no'`, `''`) disable it. Anything else — junk strings such as `'banana'`, numbers other than `1`/`0`, `null`, arrays — stays disabled. |
 | `api_key` | string | **yes** | — | Your Last.fm API key. Create a free API account at [last.fm/api/account/create](https://www.last.fm/api/account/create). The scrobbler reads this key only from this dialog; until the legacy global lastfm.api_key host overlay is retired, both stores must hold the same value. |
 | `shared_secret` | string (secret) | **yes** | — | The "Shared secret" shown next to your API key on your [Last.fm API accounts](https://www.last.fm/api/accounts) page. Used to sign authenticated requests. The scrobbler signs with this secret only from this dialog; if it diverges from the legacy global lastfm.shared_secret host overlay, scrobbles fail with Last.fm error 13 (INVALID_SIGNATURE). |
 
 > **Interim credential contract — read before debugging a divergence.** The
 > dialog values above are the **only** source the scrobbler reads: the plugin
 > builds its request-signing client solely from its own settings blob. The
-> host's OAuth handshake is a separate consumer — it reads the legacy global
+> host's web-auth handshake is a separate consumer — it reads the legacy global
 > `lastfm.api_key` / `lastfm.shared_secret` settings (applied over
 > `config/lastfm.php`) and never consults this dialog. That dual surface is
 > being retired pending the host-side ruling (phlix-server S-34); until it
@@ -97,8 +97,9 @@ Configure these in the Phlix admin **Plugins → Configure** dialog.
 > This wording is interim and finalizes when the overlay retirement
 > (phlix-server S-34) lands.
 
-> The OAuth "Connect Last.fm" handshake (authorize + callback) is served by the
-> **host** at `GET /api/v1/oauth/lastfm` and `GET /api/v1/oauth/lastfm/callback`.
+> The web-auth "Connect Last.fm" handshake (authorize + callback; the host's
+> routes spell it `oauth`) is served by the **host** at
+> `GET /api/v1/oauth/lastfm` and `GET /api/v1/oauth/lastfm/callback`.
 > The `cb=` URL the host sends to Last.fm is resolved by the estate
 > `CallbackUrl` allowlist law — **never blindly from the request `Host:`**:
 > an operator-written `callback_url` in the host's plugin-settings store counts
@@ -124,7 +125,7 @@ Configure these in the Phlix admin **Plugins → Configure** dialog.
    every auth request, and Last.fm validates the request against this
    registered URL, so a different or query-strewn value fails the handshake.
 3. Copy the **API key** into `api_key` and the **Shared secret** into `shared_secret`.
-4. Enable the plugin and toggle `enabled` on.
+4. Save the dialog with `enabled` switched on — that master switch starts the scrobbler.
 
 `api_key` is deliberately **not** marked `secret` while `shared_secret` is:
 a Last.fm API key is a public client identifier — the web-auth flow embeds it
@@ -229,7 +230,7 @@ ages out on the same TTL.
 
 - **Scrobble rule** — Last.fm only credits tracks longer than
   `MIN_DURATION_SECONDS` (30 s) **and** played for more than
-  `MIN_PLAYED_FRACTION` (50 %) of their length. "Played" is measured from the
+  `MIN_PLAYED_FRACTION` (50%) of their length. "Played" is measured from the
   **stored start offset** for this (session, item) pair — resuming a
   half-finished track cannot credit its unplayed beginning — and
   `startedAt` is sent as `now − played`, so a resumed play reports an honest

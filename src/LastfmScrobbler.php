@@ -27,7 +27,7 @@ use Psr\Log\NullLogger;
  * scrobble rules:
  *
  *  - the track must be longer than 30 seconds, AND
- *  - the user must have listened to more than 50 % of it.
+ *  - the user must have listened to more than 50% of it.
  *
  * Only when both gates pass is {@see LastfmApi::scrobble()} invoked.
  *
@@ -1822,7 +1822,7 @@ class LastfmScrobbler
 
     /**
      * Apply Last.fm's official rule: the track must be longer than 30
-     * seconds AND the user must have listened to more than 50 % of it.
+     * seconds AND the user must have listened to more than 50% of it.
      *
      * Returns false when the track duration is unknown — we are
      * deliberately conservative because mis-counted scrobbles are worse

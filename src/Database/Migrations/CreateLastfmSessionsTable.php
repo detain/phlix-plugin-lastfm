@@ -51,6 +51,8 @@ use Workerman\MySQL\Connection;
  * coherent change in the S-lastfm-18b seam, never ahead of it (finding
  * phlix-lastfm-007).
  *
+ * @package Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations
+ *
  * @internal  Called by {@see \Phlix\Plugins\Scrobbler\Lastfm\Database\LastfmMigrationRunner}.
  * @since 1.1.0
  */

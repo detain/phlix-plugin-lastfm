@@ -69,7 +69,15 @@ final class LogSafetyTest extends TestCase
     public function testNonPositiveCeilingFailsFast(): void
     {
         $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('A log-message bound must be positive, got 0.');
         LogSafety::boundedMessage(new \RuntimeException('x'), 0);
+    }
+
+    public function testScrubbedNonPositiveCeilingFailsFast(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('A response-string bound must be positive, got 0.');
+        LogSafety::scrubbed('x', 0);
     }
 
     public function testScrubbedStripsControlCharsAndCaps(): void
