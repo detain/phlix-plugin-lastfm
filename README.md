@@ -49,20 +49,31 @@ Configure these in the Phlix admin **Plugins → Configure** dialog.
 | `shared_secret` | string (secret) | **yes** | — | The "Shared secret" shown next to your API key on your [Last.fm API accounts](https://www.last.fm/api/accounts) page. Used to sign authenticated requests. |
 
 > The OAuth "Connect Last.fm" handshake (authorize + callback) is served by the
-> **host** at `GET /api/v1/oauth/lastfm` and `GET /api/v1/oauth/lastfm/callback`;
-> the callback URL is derived from the request host, so no `callback_url` setting
-> is needed. Per-user session keys are stored in `lastfm_sessions` and consumed
-> by the scrobbler.
+> **host** at `GET /api/v1/oauth/lastfm` and `GET /api/v1/oauth/lastfm/callback`.
+> The `cb=` URL the host sends to Last.fm is resolved by the estate
+> `CallbackUrl` allowlist law — **never blindly from the request `Host:`**:
+> an operator-written `callback_url` in the host's plugin-settings store counts
+> only if it is absolute *and* its path is exactly
+> `/api/v1/oauth/lastfm/callback`, and otherwise the request host is trusted
+> only when it matches the server's `PHLIX_DOMAIN` exactly (the value
+> `scripts/install.sh --domain` records; a port carried there is kept). If
+> neither branch yields a trusted callback, Connect fails closed: the browser
+> bounces to `/app/admin/services?lastfm=not_configured` and no auth request is
+> minted. The plugin manifest itself declares no `callback_url` setting.
+> Per-user session keys are stored in `lastfm_sessions` and consumed by the
+> scrobbler.
 
 ### Where to get your credentials
 
 1. Sign in to Last.fm and open [**Create an API account**](https://www.last.fm/api/account/create).
-2. Fill in the application name/description. For the **Callback URL**, register
-   the exact path the host derives at auth time —
-   `https://<your-phlix-host>/api/v1/oauth/lastfm/callback` (the host sends
-   that URL as `cb=` on every auth request, and Last.fm validates the request
-   against this registered URL, so a different or query-strewn value fails
-   the handshake).
+2. Fill in the application name/description. For the **Callback URL**,
+   register the exact URL the host will send as `cb=` — under the default
+   (no `callback_url` override) that is
+   `https://<PHLIX_DOMAIN>/api/v1/oauth/lastfm/callback`, where
+   `<PHLIX_DOMAIN>` is the server's allowlisted host exactly as configured
+   (including its port if that value carries one). The host sends that URL on
+   every auth request, and Last.fm validates the request against this
+   registered URL, so a different or query-strewn value fails the handshake.
 3. Copy the **API key** into `api_key` and the **Shared secret** into `shared_secret`.
 4. Enable the plugin and toggle `enabled` on.
 
@@ -115,6 +126,121 @@ Until then: anyone with database read access can read these session keys —
 protect the database accordingly, and note that revoking access on the
 Last.fm account page invalidates a leaked key (the plugin's self-heal and
 the host's reconnect paths delete or replace the row).
+
+## Connect (per-user web auth)
+
+With `enabled`, `api_key` and `shared_secret` configured, the account link is
+driven entirely by the **host** — the plugin never touches the handshake, it
+only consumes the rows the host persists. The journey:
+
+1. **Authorize** — `GET /api/v1/oauth/lastfm` resolves the callback per the
+   allowlist law above, mints a CSRF `state`, and 302s the browser to
+   `https://www.last.fm/api/auth/?api_key=…&cb=<resolved-callback>?state=…`.
+   If the config is unusable or no trusted callback can be derived, the click
+   bounces to `/app/admin/services?lastfm=not_configured` **before** any state
+   is seeded — that bounce is itself a silent-disable signal (see
+   Troubleshooting).
+2. **Allow on Last.fm** — the user approves the connection; Last.fm redirects
+   back to the registered callback with `&token=` appended.
+3. **Callback** — `GET /api/v1/oauth/lastfm/callback` validates `state`
+   first (unknown, expired, or cookie-mismatched states are refused before any
+   token exchange happens), then exchanges the token via Last.fm
+   `auth.getSession` and upserts one session-key row for **the user whose
+   browser session initiated step 1** into `lastfm_sessions`.
+4. **Result** — 302 back to `/app/admin/services?lastfm=connected` on success;
+   `?lastfm=error` on a missing/invalid token, a failed exchange, a forged or
+   expired `state`, or config that stopped being usable mid-handshake.
+
+A freshly connected user can take up to 60 seconds to scrobble if this worker
+had recently cached their no-session state (`NEGATIVE_SESSION_CACHE_SECONDS`);
+the cache self-heals on that TTL, and disconnect/invalid-session paths purge
+it immediately.
+
+## Verify
+
+- **Connection state** — `GET /api/v1/admin/services/lastfm/status` (admin
+  auth) answers `{"connected": true, "username": "<last.fm user>",
+  "api_key_set": true}`; the host's Services page reflects it.
+  `POST /api/v1/admin/services/lastfm/disconnect` deletes the stored session
+  row.
+- **Enable** — a successful enable logs one `info` line, `Last.fm plugin
+  enabled`. A boot that logs *nothing at all* from this plugin means the
+  config bail below was taken.
+- **Now Playing** — start a track; within a few seconds the Last.fm profile
+  shows it (`track.updateNowPlaying`).
+- **Scrobble** — play a track longer than 30 seconds for more than half its
+  length, then stop; the scrobble lands on the profile (subject to the pacing
+  and retry windows below). Submissions that fail are logged loudly with the
+  Last.fm reason — a silent profile with no log lines means one of the
+  silent-disable states in Troubleshooting, not a lost request.
+
+## Limits and pacing
+
+- **Scrobble rule** — Last.fm only credits tracks longer than
+  `MIN_DURATION_SECONDS` (30 s) **and** played for more than
+  `MIN_PLAYED_FRACTION` (50 %) of their length. "Played" is measured from the
+  **stored start offset** for this (session, item) pair — resuming a
+  half-finished track cannot credit its unplayed beginning — and
+  `startedAt` is sent as `now − played`, so a resumed play reports an honest
+  shifted timestamp.
+- **Per-worker pacing** — every `LastfmApi` instance enforces a minimum
+  200 ms gap between dispatches (`DEFAULT_MIN_INTERVAL_SECONDS = 0.2`). That
+  floor is **per worker process, not per API key**: a host running N workers
+  pointed at the same `api_key`/session can present up to N× the single-worker
+  rate to Last.fm's key-level throttle. There is deliberately no
+  cross-process pacing coordination; expect key-level throttling at scale,
+  which the transient-retry machinery below absorbs.
+- **Transient failure class** — a submission is retried only when it is
+  transport-level failure (status `0`), HTTP `429`, HTTP `>= 500`, or Last.fm
+  envelope error `29` (`RATE_LIMIT_ENVELOPE_CODE`). Everything else —
+  including **all** 4xx and any 3xx — is terminal: re-driving a rejection
+  burns quota and cannot heal it.
+- **Retry-After ceiling** — a numeric `Retry-After` on a throttle response is
+  honoured up to `MAX_RETRY_AFTER_SECONDS` (3600 s); hints above the ceiling
+  are reported in the log but **not** honoured, and the default
+  `DEFAULT_RETRY_BACKOFF_SECONDS` (60 s) backoff applies instead. HTTP-date
+  `Retry-After` is deliberately not parsed. Jitter only ever **grows** a wait
+  (multiplier in `[1.0, 1.25]`), never shortens it.
+- **Queue bounds** — the in-process retry queue holds at most
+  `MAX_RETRY_QUEUE_SIZE` (50) entries per worker; overflow drops the **oldest**
+  pending submission with a loud warning. Each queued scrobble gets at most
+  `MAX_SCROBBLE_ATTEMPTS` (3) submission attempts before it is dropped with a
+  warning. Durable queue claims wait in the state store across workers and
+  drain with a bounded budget per playback event (at most
+  `MAX_DRAIN_PER_EVENT = 1` claim, capped by `MAX_DRAIN_SECONDS = 2.0` of wall
+  time) so backlog can never stall the event loop.
+- **Circuit breaker** — `BREAKER_FAILURE_THRESHOLD` (5) consecutive transient
+  scrobble failures open a per-process breaker for
+  `BREAKER_COOLDOWN_SECONDS` (300 s): dispatch pauses while it is open and
+  resumes automatically after the cooldown.
+
+## Troubleshooting (silent-disable map)
+
+The plugin is deliberately boot-safe and fail-soft: none of the states below
+throw — each degrades to "no scrobbles" and leaves one exact line in the server
+log. If scrobbles stop moving, grep the host log for these messages (all are
+quoted verbatim from `src/`):
+
+| Log line (level) | State | Remedy |
+|---|---|---|
+| `Last.fm plugin not enabled: config incomplete or disabled` (debug) | `enabled` off, or `api_key`/`shared_secret` empty — `LastfmConfig::isUsable()` is false, and `onEnable()` bails before resolving anything | Complete the settings and re-enable; see Settings above |
+| `Last.fm plugin not enabled: session storage unavailable (no LastfmSessionRepository binding) — scrobbling stays off until the host provides it` (warning) | The host container cannot serve the session repository the connect flow writes into, so the plugin refuses to half-enable | Host-side wiring/upgrade problem — the host must bind `LastfmSessionRepository`; scrobbling stays off until it does |
+| `Last.fm migration runner not registered in container, skipping` (debug) | No DDL runner in the container, so the deferred schema-ensure is skipped entirely | Host-side registration problem; tables are never ensured for this deployment |
+| `Last.fm migration runner failed — schema ensure stays pending for the next event` (warning) | The lazy `CREATE TABLE` for `lastfm_sessions` failed on the first playback event — most commonly the server's DB user lacks `CREATE` privilege (reconciling a legacy `CHAR(36)` `user_id` also needs `ALTER`) | Grant `CREATE` (plus `ALTER` on legacy installs) to the server DB user; the ensure retries on the next event and never blocks boot |
+| `Last.fm scrobble refused: start offset unknown — refusing to credit the full playhead` (warning) | A stop arrived with no recorded start for that (session, item) pair — e.g. the server restarted mid-play, the in-process start LRU (`MAX_START_CACHE`, 256 entries) rolled over, or the durable store lost the row | Expected for orphaned stops; a fresh play start re-seeds the offset and scrobbles normally |
+| `Last.fm session cleared — the API rejected the stored session key; reconnect required` (warning) | Last.fm returned invalid-session envelope error 9, 17 or 88: the stored key is dead (revoked or out of sync), so the plugin deletes the row and drops that user's queued scrobbles and claims | Have that user run Connect again — after the reconnect, expect up to the 60 s negative-cache window above |
+| `Last.fm INVALID_SIGNATURE — configured API secret pairing is broken; fix config, no reconnect can heal it; stored session NOT purged` (error) | Envelope error 13: the configured `shared_secret` does not pair with `api_key` (or was rotated on Last.fm without updating here). The session is deliberately **not** purged — reconnecting cannot fix a config fault | Re-copy the shared secret from the Last.fm API account page into `shared_secret` |
+| `Last.fm scrobble circuit breaker open — dispatch paused after consecutive transient failures` (warning) | 5 consecutive transient failures tripped the per-process breaker; scrobble dispatch is paused for 300 s (skips are logged at debug as `Last.fm scrobble dispatch skipped: circuit breaker open`) | Normally self-heals after the cooldown; if it recurs, check Last.fm status and your aggregate per-key rate (N workers × 0.2 s floor) |
+| `Last.fm scrobble retry queue overflow — oldest submission dropped` (warning) | More than 50 failed submissions were pending in one worker's in-process queue | Reduce per-key pressure (fewer workers per Last.fm account, or accept drops); see Limits above |
+| `Last.fm queued scrobble dropped after exhausting retries` (warning) | A queued scrobble used all `MAX_SCROBBLE_ATTEMPTS` (3) attempts | Check the preceding `Last.fm queued scrobble attempt failed` lines for the Last.fm reason |
+| `Last.fm scrobble state store unavailable — falling back to in-process state` (warning; variants end `— submission skipped`, `— queue entry lost`) | The durable state store (start offsets / cross-worker queue) is unreachable, so behaviour degrades to process-local state and the named action is lost | Check database connectivity; scrobbles in flight during the outage may not survive the worker |
+
+Connect has one **log-free** silent disable: a bounce landing on
+`/app/admin/services?lastfm=not_configured` means either the config is not
+usable or the host refused to derive a trusted callback — verify the
+`PHLIX_DOMAIN` value matches the host you browse to (see the blockquote under
+Settings), or set an exact-path `callback_url` override in the host's plugin
+settings.
 
 ## Development
 

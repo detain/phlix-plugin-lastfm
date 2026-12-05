@@ -13,6 +13,7 @@ namespace Phlix\Tests\Unit\Plugins\Scrobbler\Lastfm;
 
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Phlix\Plugins\Scrobbler\Lastfm\Database\LastfmMigrationRunner;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmApi;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmPlugin;
@@ -23,6 +24,9 @@ use Phlix\Shared\Events\Playback\PlaybackStopped;
 use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
 use Psr\Container\NotFoundExceptionInterface;
+use Psr\Log\NullLogger;
+use RecursiveDirectoryIterator;
+use RecursiveIteratorIterator;
 use ReflectionObject;
 
 /**
@@ -208,6 +212,184 @@ final class LastfmBootSafetyTest extends TestCase
             $manifest['suggest'] ?? [],
             'the suggest orientation note stays in the manifest',
         );
+    }
+
+    /**
+     * README/Troubleshooting pin #1 (S-lastfm-15): the config-incomplete
+     * silent-disable must log EXACTLY the line the README quotes — one
+     * debug-level bail, nothing else — and must resolve nothing from the
+     * container (the bail precedes every resolution, so a host with a broken
+     * config still boots clean).
+     *
+     * @param array<string, mixed> $settings
+     */
+    #[DataProvider('unusableConfigSettings')]
+    public function testUnusableConfigBailsWithTheDocumentedDebugLine(array $settings): void
+    {
+        $records = [];
+        $logger = self::recordingLogger($records);
+        $container = new RecordingContainer([]);
+
+        $plugin = new LastfmPlugin(null, $logger);
+        $plugin->configure($settings);
+        $plugin->onEnable($container);
+
+        self::assertSame(
+            [['level' => 'debug', 'message' => 'Last.fm plugin not enabled: config incomplete or disabled']],
+            array_map(
+                static fn (array $r): array => ['level' => $r['level'], 'message' => $r['message']],
+                $records,
+            ),
+            'the config bail must log exactly the README-quoted debug line, at debug, and nothing more',
+        );
+        self::assertSame(
+            [],
+            $container->requested,
+            'the config bail precedes every container resolution (zero wiring attempted)',
+        );
+        self::assertSame([], $plugin->subscribedEvents(), 'a bailed enable subscribes nothing');
+    }
+
+    /**
+     * @return array<string, array{0: array<string, mixed>}>
+     */
+    public static function unusableConfigSettings(): array
+    {
+        return [
+            'master switch off'   => [['enabled' => false, 'api_key' => 'K', 'shared_secret' => 'S']],
+            'empty api_key'       => [['enabled' => true, 'api_key' => '', 'shared_secret' => 'S']],
+            'empty shared_secret' => [['enabled' => true, 'api_key' => 'K', 'shared_secret' => '']],
+        ];
+    }
+
+    /**
+     * README/Troubleshooting pin #2 (S-lastfm-15): with a usable config but
+     * no LastfmSessionRepository binding, onEnable must emit the documented
+     * debug lookup-failure followed by the warning the README quotes — at
+     * WARNING level (it is a host-side wiring fault, not operator noise), and
+     * again subscribe nothing.
+     */
+    public function testMissingSessionBindingBailsWithTheDocumentedWarning(): void
+    {
+        $records = [];
+        $logger = self::recordingLogger($records);
+        // Deliberately empty: container->get(LastfmSessionRepository) throws.
+        $container = new RecordingContainer([]);
+
+        $plugin = new LastfmPlugin(null, $logger);
+        $plugin->configure(['enabled' => true, 'api_key' => 'K', 'shared_secret' => 'S']);
+        $plugin->onEnable($container);
+
+        self::assertContains(
+            LastfmSessionRepository::class,
+            $container->requested,
+            'the binding bail path must have actually probed the container for the session repository',
+        );
+
+        $levels = array_column($records, 'level');
+        self::assertSame(['debug', 'warning'], $levels, 'lookup failure is debug-breadcrumb, the bail itself is a warning');
+
+        self::assertSame('Last.fm session repository lookup failed', $records[0]['message']);
+        self::assertArrayHasKey(
+            'error',
+            $records[0]['context'],
+            'the lookup breadcrumb must carry the underlying container error',
+        );
+
+        self::assertSame(
+            'Last.fm plugin not enabled: session storage unavailable (no LastfmSessionRepository binding) — scrobbling stays off until the host provides it',
+            $records[1]['message'],
+            'the README quotes this sentence verbatim; do not reword it here without rewording it there',
+        );
+        self::assertSame([], $plugin->subscribedEvents(), 'a bailed enable subscribes nothing');
+    }
+
+    /**
+     * README/src drift guard (S-lastfm-15 acceptance): every backtick-quoted
+     * "Last.fm ..." log message in the README's Troubleshooting map must
+     * exist verbatim somewhere under src/. The README's whole point is to
+     * name each silent-disable state by its EXACT line — a reworded log call
+     * would turn the map into a lie, and this test reddens first.
+     */
+    public function testTroubleshootingMapQuotesOnlyMessagesThatExistInSrc(): void
+    {
+        $readme = (string) file_get_contents(dirname(__DIR__, 2) . '/README.md');
+
+        $start = strpos($readme, '## Troubleshooting');
+        self::assertNotFalse($start, 'README must carry the Troubleshooting section');
+        $end = strpos($readme, "\n## ", $start + 1);
+        self::assertNotFalse($end, 'the Troubleshooting section must be followed by another H2');
+        $section = substr($readme, $start, $end - $start);
+
+        preg_match_all('/`([^`]+)`/', $section, $matches);
+        $quoted = array_values(array_filter(
+            $matches[1],
+            static fn (string $s): bool => str_starts_with($s, 'Last.fm '),
+        ));
+
+        self::assertGreaterThanOrEqual(
+            8,
+            count($quoted),
+            'the map must quote every silent-disable line (this guard under-fires if the section shrinks)',
+        );
+
+        $srcRoot = dirname(__DIR__, 2) . '/src';
+        $src = '';
+        $files = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($srcRoot));
+        foreach ($files as $file) {
+            if ($file->isFile() && $file->getExtension() === 'php') {
+                $src .= (string) file_get_contents($file->getPathname());
+            }
+        }
+
+        foreach ($quoted as $message) {
+            self::assertStringContainsString(
+                $message,
+                $src,
+                "README Troubleshooting quotes a log line that src/ never emits: {$message}",
+            );
+        }
+    }
+
+    /**
+     * Level-capturing PSR-3 logger: records every message at debug, info,
+     * warning and error with its level name, so the pins above can assert
+     * BOTH the wording and the loudness the README documents (a bail moved
+     * from warning to info would silence the operator's alarm).
+     *
+     * @param array<int, array{level: string, message: string, context: array<string, mixed>}> $records
+     */
+    private static function recordingLogger(array &$records): NullLogger
+    {
+        return new class ($records) extends NullLogger {
+            /** @var array<int, array{level: string, message: string, context: array<string, mixed>}> */
+            private array $recordsRef;
+
+            public function __construct(array &$recordsRef)
+            {
+                $this->recordsRef = &$recordsRef;
+            }
+
+            public function debug($message, array $context = []): void
+            {
+                $this->recordsRef[] = ['level' => 'debug', 'message' => (string) $message, 'context' => $context];
+            }
+
+            public function info($message, array $context = []): void
+            {
+                $this->recordsRef[] = ['level' => 'info', 'message' => (string) $message, 'context' => $context];
+            }
+
+            public function warning($message, array $context = []): void
+            {
+                $this->recordsRef[] = ['level' => 'warning', 'message' => (string) $message, 'context' => $context];
+            }
+
+            public function error($message, array $context = []): void
+            {
+                $this->recordsRef[] = ['level' => 'error', 'message' => (string) $message, 'context' => $context];
+            }
+        };
     }
 }
 
