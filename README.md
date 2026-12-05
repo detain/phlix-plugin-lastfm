@@ -24,6 +24,28 @@ Connects a Phlix server to your Last.fm account:
 
 It subscribes to `phlix.playback.started` and `phlix.playback.stopped`.
 
+## Requirements
+
+`phlix_min_server_version: 1.2.0` names a real binding capability. This plugin
+receives its persisted settings — including the `api_key` / `shared_secret`
+pair — exclusively through the host's `ConfigurableInterface::configure(array
+$settings)` call on enable: the interface was introduced in phlix-shared #31
+(shipped first in v0.18.0), and settings-on-enable delivery is the host's
+**1.2.0** release (phlix-server #522). That call is the only channel by which
+dialog values reach `LastfmConfig`, so a host that never makes it cannot run
+this plugin at all; the scrobbler additionally consumes the playback-events
+envelope (`phlix.playback.started` / `phlix.playback.stopped`) as contracted in
+that same host era. The host enforces the floor at install time — the plugin
+loader's `satisfiesServerVersion()` check compares this pin against the
+server's `Phlix\Common\Version::STRING` — which is why the pin stays at the
+honest 1.2.0 capability anchor rather than the current host version.
+
+One nuance, stated for honesty: the `link` / `link_text` field-help keys this
+manifest carries on its credential fields were only accepted by the host's
+manifest validator in the **1.2.1** era (phlix-server #523 — before that, a
+link-carrying manifest failed install as invalid). The capability floor is
+1.2.0; the practical install floor for *this* manifest shape is a 1.2.1+ host.
+
 ## Install
 
 From the Phlix admin **Plugins** section, paste this repo's URL:
@@ -45,8 +67,32 @@ Configure these in the Phlix admin **Plugins → Configure** dialog.
 | Setting | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `enabled` | bool | no | `false` | Master on/off for Last.fm scrobbling. Parsed strictly: a real bool, or a canonical boolean string (`'true'`, `'1'`, `'on'`, `'yes'` — case-insensitive) enables it; the canonical false strings (`'false'`, `'0'`, `'off'`, `'no'`, `''`) disable it, and any other value — junk strings such as `'banana'`, numbers other than `1`/`0`, `null`, arrays — also stays disabled. |
-| `api_key` | string | **yes** | — | Your Last.fm API key. Create a free API account at [last.fm/api/account/create](https://www.last.fm/api/account/create). |
-| `shared_secret` | string (secret) | **yes** | — | The "Shared secret" shown next to your API key on your [Last.fm API accounts](https://www.last.fm/api/accounts) page. Used to sign authenticated requests. |
+| `api_key` | string | **yes** | — | Your Last.fm API key. Create a free API account at [last.fm/api/account/create](https://www.last.fm/api/account/create). The scrobbler reads this key only from this dialog; until the legacy global lastfm.api_key host overlay is retired, both stores must hold the same value. |
+| `shared_secret` | string (secret) | **yes** | — | The "Shared secret" shown next to your API key on your [Last.fm API accounts](https://www.last.fm/api/accounts) page. Used to sign authenticated requests. The scrobbler signs with this secret only from this dialog; if it diverges from the legacy global lastfm.shared_secret host overlay, scrobbles fail with Last.fm error 13 (INVALID_SIGNATURE). |
+
+> **Interim credential contract — read before debugging a divergence.** The
+> dialog values above are the **only** source the scrobbler reads: the plugin
+> builds its request-signing client solely from its own settings blob. The
+> host's OAuth handshake is a separate consumer — it reads the legacy global
+> `lastfm.api_key` / `lastfm.shared_secret` settings (applied over
+> `config/lastfm.php`) and never consults this dialog. That dual surface is
+> being retired pending the host-side ruling (phlix-server S-34); until it
+> lands, **keep both stores holding identical `api_key` and `shared_secret`
+> values.** If they diverge:
+>
+> - **Host overlay filled, dialog empty** — the UI shows Connected, but the
+>   plugin is not usable and nothing scrobbles.
+> - **Dialog filled, host overlay empty** — Connect fails: the handshake has
+>   no API key with which to start the auth request.
+> - **Both filled but different** — the session key is minted under the host's
+>   pair while scrobbles are signed with the dialog's copy: every scrobble is
+>   rejected with Last.fm error 13 (`INVALID_SIGNATURE`) — a terminal config
+>   fault that never self-heals — or surfaces as invalid-session codes
+>   (4, 9, 17, 88), which purge the **host-owned** `lastfm_sessions` row on
+>   every reconnect: a silent purge loop.
+>
+> This wording is interim and finalizes when the overlay retirement
+> (phlix-server S-34) lands.
 
 > The OAuth "Connect Last.fm" handshake (authorize + callback) is served by the
 > **host** at `GET /api/v1/oauth/lastfm` and `GET /api/v1/oauth/lastfm/callback`.
