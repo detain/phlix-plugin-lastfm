@@ -17,17 +17,25 @@ use Phlix\Plugins\Scrobbler\Lastfm\LastfmApi;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmPlugin;
 
 /**
- * Tests for the default HTTP runner in {@see LastfmApi}.
+ * Shape pins for the blocking default HTTP runner in {@see LastfmApi}.
  *
- * The runner is EXECUTED here against a scripted loopback socket server —
- * this callable is the production transport whenever workerman/http-client
- * is absent, and reflection-only coverage of a blocking stream client proves
- * nothing about its wire behavior. The fixture never leaves 127.0.0.1: no
- * test in this suite reaches Last.fm (or the internet at large).
+ * This callable is NOT the production transport. workerman/http-client is a
+ * runtime require as of phlix-lastfm-006 (S-lastfm-14) — the old require-dev
+ * placement made this blocking runner the accidental default on every
+ * `--no-dev` host install, and the "production transport whenever
+ * workerman/http-client is absent" framing that used to headline this file
+ * is retired with that placement. The blocking leg keeps exactly the venues
+ * its own contract names: CLI scripts and tests (the executable wire tests
+ * live in tests/CLI, driven against a scripted loopback socket), plus the
+ * documented degraded arm of the context gate when a dispatch lands outside
+ * a coroutine ({@see LastfmPlugin::contextGatedRunner()}).
  *
- * Because the runner blocks its caller by contract, the dialing side runs in
- * a one-shot child process while the test process serves the socket: the two
- * halves of a synchronous HTTP exchange cannot share one thread.
+ * What is pinned here is the SHAPE those venues rely on: the callable
+ * signature, the static-closure form, and the explicit strict-TLS context
+ * flags in parity with the async client — so neither transport can drift
+ * weaker than the other. Wire behavior (status parsing, the ignore_errors
+ * envelope cure, zero-status on refusal) is executed, not asserted by
+ * reflection, in the CLI suite; no test in either file leaves 127.0.0.1.
  *
  * @package Phlix\Tests\Unit\Plugins\Scrobbler\Lastfm
  * @since 0.15.0
@@ -105,172 +113,5 @@ final class LastfmApiDefaultHttpTest extends TestCase
         unset($asyncSsl['peer_name']);
 
         $this->assertSame($asyncSsl, LastfmApi::defaultHttpContextOptions('', '')['ssl']);
-    }
-
-    /**
-     * Executed happy path: a scripted 200 is returned with its status parsed
-     * from the status line, its body intact, and its headers folded into the
-     * associative shape the retry classifier reads.
-     */
-    public function testRunnerExecutesAgainstLocalhostAndReturnsScripted200(): void
-    {
-        $body = '{"status":"ok"}';
-        $result = $this->exchangeWithScriptedResponse(
-            "HTTP/1.1 200 OK\r\n"
-            . "Content-Type: application/json\r\n"
-            . 'Content-Length: ' . strlen($body) . "\r\n"
-            . "Connection: close\r\n\r\n"
-            . $body
-        );
-
-        $this->assertSame(200, $result['status']);
-        $this->assertSame($body, $result['body']);
-        $this->assertSame('application/json', $result['headers']['Content-Type']);
-    }
-
-    /**
-     * The ignore_errors cure: Last.fm serves its JSON error envelope on 4xx
-     * (a 403 carrying code 29 is the rate-limit/disabled anchor). Without
-     * `ignore_errors` in the stream context, file_get_contents() reports the
-     * >= 400 status as a failed read and returns false — the envelope body
-     * collapses to the empty string and the classifier loses its verdict.
-     * Pinned against a scripted 403-with-body: the status, the envelope, and
-     * the Retry-After header all have to survive to the caller.
-     */
-    public function testRunnerReturnsTheErrorEnvelopeOn4xx(): void
-    {
-        $envelope = '{"error":29,"message":"Application request limit reached"}';
-        $result = $this->exchangeWithScriptedResponse(
-            "HTTP/1.1 403 Forbidden\r\n"
-            . "Content-Type: application/json\r\n"
-            . 'Retry-After: 7' . "\r\n"
-            . 'Content-Length: ' . strlen($envelope) . "\r\n"
-            . "Connection: close\r\n\r\n"
-            . $envelope
-        );
-
-        $this->assertSame(403, $result['status']);
-        $this->assertSame($envelope, $result['body'], 'the 4xx envelope must reach the decoder (ignore_errors)');
-
-        $decoded = json_decode($result['body'], true);
-        $this->assertIsArray($decoded);
-        $this->assertSame(29, $decoded['error']);
-        $this->assertSame('7', $result['headers']['Retry-After']);
-    }
-
-    /**
-     * Transport failure shape: nothing listens on the dialed port, so the
-     * runner reports the zero status the outcome classifier reads as a
-     * transient transport drop (never a fabricated HTTP code, never a throw).
-     */
-    public function testRunnerReportsZeroStatusWhenConnectionIsRefused(): void
-    {
-        $url = $this->closedLoopbackUrl();
-        $child = $this->startRunnerChild($url);
-        $result = $this->collectRunnerChild($child);
-
-        $this->assertSame(0, $result['status']);
-        $this->assertSame('', $result['body']);
-        $this->assertSame([], $result['headers']);
-    }
-
-    /**
-     * Drive the production runner from a child process against a scripted
-     * one-shot loopback server and return its normalized result shape.
-     *
-     * @param string $scriptedResponse Full raw HTTP response bytes to write.
-     *
-     * @return array{status: int, body: string, headers: array<string, string>}
-     */
-    private function exchangeWithScriptedResponse(string $scriptedResponse): array
-    {
-        $server = @stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
-        $this->assertIsResource($server, "loopback fixture could not bind: {$errstr}");
-
-        $address = (string) stream_socket_get_name($server, false);
-        $this->assertMatchesRegularExpression('/^127\.0\.0\.1:\d+$/', $address);
-
-        $child = $this->startRunnerChild('http://' . $address . '/');
-        try {
-            $client = @stream_socket_accept($server, 10.0, $peer);
-            $this->assertIsResource(
-                $client,
-                'the runner never reached the loopback fixture (fixture bug, not a cure failure)',
-            );
-
-            // Drain the request head so the child is parked awaiting a response.
-            stream_set_timeout($client, 5);
-            while (false !== ($line = fgets($client)) && $line !== "\r\n") {
-                // Headers are irrelevant to the assertion; consume until blank.
-            }
-
-            fwrite($client, $scriptedResponse);
-            fclose($client);
-        } finally {
-            fclose($server);
-        }
-
-        return $this->collectRunnerChild($child);
-    }
-
-    /**
-     * A loopback URL whose port is guaranteed unlistened (bound, then
-     * released) — the refused-connection fixture.
-     */
-    private function closedLoopbackUrl(): string
-    {
-        $server = @stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
-        $this->assertIsResource($server, "loopback fixture could not bind: {$errstr}");
-        $address = (string) stream_socket_get_name($server, false);
-        fclose($server);
-
-        return 'http://' . $address . '/';
-    }
-
-    /**
-     * Launch the child process that executes the real runner. It starts
-     * dialing immediately; the caller serves the listening socket.
-     *
-     * @return resource The stdout pipe of the child.
-     */
-    private function startRunnerChild(string $url)
-    {
-        $autoload = var_export(dirname(__DIR__, 2) . '/vendor/autoload.php', true);
-        $script = 'require ' . $autoload . ';'
-            . ' $result = (Phlix\Plugins\Scrobbler\Lastfm\LastfmApi::defaultHttp())(' . var_export($url, true) . ', "body=x", ['
-            . "'Content-Type' => 'application/x-www-form-urlencoded']);"
-            . ' echo json_encode($result);';
-
-        $command = escapeshellarg(PHP_BINARY) . ' -r ' . escapeshellarg($script) . ' 2>/dev/null';
-        $child = popen($command, 'r');
-        $this->assertIsResource($child, 'the runner child process could not start');
-
-        return $child;
-    }
-
-    /**
-     * @param resource $child
-     *
-     * @return array{status: int, body: string, headers: array<string, string>}
-     */
-    private function collectRunnerChild($child): array
-    {
-        $stdout = '';
-        stream_set_timeout($child, 15);
-        while (!feof($child)) {
-            $chunk = fread($child, 8192);
-            if ($chunk === false) {
-                break;
-            }
-            $stdout .= $chunk;
-        }
-        pclose($child);
-
-        $this->assertNotSame('', $stdout, 'the runner child produced no result');
-        /** @var array{status: int, body: string, headers: array<string, string>} $decoded */
-        $decoded = json_decode($stdout, true);
-        $this->assertIsArray($decoded, 'the runner child result was not JSON: ' . $stdout);
-
-        return $decoded;
     }
 }

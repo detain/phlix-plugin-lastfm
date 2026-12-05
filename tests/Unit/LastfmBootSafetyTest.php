@@ -168,6 +168,47 @@ final class LastfmBootSafetyTest extends TestCase
         self::assertSame(0, $result['status']);
         self::assertSame('', $result['body']);
     }
+
+    /**
+     * Manifest pin (phlix-lastfm-006 / S-lastfm-14): workerman/http-client is
+     * a runtime require, NOT a dev-only nicety. Hosts install plugins with
+     * `composer install --no-dev`, so while the package sat in require-dev
+     * (or merely suggest) every production deploy fell to the blocking stream
+     * fallback — the cooperative path was reached only by the undeclared
+     * coincidence of the server root carrying the package itself. If the
+     * dependency ever slides back out of `require`, this pin reddens before
+     * a human has to re-read a docblock.
+     */
+    public function testAsyncHttpTransportIsARuntimeRequire(): void
+    {
+        $manifestPath = dirname(__DIR__, 2) . '/composer.json';
+        self::assertFileExists($manifestPath);
+
+        /** @var array{require?: array<string, string>, require-dev?: array<string, string>, suggest?: array<string, string>} $manifest */
+        $manifest = json_decode((string) file_get_contents($manifestPath), true, 512, JSON_THROW_ON_ERROR);
+
+        self::assertArrayHasKey(
+            'workerman/http-client',
+            $manifest['require'] ?? [],
+            'workerman/http-client must sit in require: a --no-dev host install must still get the async transport',
+        );
+        self::assertNotSame('', $manifest['require']['workerman/http-client'] ?? '');
+
+        self::assertArrayNotHasKey(
+            'workerman/http-client',
+            $manifest['require-dev'] ?? [],
+            'a duplicate require-dev declaration cannot rescue the --no-dev install and only invites drift',
+        );
+
+        // The suggest note is deliberately KEPT (plan: manifest shape): it is
+        // orientation prose for consumers reading the manifest, not the
+        // dependency's load-bearing declaration.
+        self::assertArrayHasKey(
+            'workerman/http-client',
+            $manifest['suggest'] ?? [],
+            'the suggest orientation note stays in the manifest',
+        );
+    }
 }
 
 /**

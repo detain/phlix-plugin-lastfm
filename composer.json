@@ -11,6 +11,7 @@
         "ext-mbstring": "*",
         "psr/container": "^1.1 || ^2.0",
         "psr/log": "^1.0 || ^2.0 || ^3.0",
+        "workerman/http-client": "^3.1",
         "workerman/mysql": "^1.0"
     },
     "suggest": {
@@ -19,8 +20,7 @@
     "require-dev": {
         "phpstan/phpstan": "^2.3.5",
         "phpunit/phpunit": "^12.5",
-        "react/promise": "^3.3",
-        "workerman/http-client": "^3.1"
+        "react/promise": "^3.3"
     },
     "autoload": {
         "psr-4": {
@@ -29,6 +29,7 @@
     },
     "autoload-dev": {
         "psr-4": {
+            "Phlix\\Tests\\CLI\\Plugins\\Scrobbler\\Lastfm\\": "tests/CLI/",
             "Phlix\\Tests\\Unit\\Plugins\\Scrobbler\\Lastfm\\": "tests/Unit/"
         }
     },

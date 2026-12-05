@@ -125,7 +125,9 @@ const AUDIT_ARGUMENTS = ['audit', '--locked', '--format=json', '--no-interaction
  * Floor for the total number of locked packages the audit covers.
  *
  * Measured on this repository's committed lock 2026-08-06: 40 packages
- * (6 require + 34 require-dev). The floor sits below that so ordinary
+ * (6 require + 34 require-dev); re-measured 2026-12-05 at 38 (11 + 27) after
+ * S-lastfm-14's require-dev -> require promotion (a group move, not an
+ * exclusion). The floor sits below that so ordinary
  * dependency pruning does not trip it, while a gutted or half-read lock does.
  * Lowering it is how this gate would be neutered, so a lower value deserves the
  * same scrutiny as deleting the check.
@@ -137,10 +139,16 @@ const MIN_AUDITED_PACKAGES = 34;
  *
  * This is the direct anti-regression for S246. `--no-dev` leaves the total
  * looking plausible while silently dropping most of the packages, and a clean
- * audit of a truncated corpus is indistinguishable from a clean audit. Measured
- * on this repository's committed lock: 34 dev packages.
+ * audit of a truncated corpus is indistinguishable from a clean audit.
+ * Measured on this repository's committed lock 2026-08-06: 34 dev packages
+ * (floor 29). Re-measured 2026-12-05 after S-lastfm-14 (phlix-lastfm-006)
+ * promoted workerman/http-client and its four dependencies from require-dev
+ * to require: 27 dev packages, and the floor follows at the same five-slot
+ * pruning margin. The dev corpus shrank because coverage GREW — those five
+ * packages now sit in the runtime half every install (including `--no-dev`)
+ * is audited against — not because anything was excluded.
  */
-const MIN_AUDITED_DEV_PACKAGES = 29;
+const MIN_AUDITED_DEV_PACKAGES = 22;
 
 /**
  * Emit a GitHub Actions error annotation and stop.

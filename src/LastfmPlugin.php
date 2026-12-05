@@ -421,25 +421,49 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
     private static array $channelMethods = [];
 
     /**
-     * Build an async HTTP runner backed by workerman/http-client.
+     * Build the HTTP runner the scrobbler dispatches through.
      *
-     * This runner integrates with the Workerman event loop instead of
-     * blocking the worker on each scrobble/now-playing HTTP POST. TLS
-     * verification is EXPLICITLY strict — {@see self::asyncClientOptions()}
+     * workerman/http-client is a RUNTIME require as of phlix-lastfm-006
+     * (S-lastfm-14): hosts install plugins with `composer install --no-dev`,
+     * so while the package sat in require-dev the production path was
+     * silently the blocking stream runner below. With the promotion, every
+     * spec-compliant install gets the cooperative path.
+     *
+     * The class_exists() belt stays as defense-in-depth: a stripped or
+     * partially-deployed autoload must still fail soft to a working
+     * transport rather than fatal the worker at enable.
+     *
+     * TLS verification is EXPLICITLY strict — {@see self::asyncClientOptions()}
      * replaces the vendor's insecure default context; see the reasoning
      * pinned there and in the tests.
      *
-     * If workerman/http-client is not available, uses the blocking stream
-     * fallback ({@see LastfmApi::defaultHttp()}) — callers will still
-     * receive correct results but the worker will block on I/O. The stream
-     * fallback verifies TLS through PHP's own stream defaults.
+     * No-cooperative-context posture (a documented degraded arm, never the
+     * production default): {@see self::contextGatedRunner()} re-probes the
+     * coroutine context per dispatch — the memoized probe re-reads the
+     * answer every call (phlix-lastfm-035), so a drain whose execution
+     * crosses a coroutine boundary routes each subsequent scrobble freshly
+     * — and sends each one to the async rendezvous runner or the blocking
+     * stream runner. A strict "refuse to dispatch and leave it queued" rule
+     * was considered for this arm and rejected: the gate cannot tell whether
+     * Swoole's runtime hooks are active, and without that capability probe a
+     * refusal would drop deliverable scrobbles to protect a worker that may
+     * not be obstructed at all. Revisit only if the host exposes a
+     * hook-support flag. What bounds the degraded arm is the machinery that
+     * shipped alongside it: the durable cross-worker queue
+     * (phlix-lastfm-003), the gated single-replay drain with per-event and
+     * total-time budgets (phlix-lastfm-004), and the drain deadline that
+     * stops further dispatch admission rather than truncating in-flight
+     * work (phlix-lastfm-007); the drain re-reads the stored session key
+     * through the rotation-race guard, so a key rotated mid-queue is
+     * honoured at the row delete instead of scrobling against a dead
+     * session.
      *
      * @return callable(string $url, string $body, array<string, string> $headers): array{status: int, body: string, headers: array<array-key, mixed>}
      */
     private function createAsyncHttpRunner(): callable
     {
         if (!class_exists(\Workerman\Http\Client::class)) {
-            $this->logger->warning('Last.fm async HTTP client unavailable (workerman/http-client not installed) — using blocking stream fallback');
+            $this->logger->warning('Last.fm async HTTP client unresolvable (workerman/http-client is a runtime require — check for a stripped or partial install) — using blocking stream fallback');
             return LastfmApi::defaultHttp();
         }
 

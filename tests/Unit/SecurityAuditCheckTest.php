@@ -96,13 +96,17 @@ final class SecurityAuditCheckTest extends TestCase
      * Floors the script enforces, restated here deliberately.
      *
      * Measured on this repository's committed lock 2026-08-06: 40 packages
-     * (6 require, 34 require-dev). {@see testFloorsMatchTheScript()} keeps
+     * (6 require, 34 require-dev); re-measured 2026-12-05 at 38 (11 require,
+     * 27 require-dev) after S-lastfm-14 promoted workerman/http-client and its
+     * four dependencies to the runtime half — a group move that grew audit
+     * coverage of the installed set, so the dev floor follows the measurement
+     * at the same pruning margin. {@see testFloorsMatchTheScript()} keeps
      * the two copies honest, so lowering the floor in the script alone reddens
      * this suite instead of quietly shrinking the gate.
      */
     private const MIN_PACKAGES = 34;
 
-    private const MIN_DEV_PACKAGES = 29;
+    private const MIN_DEV_PACKAGES = 22;
 
     private string $workDir = '';
 
