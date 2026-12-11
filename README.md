@@ -155,23 +155,31 @@ Row removal is therefore owned by code, not the storage engine:
   `lastfm_sessions` without a live `user_id` — and sweeping such rows is a
   host-side cleanup duty, not something this plugin does to the host's table.
 
-### Session-key at-rest storage (plaintext — disclosed)
+### Session-key at-rest storage (cipher leg — host-led activation)
 
-`lastfm_sessions.session_key` holds long-lived Last.fm bearer keys, and the
-column stores them **in plaintext** today: the host's live writer inserts
-the key from `auth.getSession` verbatim, and nothing on either side encrypts
-at rest. This is a known gap (finding phlix-lastfm-007), disclosed here
-rather than half-fixed from the plugin side.
+`lastfm_sessions.session_key` holds long-lived Last.fm bearer keys. Since
+S-lastfm-18 the plugin's repository carries an OPTIONAL at-rest cipher leg —
+the shared v0.60.0 `TokenCipherInterface` SSOT
+(`Phlix\Shared\Security\SodiumTokenCipher`): with a cipher wired, writes are
+stored under the frozen `v1:` envelope and reads decrypt transparently;
+untagged legacy rows pass through the decrypt unchanged, so plaintext and
+ciphertext rows coexist across a transition. A recognised-but-failed
+envelope reads as "not connected" (re-authorization) rather than handing raw
+ciphertext to Last.fm, and a cipher-less read refuses `v1:` rows outright —
+a short-plaintext envelope would otherwise slip through the 64-byte
+session-field boundary (findings phlix-lastfm-007, -043 posture).
 
-Encryption is deliberately follow-the-host: the table is host-owned (host
-migrations 023/089 create it; this plugin's DDL mirrors it under a parity
-guard) and the host's live writer is the only producer of rows, so the
-durable fix is the host adopting an at-rest cipher — a cross-repo decision
-covering key custody and the cipher interface (server-internal classes
-cannot be depended on from a plugin). A column this plugin's read path could
-not decrypt would simply stop scrobbling, which is why there is no
-unilateral plugin encryption. The closure seam is tracked as S-lastfm-18b;
-when it lands, this section is replaced by the encrypted-at-rest posture.
+The DEFAULT wiring remains cipher-less, and the host's live writer still
+constructs the repository without a cipher, so today's rows are **plaintext
+as the disclosed transitional state** (finding phlix-lastfm-007): activation
+is host-led, a cross-repo decision covering key custody — now on the shared
+SSOT interface rather than a server-internal class. The column stays
+VARCHAR(64) — the host's live 089 shape, pinned by this plugin's parity
+guard — and a real-length `v1:` envelope does not fit it, so the
+column-widening ALTER is the deliberately owner-host half of the
+S-lastfm-18b family move: it ships WITH the envelope writers (never ahead),
+and this plugin issues no ALTER against the host-owned table. A cipher-less
+wiring leaves today's plaintext shape fully honest either way.
 Until then: anyone with database read access can read these session keys —
 protect the database accordingly, and note that revoking access on the
 Last.fm account page invalidates a leaked key (the plugin's self-heal and

@@ -43,13 +43,17 @@ use Workerman\MySQL\Connection;
  * (utf8mb4 / utf8mb4_unicode_ci).
  *
  * `session_key` stays VARCHAR(64) — the host's 089 shape. A sodium envelope
- * (the trakt-style 'v1:' mark plus base64 nonce/ciphertext) would not fit
- * 64 chars for a real key, but widening the column without the host cipher
- * that fills it is schema for a writer that does not exist: the parity
- * guard (`tests/Unit/LastfmMigrationsParityTest`) pins this DDL to the
- * host's live shape, so the ALTER moves WITH the envelope writers as one
- * coherent change in the S-lastfm-18b seam, never ahead of it (finding
- * phlix-lastfm-007).
+ * (the shared SSOT 'v1:' mark plus base64 nonce/ciphertext) does not fit
+ * 64 chars for a real key. The plugin-side envelope writer has since
+ * landed (S-lastfm-18: the optional `TokenCipherInterface` leg on
+ * `LastfmSessionRepository`, shared v0.60.0 SSOT), but this DDL still
+ * stays at the host's live shape: the parity guard
+ * (`tests/Unit/LastfmMigrationsParityTest`) pins it there, and the column
+ * widening is the deliberately owner-gated half of the S-lastfm-18b
+ * family move (the host's table is host-owned; the plugin issues no ALTER
+ * against it). A host wiring a cipher must have the widened shape in
+ * place — the default cipher-less wiring leaves today's plaintext shape
+ * fully honest (finding phlix-lastfm-007).
  *
  * @package Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations
  *

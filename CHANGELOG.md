@@ -90,6 +90,33 @@ from git tags; the `1.2.0` tag landed on 2026-11-02.
 - `phpunit.xml` gains a documenting comment only: the `<source>` census is the exact denominator of the CI floor — extending the census must raise `COVERAGE_FLOOR` in the same change. No behavior change.
 
 ### Changed
+- Session crypto delegated onto the shared v0.60.0 cipher SSOT
+  (`S-lastfm-18` plugin-side leg, PLATE row 8; closes the plugin half of the
+  finding phlix-lastfm-007 posture): `LastfmSessionRepository` gains an
+  OPTIONAL `Phlix\Shared\Security\TokenCipherInterface` leg (same shape the
+  server family delegated onto at phlix-server 65c17f7e6) — with a cipher
+  wired, `save()` stores the frozen `v1:` envelope and `findByUserId()`
+  decrypts before the single `normalizeSessionField` boundary; untagged
+  legacy plaintext rows pass through the decrypt unchanged so plaintext and
+  ciphertext rows coexist across a transition; a recognised-but-failed
+  envelope reads as "not connected" (re-authorization) rather than shipping
+  raw ciphertext to Last.fm (finding -043 idiom), and a cipher-less read now
+  REFUSES `v1:`-tagged rows (the short-plaintext 59-byte envelope fits the
+  64-byte field cap, so the boundary alone could not). The keyed `delete()`
+  arm re-qualifies under a cipher (scan, decrypt-compare, DELETE bound to
+  the exact stored bytes) preserving the phlix-lastfm-015 rotation guard;
+  without a cipher every statement is byte-identical to before. Default
+  wiring stays cipher-less — the live host rows remain plaintext until the
+  host leg lands — and the `VARCHAR(64)` column stays parity-pinned: the
+  owner-host column-widening ALTER is the deliberately deferred half of the
+  S-lastfm-18b family move (the plugin issues no ALTER against the
+  host-owned table). `detain/phlix-shared` widens ^0.54.0 -> ^0.60.0 (lock
+  diff: the shared node + content-hash only); README storage section and the
+  migration docblock re-anchored to the landed leg; new
+  `tests/Unit/LastfmSessionRepositoryCipherTest.php` pins pre-change
+  host-era ciphertext capture, envelope round trips, mixed-shape reads,
+  wrong-key/rotation declines and the cross-vector (raw sodium primitives
+  decrypt the repo's own envelope) — red-first at the absent seam.
 - Dependencies: dev toolchain upgraded to phpunit 10.5 -> 12.5.44 (PHP floor stays >=8.3; PHPUnit 12 needs 8.3), phpstan 2.3.1 -> 2.3.5, workerman 5.2.4 / coroutine 1.1.7. `detain/phlix-shared` pin (^0.54.0) intentionally unchanged. Tests migrated to PHPUnit 12 attributes (`#[CoversClass]`, `#[DataProvider]`, `#[AllowMockObjectsWithoutExpectations]`); GitHub Actions already on current majors.
 - Audit gate (MAL-17): `scripts/security-audit-check.php` messages no longer print the slash-stem plurals "advisory/ies" / "repository/ies"; they pluralise correctly (1 advisory, 2 advisories). Estate family wave; test mirrors updated in lockstep.
 - No per-dispatch reflection churn (`S-lastfm-01`, phlix-lastfm-035): the
