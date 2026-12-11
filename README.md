@@ -179,11 +179,11 @@ guard — and a real-length `v1:` envelope does not fit it, so the
 column-widening ALTER is the deliberately owner-host half of the
 S-lastfm-18b family move: it ships WITH the envelope writers (never ahead),
 and this plugin issues no ALTER against the host-owned table. A cipher-less
-wiring leaves today's plaintext shape fully honest either way.
-Until then: anyone with database read access can read these session keys —
-protect the database accordingly, and note that revoking access on the
-Last.fm account page invalidates a leaked key (the plugin's self-heal and
-the host's reconnect paths delete or replace the row).
+wiring leaves today's plaintext shape fully honest either way. Until the
+cipher is wired, anyone with database read access can read these session
+keys — protect the database accordingly, and note that revoking access on
+the Last.fm account page invalidates a leaked key (the plugin's self-heal
+and the host's reconnect paths delete or replace the row).
 
 ## Connect (per-user web auth)
 

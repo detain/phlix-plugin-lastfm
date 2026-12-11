@@ -189,14 +189,29 @@ final class LastfmSessionRepositoryCipherTest extends TestCase
         ];
     }
 
-    public function testEnvelopeFailingAuthenticationReadsAsNotConnected(): void
+    /** @return array<string, array{0: string}> */
+    public static function authFailureEnvelopes(): array
+    {
+        return [
+            'host-era envelope (over the field cap)' => [self::HOST_ERA_ENVELOPE],
+            // ≤64-fixture law (header item 4): the over-cap leg is vacuous
+            // WITHOUT this one — the boundary already rejects ~130-byte
+            // ciphertext, so a neutered auth-fail arm would still pass it.
+            // This 59-byte in-cap envelope makes the refuse arm observable:
+            // passthrough would flow it upstream as a live bearer token.
+            'in-cap short envelope (auth-fail conviction)' => [self::SHORT_ENVELOPE],
+        ];
+    }
+
+    #[DataProvider('authFailureEnvelopes')]
+    public function testEnvelopeFailingAuthenticationReadsAsNotConnected(string $stored): void
     {
         $foreignCipher = new SodiumTokenCipher(random_bytes(SODIUM_CRYPTO_SECRETBOX_KEYBYTES));
         $calls = [];
         $repo = new LastfmSessionRepository(
             $this->scriptedConnection(['SELECT user_id' => [[
                 'user_id' => 'user-1',
-                'session_key' => self::HOST_ERA_ENVELOPE,
+                'session_key' => $stored,
                 'connected_at' => '2026-12-11 00:00:00',
             ]]], $calls),
             $foreignCipher,
