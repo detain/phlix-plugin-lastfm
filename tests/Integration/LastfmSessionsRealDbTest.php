@@ -17,8 +17,10 @@ use Phlix\Plugins\Scrobbler\Lastfm\Database\LastfmMigrationRunner;
 use Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmPlaybackStateTable;
 use Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmSessionRepository;
+use Phlix\Shared\Security\SodiumTokenCipher;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\NullLogger;
 use Throwable;
 use Workerman\MySQL\Connection;
 
@@ -150,7 +152,8 @@ final class LastfmSessionsRealDbTest extends TestCase
 
     /**
      * Migration applies clean on MySQL 8.x: the final schema lands with
-     * its exact canonical shape (VARCHAR(36) user PK, VARCHAR(64) key,
+     * its exact canonical shape (VARCHAR(36) user PK, VARCHAR(255) key —
+     * the live host's owner-widened shape that carries a cipher envelope,
      * reserved-NULL expires_at, both engine/collation pins, PK/index sets).
      */
     public function test_migration_runner_creates_the_final_schema_from_an_empty_database(): void
@@ -165,10 +168,10 @@ final class LastfmSessionsRealDbTest extends TestCase
         self::assertIsArray($columns);
         self::assertSame([
             ['COLUMN_NAME' => 'user_id', 'COLUMN_TYPE' => 'varchar(36)', 'IS_NULLABLE' => 'NO'],
-            ['COLUMN_NAME' => 'session_key', 'COLUMN_TYPE' => 'varchar(64)', 'IS_NULLABLE' => 'NO'],
+            ['COLUMN_NAME' => 'session_key', 'COLUMN_TYPE' => 'varchar(255)', 'IS_NULLABLE' => 'NO'],
             ['COLUMN_NAME' => 'connected_at', 'COLUMN_TYPE' => 'datetime', 'IS_NULLABLE' => 'NO'],
             ['COLUMN_NAME' => 'expires_at', 'COLUMN_TYPE' => 'datetime', 'IS_NULLABLE' => 'YES'],
-        ], $columns, 'the live server must hold the final mirrored sessions shape — canonical VARCHAR(36) (parity probe answers its own skip-ALTER), host 089 key ceiling, reserved NULL expires_at');
+        ], $columns, 'the live server must hold the final mirrored sessions shape — canonical VARCHAR(36) (parity probe answers its own skip-ALTER), owner-widened VARCHAR(255) key ceiling (live host ALTER 2026-12-12), reserved NULL expires_at');
 
         $primary = self::db()->query("SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'lastfm_sessions' AND CONSTRAINT_NAME = 'PRIMARY' ORDER BY ORDINAL_POSITION");
         self::assertIsArray($primary);
@@ -500,6 +503,85 @@ final class LastfmSessionsRealDbTest extends TestCase
 
         $repo->delete($orphan);
         self::assertNull($repo->findByUserId($orphan), 'the orphan is inert and removable by both delete paths — host-side sweep owns any leftovers this leaves behind');
+    }
+
+    /**
+     * PLATE2-LASTFM-CIPHER: at-rest encryption executed on the live server.
+     * The repository runs with a REAL SodiumTokenCipher (the shared v0.60.0
+     * SSOT, same fromConfig key vocabulary the host delegation reads) and the
+     * column now carries VARCHAR(255): the stored bytes must be the `v1:`
+     * envelope LONGER than the retired 64-char ceiling (the widening is what
+     * this arm executes — on the pre-ALTER shape this save died with 1406
+     * data-too-long), the read path must hand back the plaintext, a legacy
+     * plaintext row must still pass through untagged, an envelope written
+     * under a foreign key must read as "not connected", and the keyed delete
+     * must re-qualify through real ciphertext. Red-first: written and
+     * executed against the VARCHAR(64) tree before the DDL leg landed.
+     */
+    public function test_cipher_wired_at_rest_round_trip_on_the_live_column(): void
+    {
+        $this->ensureSchema();
+
+        $cipher = SodiumTokenCipher::fromConfig(str_repeat('3', 64), null, new NullLogger());
+        self::assertInstanceOf(SodiumTokenCipher::class, $cipher, 'fromConfig must accept the pinned 64-hex key form on this venue (sodium ext)');
+        $repo = new LastfmSessionRepository(self::db(), $cipher);
+
+        $uid = $this->uid('pl2-atrest');
+        $plain = $this->sessionKey('atrest');
+
+        $repo->save($uid, $plain);
+
+        $stored = self::db()->query(
+            'SELECT session_key FROM lastfm_sessions WHERE user_id = :user_id',
+            ['user_id' => $uid]
+        );
+        self::assertIsArray($stored);
+        self::assertCount(1, $stored);
+        $envelope = (string) $stored[0]['session_key'];
+        self::assertStringStartsWith('v1:', $envelope, 'the COLUMN must hold the frozen envelope — plaintext at rest is the finding this leg closes');
+        self::assertNotSame($plain, $envelope);
+        self::assertGreaterThan(64, strlen($envelope), 'the envelope exceeds the retired 64-char ceiling — this arm only survives on the widened VARCHAR(255) column (pre-ALTER conviction: 1406 at save)');
+        self::assertLessThanOrEqual(255, strlen($envelope), 'the envelope must sit inside the live host column width owner-ALTERed 2026-12-12');
+
+        $row = $repo->findByUserId($uid);
+        self::assertIsArray($row, 'the envelope written at rest must read back as a live session');
+        self::assertSame($plain, $row['session_key'], 'the decrypted plaintext, never ciphertext, flows to callers');
+
+        // Transitional coexistence: a cipher-less repository writes a legacy
+        // plaintext row; the KEYED reader must still open it (untagged
+        // pass-through, S-lastfm-18 law 2 executed against a real column).
+        $legacyUid = $this->uid('pl2-legacy');
+        $legacyPlain = $this->sessionKey('legacyrow');
+        (new LastfmSessionRepository(self::db()))->save($legacyUid, $legacyPlain);
+        $legacyRow = $repo->findByUserId($legacyUid);
+        self::assertIsArray($legacyRow, 'the untagged pass-through must admit a plaintext row under a cipher — mixed-shape read, live server');
+        self::assertSame($legacyPlain, $legacyRow['session_key'], 'the plaintext row reads unchanged through the cipher-equipped repository');
+
+        // A foreign-key envelope is unreadable => "not connected", live.
+        $rogueUid = $this->uid('pl2-rogue');
+        $rogueCipher = SodiumTokenCipher::fromConfig(str_repeat('4', 64), null, new NullLogger());
+        self::assertInstanceOf(SodiumTokenCipher::class, $rogueCipher);
+        (new LastfmSessionRepository(self::db(), $rogueCipher))->save($rogueUid, $this->sessionKey('rogue'));
+        self::assertNull($repo->findByUserId($rogueUid), 'an envelope that fails authentication reads as not-connected on the live path too (finding -043 posture)');
+
+        // Keyed delete re-qualifies against the REAL stored envelope.
+        $repo->delete($uid, 'wrong-' . $plain);
+        self::assertIsArray($repo->findByUserId($uid), 'the 015 rotation guard survives contact with real ciphertext — a mismatched key no-ops');
+        $repo->delete($uid, $plain);
+        self::assertNull($repo->findByUserId($uid), 'the re-qualified keyed delete removes exactly the matching envelope row');
+
+        $this->deleteSessionRowsByPrefix('pl2-');
+    }
+
+    /**
+     * Cleanup helper for rows created with uid() tags sharing a prefix.
+     */
+    private function deleteSessionRowsByPrefix(string $prefix): void
+    {
+        self::db()->query(
+            'DELETE FROM lastfm_sessions WHERE user_id LIKE :prefix',
+            ['prefix' => $prefix . '%']
+        );
     }
 
     /**

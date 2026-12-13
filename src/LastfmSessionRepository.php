@@ -42,11 +42,14 @@ use Workerman\MySQL\Connection;
  * {@see LastfmApi::normalizeSessionField()} still guards the read; the
  * only addition is the refusal of `v1:`-tagged rows, which a cipher-less
  * reader can never open — see {@see self::ENVELOPE_PREFIX}). Activation
- * is host-led: the cipher is injected (or omitted) by the wiring that
- * resolves this class, and enabling it against the still-unwidened
- * VARCHAR(64) column is reserved for the owner-host ALTER leg of the
- * S-lastfm-18b family move (plugin DDL and host 089 parity stay pinned;
- * see the migration docblock).
+ * is host-led: the plugin's own {@see LastfmPlugin::resolveSessions()}
+ * leg builds the cipher from the host env key material
+ * ({@see LastfmPlugin::CIPHER_KEY_ENV}, fail-closed back to this
+ * cipher-less mode when the key is absent or unusable), and the column
+ * has carried envelopes since the owner widened the live host table to
+ * VARCHAR(255) (proven 2026-12-12; see the migration docblock — the
+ * plugin DDL follows the live shape, with the server repo's 089 mirror
+ * lag declared in the parity guard).
  *
  * @package Phlix\Plugins\Scrobbler\Lastfm
  * @since 1.1.0
@@ -182,14 +185,16 @@ class LastfmSessionRepository
      * When a cipher is configured the key is encrypted before it lands in
      * the column (the finding -013 posture, host-mirrored): the shared
      * v0.60.0 SSOT emits the frozen `v1:` envelope, so plugin-written and
-     * host-written ciphertext read in either repository. Without one — the
-     * default, and every wiring until the host cipher leg of the
-     * S-lastfm-18b family lands — the key is stored verbatim, exactly what
-     * the host writes today. Care: envelope bytes exceed the VARCHAR(64)
-     * column shape this DDL family is parity-pinned to, so cipher-bearing
-     * writes assume the owner-host column-widening ALTER has landed (see
-     * the migration docblock; the plugin never ALTERs the host-owned table
-     * itself — that leg is deliberately owner-gated, not hidden).
+     * host-written ciphertext read in either repository. The plugin's own
+     * wiring ({@see LastfmPlugin::resolveSessions()}) supplies the cipher
+     * whenever the host env carries key material, and fails closed to the
+     * cipher-less repository when it does not — those writes store the key
+     * verbatim, exactly what the host writes today. Envelope bytes exceed
+     * the original VARCHAR(64) ceiling, so the column carries the owner's
+     * live-host widening to VARCHAR(255) (proven 2026-12-12); the plugin
+     * create mirrors that shape and still never ALTERs the host-owned
+     * table itself — the mirror alignment of the server repo's 089 file
+     * moves in its own lane (declared lag in the parity guard).
      *
      * Uses the row-alias upsert form (`... AS new`, MySQL 8.0.19+); the
      * `VALUES()` spelling inside `ON DUPLICATE KEY UPDATE` is deprecated

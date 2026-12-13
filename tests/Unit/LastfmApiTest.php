@@ -120,10 +120,11 @@ final class LastfmApiTest extends TestCase
 
     public function testGetSessionRejectsOversizedSessionKey(): void
     {
-        // Columns are VARCHAR(64) (CreateLastfmSessionsTable): a hostile or
+        // Plaintext domain bound MAX_SESSION_FIELD_BYTES=64: a hostile or
         // compromised response carrying a 65-byte key must be rejected at the
-        // API boundary, not left for sql_mode to truncate. The cap is
-        // byte-based, deliberately stricter than the column's char count.
+        // API boundary, not left for sql_mode to truncate (the widened
+        // VARCHAR(255) column stores envelopes, not oversized plaintext).
+        // The cap is byte-based, deliberately stricter than a char count.
         $api = $this->apiWith(200, json_encode([
             'session' => ['key' => str_repeat('K', 65), 'name' => 'rj'],
         ]));
@@ -158,8 +159,8 @@ final class LastfmApiTest extends TestCase
      * The widened rejection (phlix-lastfm-026): C1 8-bit controls and
      * Unicode format characters are LEGAL UTF-8 and sailed through the old
      * byte-only C0 check — an invisible CSI smuggles terminal escapes and a
-     * zero-width forges a visually-identical username into the VARCHAR(64)
-     * row. They now convict via the shared LogSafety class.
+     * zero-width forges a visually-identical username into the stored
+     * session row. They now convict via the shared LogSafety class.
      */
     public function testGetSessionRejectsC1AndFormatCharactersInSessionFields(): void
     {

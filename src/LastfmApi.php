@@ -119,12 +119,17 @@ class LastfmApi
 
     /**
      * Byte ceiling for inbound `session_key`/`username` values from the
-     * auth handshake. The 64 matches the surviving `VARCHAR(64)`
-     * `session_key` column of `lastfm_sessions`
-     * (src/Database/Migrations/CreateLastfmSessionsTable.php); the wire
-     * display name is no longer stored anywhere, but the same ceiling
-     * still bounds it at the API boundary. Oversized wire values are
-     * refused here rather than reaching callers or storage.
+     * auth handshake. The 64 is a PLAINTEXT-domain bound, not a column
+     * width: the live `session_key` column was owner-widened to
+     * `VARCHAR(255)` (2026-12-12) to carry the cipher envelope at rest,
+     * but the envelope never reaches this boundary — under a cipher the
+     * stored value is decrypted before normalization, and cipher-less
+     * readers refuse `v1:` rows outright (see
+     * {@see LastfmSessionRepository::ENVELOPE_PREFIX}), so only a genuine
+     * handshake key is ever size-checked here. The wire display name is no
+     * longer stored anywhere, but the same ceiling still bounds it at the
+     * API boundary. Oversized wire values are refused here rather than
+     * reaching callers or storage.
      */
     public const MAX_SESSION_FIELD_BYTES = 64;
 
@@ -217,7 +222,7 @@ class LastfmApi
     }
 
     /**
-     * Parse a session field into the shape the VARCHAR(64) columns accept —
+     * Parse a session field into the shape the plaintext key domain accepts —
      * trimmed, non-empty, ≤64 bytes, and rejected outright if it carries a
      * C0, DEL, C1, or Unicode format (\p{Cf}) character — or refuse it
      * (null) at the boundary. Detection is delegated to

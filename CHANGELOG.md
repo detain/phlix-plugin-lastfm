@@ -90,6 +90,34 @@ from git tags; the `1.2.0` tag landed on 2026-11-02.
 - `phpunit.xml` gains a documenting comment only: the `<source>` census is the exact denominator of the CI floor — extending the census must raise `COVERAGE_FLOOR` in the same change. No behavior change.
 
 ### Changed
+- Host cipher wired at rest + live-shape DDL (`PLATE2-LASTFM-CIPHER`; the
+  owner widened the live host column 2026-12-12): `LastfmPlugin::resolveSessions()`
+  now builds the shared SSOT `SodiumTokenCipher` from
+  `TRAKT_TOKEN_ENCRYPTION_KEY` — mirroring the server's delegation idiom
+  (phlix-server `Application.php:5805-5806` + `TraktOAuthController.php:153-160`;
+  an env-only subset, the plugin never parses the host's `trakt.php`
+  file-config) — and rebinds the container-resolved repository over the
+  host's `Workerman\MySQL\Connection` binding with it, so session keys land
+  as `v1:` envelopes whenever the host carries usable key material.
+  Fail-closed by construction: absent or unusable key hands back the
+  cipher-less repository untouched with no extra container traffic, and a
+  keyed host without a usable Connection binding degrades with one debug
+  line — construct-only on every path, the boot-safety pins hold.
+  `CreateLastfmSessionsTable` follows the LIVE shape (`session_key`
+  VARCHAR(255) carrying the host ALTER's exact comment text); the server
+  repo's 089 mirror still spells VARCHAR(64) and aligns in its own lane —
+  the parity guard now declares exactly that one lag (`SHAPE_LAG`: a
+  drifted pair must equal the declared [plugin, host] definitions, a stale
+  entry fails, any other drift still convicts) and the real-DB
+  column-shape pin rotated from measured red. New
+  `tests/Unit/LastfmPluginCipherWiringTest.php` pins the key forms, the
+  fail-closed legs and the rebound cipher/db via reflection;
+  `LastfmSessionsRealDbTest` gains a real-cipher at-rest round trip on the
+  widened column (red-first: it convicted 1406 data-too-long pre-widening;
+  the wiring suite convicted the absent seam). Prose re-anchors: the
+  64-byte session-field cap is documented as the plaintext domain bound it
+  always enforced, not a column width — envelopes never reach the boundary
+  (decrypt-before-normalize under a cipher, `v1:` refusal cipher-less).
 - Session crypto delegated onto the shared v0.60.0 cipher SSOT
   (`S-lastfm-18` plugin-side leg, PLATE row 8; closes the plugin half of the
   finding phlix-lastfm-007 posture): `LastfmSessionRepository` gains an

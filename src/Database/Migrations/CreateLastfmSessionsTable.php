@@ -42,18 +42,22 @@ use Workerman\MySQL\Connection;
  * closes exactly that gap. Charset/collation are pinned to the host's 089
  * (utf8mb4 / utf8mb4_unicode_ci).
  *
- * `session_key` stays VARCHAR(64) — the host's 089 shape. A sodium envelope
- * (the shared SSOT 'v1:' mark plus base64 nonce/ciphertext) does not fit
- * 64 chars for a real key. The plugin-side envelope writer has since
- * landed (S-lastfm-18: the optional `TokenCipherInterface` leg on
- * `LastfmSessionRepository`, shared v0.60.0 SSOT), but this DDL still
- * stays at the host's live shape: the parity guard
- * (`tests/Unit/LastfmMigrationsParityTest`) pins it there, and the column
- * widening is the deliberately owner-gated half of the S-lastfm-18b
- * family move (the host's table is host-owned; the plugin issues no ALTER
- * against it). A host wiring a cipher must have the widened shape in
- * place — the default cipher-less wiring leaves today's plaintext shape
- * fully honest (finding phlix-lastfm-007).
+ * `session_key` is VARCHAR(255). The owner widened the live host table
+ * from the original 089 shape with a dated ALTER (proven live 2026-12-12:
+ * `MODIFY COLUMN session_key VARCHAR(255) NOT NULL COMMENT 'Last.fm
+ * session key from auth.getSession (v1: cipher envelope once the host
+ * cipher leg is wired)'`), and this create matches the LIVE shape so a
+ * fresh install no longer forks the schema. The extra width carries the
+ * shared SSOT's `v1:` sodium envelope (mark + base64 nonce/ciphertext/tag
+ * — a captured host-era envelope runs ~130 bytes, over the old 64-char
+ * ceiling); the plaintext domain bound stays `LastfmApi::MAX_SESSION_FIELD_BYTES`
+ * = 64, which is a shape rule on the KEY, not the column. The server repo's
+ * 089 mirror still spells the original VARCHAR(64); its alignment moves in
+ * a separate server lane, and until it lands the parity guard
+ * (`tests/Unit/LastfmMigrationsParityTest`) pins exactly this one declared
+ * lag (its SHAPE_LAG arm — a stale entry fails when the mirror catches up).
+ * This migration stays create-only: the host's table is host-owned and the
+ * plugin issues no ALTER against it (finding phlix-lastfm-007).
  *
  * @package Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations
  *
@@ -80,7 +84,7 @@ final class CreateLastfmSessionsTable implements MigrationInterface
         $db->query("
             CREATE TABLE IF NOT EXISTS `lastfm_sessions` (
                 `user_id`       VARCHAR(36)  NOT NULL COMMENT 'Phlix user UUID',
-                `session_key`   VARCHAR(64)  NOT NULL COMMENT 'Last.fm session key from auth.getSession',
+                `session_key`   VARCHAR(255) NOT NULL COMMENT 'Last.fm session key from auth.getSession (v1: cipher envelope once the host cipher leg is wired)',
                 `connected_at`  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT 'When the user authorized access',
                 `expires_at`    DATETIME     NULL COMMENT 'When the session expires (null = does not expire)',
                 PRIMARY KEY (`user_id`),

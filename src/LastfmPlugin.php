@@ -17,9 +17,11 @@ use Phlix\Shared\Events\Playback\PlaybackStarted;
 use Phlix\Shared\Events\Playback\PlaybackStopped;
 use Phlix\Shared\Plugin\ConfigurableInterface;
 use Phlix\Shared\Plugin\LifecycleInterface;
+use Phlix\Shared\Security\TokenCipherInterface;
 use Psr\Container\ContainerInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
+use Workerman\MySQL\Connection;
 
 /**
  * Plugin entry class for the Last.fm scrobble integration.
@@ -31,6 +33,17 @@ use Psr\Log\NullLogger;
  *
  * On `disable` the scrobbler is released so the next enable rebuilds it.
  *
+ * Session keys are stored at rest through {@see LastfmSessionRepository}.
+ * When the host process carries the cipher key material
+ * ({@see self::CIPHER_KEY_ENV}), {@see self::resolveSessions()} rebinds the
+ * container-resolved repository onto the shared SSOT sodium cipher, so new
+ * writes land as `v1:` envelopes in the owner-widened VARCHAR(255) column.
+ * Fail-closed posture: absent or unusable key material leaves the
+ * repository exactly in its cipher-less compatible mode (byte-identical
+ * legacy plaintext-at-rest writes; `v1:` rows refused loudly on read), and
+ * the rebind never queries, never throws, and never crashes boot — the WIRE
+ * step's zero-I/O law holds on every path.
+ *
  * @package Phlix\Plugins\Scrobbler\Lastfm
  * @since 1.1.0
  */
@@ -38,6 +51,26 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
 {
     public const PLUGIN_TYPE = 'scrobbler';
     public const PLUGIN_NAME = 'lastfm';
+
+    /**
+     * Env var carrying the token-encryption key material, mirroring the
+     * server's cipher-delegation idiom exactly (phlix-server
+     * src/Server/Core/Application.php:5805-5806 resolves
+     * `TRAKT_TOKEN_ENCRYPTION_KEY` and TraktOAuthController.php:153-160
+     * builds the shared SSOT SodiumTokenCipher from it). The plugin runs
+     * inside the server host process, so the same env is present at
+     * runtime; the env-only read is the deliberate subset of the server
+     * idiom (the file-config half lives in the host's trakt.php config and
+     * is host-internal — the plugin never parses it). Sharing one key
+     * across the scrobbler token stores is the server's chosen posture; a
+     * LASTFM-specific var would be an owner decision, not a silent drift
+     * made here. Unset/empty (or an unusable value, which shared
+     * fromConfig() maps to null with one operator warning) keeps the
+     * repository in its cipher-less compatible mode — byte-identical
+     * legacy plaintext-at-rest behavior, `v1:` envelope reads refused
+     * loudly by the repository, boot never crashes.
+     */
+    public const CIPHER_KEY_ENV = 'TRAKT_TOKEN_ENCRYPTION_KEY';
 
     private ?LastfmScrobbler $scrobbler = null;
     private LoggerInterface $logger;
@@ -93,7 +126,11 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * Resolution graph (all lazy/construct-only):
      *   - {@see LastfmApi} (constructed inline from config + async runner)
      *   - {@see LastfmSessionRepository} (resolved from container — the
-     *     container just *constructs* it; no query is issued here)
+     *     container just *constructs* it; no query is issued here. When
+     *     {@see self::CIPHER_KEY_ENV} carries key material the repository
+     *     is re-constructed with the shared SSOT cipher over the host's
+     *     Connection binding — still construct-only, still zero queries;
+     *     see {@see self::resolveSessions()})
      *   - track-resolver callable (a closure over `ItemRepository`; the
      *     `findById` lookup is deferred until an event fires)
      *   - deferred schema-ensure hook (see {@see self::makeSchemaEnsurer()})
@@ -291,7 +328,13 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
 
     /**
      * Resolve a {@see LastfmSessionRepository} from the container, or
-     * null if the binding is missing.
+     * null if the binding is missing. When the host process carries
+     * cipher key material ({@see self::CIPHER_KEY_ENV} -> usable key) the
+     * repository is re-constructed over the host's {@see Connection}
+     * binding with the shared SSOT cipher so session keys are wrapped at
+     * rest; every degradation path keeps the container-resolved,
+     * cipher-less repository (byte-identical legacy behavior). Construct-
+     * only on all paths — the WIRE step's zero-query law holds.
      */
     private function resolveSessions(ContainerInterface $container): ?LastfmSessionRepository
     {
@@ -303,7 +346,73 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
             ]);
             return null;
         }
-        return $sessions instanceof LastfmSessionRepository ? $sessions : null;
+        if (!$sessions instanceof LastfmSessionRepository) {
+            return null;
+        }
+
+        return $this->wireTokenCipher($container, $sessions);
+    }
+
+    /**
+     * Rebind a resolved repository onto the host cipher when one is
+     * configured, else hand it back untouched.
+     *
+     * Fail-closed by construction: no key material (or an unusable value,
+     * which shared {@see \Phlix\Shared\Security\SodiumTokenCipher::fromConfig()}
+     * maps to null with one operator warning through the injected logger)
+     * short-circuits to the cipher-less repository WITHOUT touching the
+     * container again — the boot-safety pins on container traffic hold on
+     * that path. With a usable key, a missing or foreign {@see Connection}
+     * binding degrades back to the cipher-less repository with a single
+     * debug line; nothing here queries, throws, or crashes boot.
+     */
+    private function wireTokenCipher(ContainerInterface $container, LastfmSessionRepository $sessions): LastfmSessionRepository
+    {
+        $cipher = $this->resolveTokenCipher();
+        if ($cipher === null) {
+            return $sessions;
+        }
+
+        try {
+            $db = $container->get(Connection::class);
+        } catch (\Throwable $e) {
+            $this->logger->debug('Last.fm session repository cipher wiring skipped: no Connection binding for a keyed rebind — sessions stay cipher-less', [
+                'error' => LogSafety::boundedMessage($e),
+            ]);
+            return $sessions;
+        }
+
+        if (!$db instanceof Connection) {
+            $this->logger->debug('Last.fm session repository cipher wiring skipped: Connection binding is not a Workerman MySQL Connection — sessions stay cipher-less');
+            return $sessions;
+        }
+
+        return new LastfmSessionRepository($db, $cipher);
+    }
+
+    /**
+     * Build the shared SSOT cipher from the host env, mirroring the
+     * server's delegation idiom (phlix-server Application.php:5805-5806 +
+     * TraktOAuthController.php:153-160): empty/unset env normalizes to
+     * null at the CALLER, the class_exists guard keeps hosts without the
+     * shared security component cipher-less rather than fatal, and
+     * fromConfig() itself never throws — an unusable key value warns once
+     * through the injected logger and returns null.
+     */
+    private function resolveTokenCipher(): ?TokenCipherInterface
+    {
+        $raw = getenv(self::CIPHER_KEY_ENV);
+        $key = is_string($raw) && $raw !== '' ? $raw : null;
+
+        if ($key === null) {
+            return null;
+        }
+
+        if (!class_exists(\Phlix\Shared\Security\SodiumTokenCipher::class)) {
+            return null;
+        }
+
+        return \Phlix\Shared\Security\SodiumTokenCipher::fromConfig($key, null, $this->logger);
     }
 
     /**

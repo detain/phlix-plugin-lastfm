@@ -88,6 +88,30 @@ final class LastfmMigrationsParityTest extends TestCase
         'lastfm_scrobble_claim',
     ];
 
+    /**
+     * The one declared shape lag where the plugin DDL already follows the
+     * LIVE host table while the server repo's 089 mirror file still spells
+     * the older shape. The owner widened `session_key` to VARCHAR(255) on
+     * the live table (proven 2026-12-12) so the shared SSOT's `v1:` cipher
+     * envelope fits at rest; the plugin create followed the live shape in
+     * this era, and the 089 mirror alignment moves in its own server lane.
+     * Entry format is [plugin definition, host-file definition]; any other
+     * difference between the two files still convicts, and the entry goes
+     * stale-fail (the equality arm refuses a declared-but-equal pair, and
+     * the consumed-vs-declared exact-set below refuses leftovers) the
+     * moment the mirror lands the same widening.
+     *
+     * @var array<string, array<string, array{plugin: string, host: string}>>
+     */
+    private const SHAPE_LAG = [
+        'lastfm_sessions' => [
+            'session_key' => [
+                'plugin' => 'varchar(255) not null',
+                'host' => 'varchar(64) not null',
+            ],
+        ],
+    ];
+
     private function serverMigrationsDir(): string
     {
         $dir = dirname(__DIR__, 3) . '/phlix-server/migrations';
@@ -124,17 +148,54 @@ final class LastfmMigrationsParityTest extends TestCase
 
     public function testSharedColumnDefinitionsAgreeWithHostCreate(): void
     {
+        $consumedLag = [];
         foreach ($this->mirroredPairs() as $table => [$plugin, $host]) {
             $shared = array_intersect_key($plugin['columns'], $host['columns']);
             self::assertNotEmpty($shared, "no shared columns survived on $table");
 
             foreach ($shared as $column => $definition) {
-                self::assertSame(
-                    $host['columns'][$column],
-                    $definition,
-                    "column `$column` of $table diverged from the host create (comments excluded; everything else must agree)",
+                $hostDefinition = $host['columns'][$column];
+                $declaredLag = self::SHAPE_LAG[$table][$column] ?? null;
+
+                if ($definition === $hostDefinition) {
+                    self::assertNull(
+                        $declaredLag,
+                        "SHAPE_LAG entry for `$column` of $table is stale — the two files now agree, retire the declared lag",
+                    );
+                    continue;
+                }
+
+                self::assertNotNull(
+                    $declaredLag,
+                    "column `$column` of $table diverged from the host create and is not a declared lag (comments excluded; everything else must agree)",
                 );
+                self::assertSame(
+                    [$declaredLag['plugin'], $declaredLag['host']],
+                    [$definition, $hostDefinition],
+                    "column `$column` of $table drifted away from the EXACT declared lag pair — the widening leg or the mirror moved without re-declaring it",
+                );
+                $consumedLag[$table][] = $column;
             }
+        }
+
+        // Exact-set teeth: every declared lag must have been consumed by a
+        // real column pair above; a lag entry for a vanished/diverged pair
+        // convicts here.
+        $declaredLag = [];
+        foreach (self::SHAPE_LAG as $table => $columns) {
+            foreach (array_keys($columns) as $column) {
+                $declaredLag[$table][] = $column;
+            }
+        }
+        foreach ($declaredLag as $table => $columns) {
+            sort($columns);
+            $actual = $consumedLag[$table] ?? [];
+            sort($actual);
+            self::assertSame(
+                $columns,
+                $actual,
+                "declared SHAPE_LAG columns for $table were not exactly the consumed drift pair — lag roster drifted from the files it describes",
+            );
         }
     }
 
