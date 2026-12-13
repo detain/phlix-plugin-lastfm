@@ -33,11 +33,14 @@ use Workerman\MySQL\Connection;
  *
  * On `disable` the scrobbler is released so the next enable rebuilds it.
  *
- * Session keys are stored at rest through {@see LastfmSessionRepository}.
- * When the host process carries the cipher key material
- * ({@see self::CIPHER_KEY_ENV}), {@see self::resolveSessions()} rebinds the
- * container-resolved repository onto the shared SSOT sodium cipher, so new
- * writes land as `v1:` envelopes in the owner-widened VARCHAR(255) column.
+ * Session keys are stored at rest through {@see LastfmSessionRepository},
+ * and the durable retry queue persists the same secret through
+ * {@see LastfmMysqlPlaybackStateStore}. When the host process carries the
+ * cipher key material ({@see self::CIPHER_KEY_ENV}),
+ * {@see self::resolveSessions()} rebinds the container-resolved repository
+ * and {@see self::resolvePlaybackState()} rebinds the container-resolved
+ * store onto the shared SSOT sodium cipher, so new writes land as `v1:`
+ * envelopes in the owner-widened VARCHAR(255) columns on both tables.
  * Fail-closed posture: absent or unusable key material leaves the
  * repository exactly in its cipher-less compatible mode (byte-identical
  * legacy plaintext-at-rest writes; `v1:` rows refused loudly on read), and
@@ -180,9 +183,10 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
         //
         // The durable playback-state store (starts + atomic claims shared
         // across workers) is resolved the same lazy way: constructing it
-        // performs zero I/O. The MySQL store is a concrete class whose sole
-        // constructor parameter is the host-bound Workerman MySQL
-        // Connection, so container autowiring resolves it wherever that
+        // performs zero I/O. The MySQL store's required constructor
+        // parameter is the host-bound Workerman MySQL Connection (the
+        // cipher seam is optional/defaulted, which PHP-DI autowiring
+        // skips), so container autowiring resolves it wherever that
         // binding exists — durable mode goes live at deploy, and its two
         // tables are created by the same deferred schema-ensure that
         // lazily created lastfm_sessions. Only hosts without a bound
@@ -303,14 +307,20 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * `Connection` reference but issues ZERO queries — the schema-ensure
      * hook (deferred to the first event, see
      * {@see self::makeSchemaEnsurer()}) creates the playback-state tables
-     * before the store's first write. The concrete MySQL store has that
-     * Connection as its sole constructor parameter, so autowiring resolves
-     * it wherever the host binds a connection (the production container
-     * does) — durable mode needs NO explicit registration and activates at
-     * deploy. Only hosts without that binding (minimal or test containers)
-     * degrade to the plugin's honest process-local mode rather than
-     * refusing to enable: scrobbling keeps working exactly as it did
-     * before durable state existed.
+     * before the store's first write. The concrete MySQL store's required
+     * constructor parameter is the host-bound {@see Connection} and its
+     * cipher seam is optional (defaulted, so PHP-DI skips it), hence
+     * autowiring resolves it wherever a connection binding exists (the
+     * production container does) — durable mode needs NO explicit
+     * registration and activates at deploy. Where the host also carries
+     * cipher key material ({@see self::CIPHER_KEY_ENV}) the store is
+     * rebinded so the retry queue envelopes its session key exactly like
+     * the sessions table does; every degradation path keeps the
+     * container-resolved, cipher-less store byte-identical. Only hosts
+     * without that binding (minimal or test containers) degrade to the
+     * plugin's honest process-local mode rather than refusing to enable:
+     * scrobbling keeps working exactly as it did before durable state
+     * existed.
      */
     private function resolvePlaybackState(ContainerInterface $container): ?LastfmPlaybackStateStore
     {
@@ -323,7 +333,57 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
             return null;
         }
 
-        return $store instanceof LastfmPlaybackStateStore ? $store : null;
+        if (!$store instanceof LastfmPlaybackStateStore) {
+            return null;
+        }
+
+        return $this->wireStoreTokenCipher($container, $store);
+    }
+
+    /**
+     * Rebind a resolved playback-state store onto the host cipher when one
+     * is configured, else hand it back untouched — the queue half of the
+     * at-rest story PLATE2-LASTFM-CIPHER left half-met (the retry queue
+     * persisted the SAME session key the sessions table had just started
+     * enveloping).
+     *
+     * Fail-closed by construction, mirroring {@see self::wireTokenCipher()}
+     * statement for statement: a foreign store implementation bound at the
+     * concrete class id passes through untouched (this plugin only rewrites
+     * what it owns); no key material short-circuits to the cipher-less
+     * store WITHOUT touching the container again (the boot-safety pins on
+     * container traffic hold on that path); a keyed host whose
+     * {@see Connection} binding is missing or foreign degrades back to the
+     * cipher-less store with a single debug breadcrumb. Construct-only on
+     * all paths — the WIRE step's zero-query law holds.
+     */
+    private function wireStoreTokenCipher(ContainerInterface $container, LastfmPlaybackStateStore $store): LastfmPlaybackStateStore
+    {
+        if (!$store instanceof LastfmMysqlPlaybackStateStore) {
+            return $store;
+        }
+
+        $cipher = $this->resolveTokenCipher();
+        if ($cipher === null) {
+            return $store;
+        }
+
+        try {
+            $db = $container->get(Connection::class);
+        } catch (\Throwable $e) {
+            $this->logger->debug('Last.fm playback state cipher wiring skipped: no Connection binding for a keyed rebind — the scrobble queue stays cipher-less', [
+                'error' => LogSafety::boundedMessage($e),
+            ]);
+            return $store;
+        }
+
+        if (!$db instanceof Connection) {
+            $this->logger->debug('Last.fm playback state cipher wiring skipped: Connection binding is not a Workerman MySQL Connection — the scrobble queue stays cipher-less');
+
+            return $store;
+        }
+
+        return new LastfmMysqlPlaybackStateStore($db, $cipher);
     }
 
     /**

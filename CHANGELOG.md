@@ -90,6 +90,42 @@ from git tags; the `1.2.0` tag landed on 2026-11-02.
 - `phpunit.xml` gains a documenting comment only: the `<source>` census is the exact denominator of the CI floor — extending the census must raise `COVERAGE_FLOOR` in the same change. No behavior change.
 
 ### Changed
+- Scrobble retry queue ciphered at rest (`PLATE2-LASTFM-QUEUE`; closes
+  the half-met gap PLATE2-LASTFM-CIPHER's review flagged: the durable
+  `lastfm_scrobble_claim` queue persisted the SAME session key in
+  plaintext while `lastfm_sessions` had just become envelope-capable):
+  `LastfmMysqlPlaybackStateStore` gains the identical OPTIONAL
+  `TokenCipherInterface` seam — encrypt-at-enqueue in `claimPair()`,
+  decrypt-at-drain in `dueClaims()` with auth-failed envelopes skipped
+  row-wise (never forwarded, never fatal to the batch) and `v1:` rows
+  refused outright by a cipher-less reader — and
+  `LastfmPlugin::resolvePlaybackState()` rebinds the container store onto
+  the shared SSOT cipher under the same `TRAKT_TOKEN_ENCRYPTION_KEY`
+  vocabulary, reusing `resolveTokenCipher()` unchanged. Fail-closed
+  mirror of the sessions leg: no key means identity return with zero
+  extra container traffic (byte-identical legacy queue), a keyed host
+  without a usable Connection binding degrades with one debug line, and
+  a foreign store implementation passes through untouched — construct-
+  only on every path. `CreateLastfmPlaybackStateTable` widens the claim
+  `session_key` to VARCHAR(255) (worst-case envelope for the 64-byte
+  field cap measures 143 bytes); migrations never ALTER, so hosts whose
+  table predates the widening need the owner ALTER BEFORE keying goes
+  live — on a lagged VARCHAR(64) column `INSERT IGNORE` silences
+  data-too-long and TRUNCATES the envelope (measured live: a 64-byte
+  chopped ciphertext, unopenable forever; a queued-scrobble durability
+  loss, never a plaintext leak). Hosts where the table has not been
+  lazily created yet need nothing. New
+  `tests/Unit/LastfmPlaybackStateStoreCipherTest.php` pins all seven
+  laws (red-first against the plaintext tree; cipher-less verbatim and
+  foreign-store passthrough pass unchanged at base as the legacy-
+  preservation claim requires); `LastfmPluginCipherWiringTest` gains the
+  store rewire/identity/breadcrumb/passthrough arms;
+  `LastfmSessionsRealDbTest` executes the keyed queue round trip on the
+  live column — through a test-local mirror of the host's 1-based
+  bind-list repair, because the store's positional binds only ever meet
+  the host's `PhlixMySQLConnection` in production (the pristine vendor
+  class throws a PHP 8 ValueError on raw 0-based offsets, measured) —
+  plus the lagged-column truncation conviction itself.
 - Host cipher wired at rest + live-shape DDL (`PLATE2-LASTFM-CIPHER`; the
   owner widened the live host column 2026-12-12): `LastfmPlugin::resolveSessions()`
   now builds the shared SSOT `SodiumTokenCipher` from

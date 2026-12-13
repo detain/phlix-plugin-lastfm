@@ -15,6 +15,7 @@ use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Phlix\Plugins\Scrobbler\Lastfm\LastfmMysqlPlaybackStateStore;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmPlugin;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmSessionRepository;
 use Phlix\Shared\Security\TokenCipherInterface;
@@ -248,6 +249,188 @@ final class LastfmPluginCipherWiringTest extends TestCase
         $method = new ReflectionMethod(LastfmPlugin::class, 'resolveSessions');
 
         return $method->invoke($plugin, $container);
+    }
+
+    /**
+     * PLATE2-LASTFM-QUEUE law 1 (store leg): a keyed host must rewire the
+     * playback-state store onto the cipher too — the sessions-column cure
+     * left the scrobble retry queue persisting the SAME key in plaintext,
+     * and that half-met posture is exactly what this leg closes. Same
+     * fail-closed shape as the repository rebind: cipher is swapped in,
+     * the container-issued storage handle is kept.
+     */
+    public function testKeyedHostRewiresThePlaybackStateStoreOntoTheCipher(): void
+    {
+        putenv(LastfmPlugin::CIPHER_KEY_ENV . '=' . str_repeat('1', 64));
+
+        $connection = $this->createMock(Connection::class);
+        $legacy = new LastfmMysqlPlaybackStateStore($connection);
+        $container = new CipherWiringContainer([
+            LastfmMysqlPlaybackStateStore::class => $legacy,
+            Connection::class => $connection,
+        ]);
+        $logger = new CipherWiringRecorderLogger();
+
+        $resolved = $this->resolvePlaybackState($container, $logger);
+
+        self::assertInstanceOf(LastfmMysqlPlaybackStateStore::class, $resolved);
+        self::assertNotSame($legacy, $resolved, 'a keyed host must rewire the retry queue too — the plaintext autowire cannot be the final instance (half-met at-rest gap)');
+
+        $cipher = (new ReflectionProperty(LastfmMysqlPlaybackStateStore::class, 'cipher'))->getValue($resolved);
+        self::assertInstanceOf(TokenCipherInterface::class, $cipher, 'the resolved store must carry the shared cipher the key material built');
+
+        $db = (new ReflectionProperty(LastfmMysqlPlaybackStateStore::class, 'db'))->getValue($resolved);
+        self::assertSame($connection, $db, 'the rewire must bind the container-issued Connection — cipher wiring swaps the crypto leg, never the storage handle');
+    }
+
+    /**
+     * PLATE2-LASTFM-QUEUE law 2 (store leg): absent key — the exact
+     * container instance comes back by identity, no Connection probe,
+     * zero new log lines. Byte-identical legacy queue behavior.
+     */
+    public function testAbsentKeyMaterialReturnsTheContainerStoreByIdentity(): void
+    {
+        putenv(LastfmPlugin::CIPHER_KEY_ENV); // guarantee genuinely-unset
+
+        $connection = $this->createMock(Connection::class);
+        $legacy = new LastfmMysqlPlaybackStateStore($connection);
+        $container = new CipherWiringContainer([
+            LastfmMysqlPlaybackStateStore::class => $legacy,
+            Connection::class => $connection,
+        ]);
+        $logger = new CipherWiringRecorderLogger();
+
+        $resolved = $this->resolvePlaybackState($container, $logger);
+
+        self::assertSame($legacy, $resolved, 'without key material the store resolver must be identity — no rewrap, cipher-less queue unchanged statement for statement');
+        self::assertSame(
+            [LastfmMysqlPlaybackStateStore::class],
+            $container->requested,
+            'the cipher-less path must not grow container traffic — the Connection probe only ever runs under configured key material'
+        );
+        self::assertSame([], $logger->records, 'a cipher-less store resolution must log nothing new');
+    }
+
+    /**
+     * PLATE2-LASTFM-QUEUE law 3 (store leg): a keyed host whose container
+     * binds no Connection fails closed to the legacy store with exactly
+     * one debug breadcrumb — boot never crashes over queue cipher wiring.
+     */
+    public function testKeyedStoreWithoutConnectionBindingFailsClosedWithDebugBreadcrumb(): void
+    {
+        putenv(LastfmPlugin::CIPHER_KEY_ENV . '=' . str_repeat('1', 64));
+
+        $connection = $this->createMock(Connection::class);
+        $legacy = new LastfmMysqlPlaybackStateStore($connection);
+        $container = new CipherWiringContainer([
+            LastfmMysqlPlaybackStateStore::class => $legacy,
+            // Deliberately NO Connection::class binding.
+        ]);
+        $logger = new CipherWiringRecorderLogger();
+
+        $resolved = $this->resolvePlaybackState($container, $logger);
+
+        self::assertSame($legacy, $resolved, 'a keyed host that cannot supply a storage handle must degrade the queue to the exact legacy instance, not throw');
+        self::assertContains(Connection::class, $container->requested, 'this arm must have actually exercised the failed Connection lookup');
+        $levels = array_column($logger->records, 'level');
+        self::assertSame(['debug'], $levels, 'the decline is a debug breadcrumb, not an error — cipher absence is a legal steady state');
+        self::assertStringContainsString('Connection', $logger->records[0]['message']);
+    }
+
+    /**
+     * PLATE2-LASTFM-QUEUE law 4 (store leg): the rebind targets ONLY the
+     * concrete MySQL store — a host that binds a foreign store
+     * implementation at the same container id is handed back untouched,
+     * even under key material (no constructor fork against a class whose
+     * shape this plugin does not own).
+     */
+    public function testForeignStoreImplementationPassesThroughEvenWhenKeyed(): void
+    {
+        putenv(LastfmPlugin::CIPHER_KEY_ENV . '=' . str_repeat('1', 64));
+
+        $foreign = new PassivePlaybackStateStore();
+        $container = new CipherWiringContainer([
+            LastfmMysqlPlaybackStateStore::class => $foreign,
+            Connection::class => $this->createMock(Connection::class),
+        ]);
+        $logger = new CipherWiringRecorderLogger();
+
+        $resolved = $this->resolvePlaybackState($container, $logger);
+
+        self::assertSame($foreign, $resolved, 'a foreign store must never be re-constructed over — passthrough is the whole contract');
+        self::assertNotContains(Connection::class, $container->requested, 'passthrough must short-circuit BEFORE any cipher/container work');
+        self::assertSame([], $logger->records);
+    }
+
+    /**
+     * Drive the plugin's private playback-state resolver — the seam
+     * onEnable() feeds the scrobbler's durable store from.
+     */
+    private function resolvePlaybackState(ContainerInterface $container, CipherWiringRecorderLogger $logger): mixed
+    {
+        $plugin = new LastfmPlugin(null, $logger);
+        $method = new ReflectionMethod(LastfmPlugin::class, 'resolvePlaybackState');
+
+        return $method->invoke($plugin, $container);
+    }
+}
+
+/**
+ * File-local foreign store for the passthrough law: implements the shared
+ * contract without the MySQL class shape, proving the rebind arm only
+ * ever touches what it owns (kept in-file so a --filter run of this file
+ * alone stays self-contained, house idiom).
+ */
+final class PassivePlaybackStateStore implements \Phlix\Plugins\Scrobbler\Lastfm\LastfmPlaybackStateStore
+{
+    public function recordStart(string $sessionId, string $mediaItemId, string $userId, int $startTicks, int $startedAt): void
+    {
+    }
+
+    public function lookupStart(string $sessionId, string $mediaItemId): ?array
+    {
+        return null;
+    }
+
+    public function claimPair(string $sessionId, string $mediaItemId, string $userId, string $sessionKey, string $track, string $artist, ?string $album, int $timestamp): bool
+    {
+        return false;
+    }
+
+    public function readClaimState(string $sessionId, string $mediaItemId): ?string
+    {
+        return null;
+    }
+
+    public function markQueued(string $sessionId, string $mediaItemId, int $attempts, int $notBeforeAt): void
+    {
+    }
+
+    public function markDone(string $sessionId, string $mediaItemId): void
+    {
+    }
+
+    public function markTerminal(string $sessionId, string $mediaItemId): void
+    {
+    }
+
+    public function releaseClaim(string $sessionId, string $mediaItemId): void
+    {
+    }
+
+    /** @return list<array{session_id:string, media_item_id:string, user_id:string, session_key:string, track:string, artist:string, album:?string, timestamp:int, attempts:int}> */
+    public function dueClaims(int $limit): array
+    {
+        return [];
+    }
+
+    public function deleteClaimsForUser(string $userId): void
+    {
+    }
+
+    public function queuedClaimCount(): int
+    {
+        return 0;
     }
 }
 

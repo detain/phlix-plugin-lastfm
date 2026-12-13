@@ -12,6 +12,7 @@ declare(strict_types=1);
 namespace Phlix\Plugins\Scrobbler\Lastfm;
 
 use Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmPlaybackStateTable;
+use Phlix\Shared\Security\TokenCipherInterface;
 use Workerman\MySQL\Connection;
 
 /**
@@ -28,11 +29,53 @@ use Workerman\MySQL\Connection;
  * positional `?` binds, defensive `is_array`/`is_string` guards on
  * every fetched column (emulated prepares can hand back stringified
  * scalars), shaped-array returns.
+ *
+ * At-rest posture of the queued retry row (PLATE2-LASTFM-QUEUE): the
+ * session key a claim persists is the SAME secret `lastfm_sessions`
+ * holds, so it gets the SAME optional cipher seam. A configured cipher
+ * encrypts at enqueue and decrypts at drain; auth-failed envelopes are
+ * skipped row-wise (the scrobble strands for re-authorization, never
+ * forwards ciphertext). Null cipher — the default and every unmigrated
+ * host — stores and reads byte-identically to the pre-seam writer,
+ * refusing only `v1:`-tagged rows it could never open (the short-
+ * envelope hazard mirrored from {@see LastfmSessionRepository::findByUserId()}).
+ * Activation is host-led through {@see LastfmPlugin::resolvePlaybackState()},
+ * which rebinds this store onto the cipher whenever the host carries key
+ * material; the shipped column is VARCHAR(255) so envelopes fit — hosts
+ * whose table predates the widening need the owner ALTER first, or every
+ * keyed enqueue is silently truncated by INSERT IGNORE (see the migration
+ * docblock; conviction lives in the real-DB suite).
  */
 class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
 {
-    public function __construct(private readonly Connection $db)
-    {
+    /**
+     * Frozen envelope marker of the shared cipher SSOT
+     * ({@see \Phlix\Shared\Security\SodiumTokenCipher} — "v1:"). Mirrored
+     * here ONLY so a cipher-less drain can recognise (and refuse) rows a
+     * keyed host wrote: a short-plaintext envelope can sit inside the
+     * retired 64-char column width, so the width alone would let raw
+     * ciphertext flow upstream as a permanently-failing scrobble.
+     */
+    private const ENVELOPE_PREFIX = 'v1:';
+
+    /**
+     * @param Connection $db MySQL connection. The store's SQL is positional
+     *     `?`-bound by shipped design, which only the host's
+     *     `PhlixMySQLConnection` road can execute (its override re-keys
+     *     bind lists to the 1-based offsets PHP 8 demands; the pristine
+     *     vendor class feeds raw 0-based offsets that PDOStatement
+     *     rejects — measured 2026-12-12). Production stores only ever
+     *     meet that repaired binding.
+     * @param TokenCipherInterface|null $cipher Optional at-rest cipher for
+     *     the queued session key (the phlix-shared v0.60.0 SSOT contract,
+     *     same seam shape as {@see LastfmSessionRepository}). Null — the
+     *     default and the unmigrated-host wiring — stores and reads the
+     *     key exactly as the pre-seam plugin did.
+     */
+    public function __construct(
+        private readonly Connection $db,
+        private readonly ?TokenCipherInterface $cipher = null,
+    ) {
     }
 
     public function recordStart(string $sessionId, string $mediaItemId, string $userId, int $startTicks, int $startedAt): void
@@ -92,6 +135,13 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
 
     public function claimPair(string $sessionId, string $mediaItemId, string $userId, string $sessionKey, string $track, string $artist, ?string $album, int $timestamp): bool
     {
+        // The queued replay carries the user's live session key: wrap it
+        // when the host cipher is wired (untagged plaintext stays verbatim
+        // for every cipher-less writer, byte-identical to the pre-seam
+        // behavior), so the retry queue is never the last plaintext home of
+        // a secret the sessions table already envelopes.
+        $stored = $this->cipher !== null ? $this->cipher->encrypt($sessionKey) : $sessionKey;
+
         // vendor workerman/mysql: an INSERT that writes a row returns
         // the auto-increment id (never null — the tables have no AI
         // column, so lastInsertId() is 0 which is still non-null); the
@@ -100,7 +150,7 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
             'INSERT IGNORE INTO `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`
                 (session_id, media_item_id, user_id, state, session_key, track, artist, album, scrobble_timestamp, attempts, not_before_at)
              VALUES (?, ?, ?, \'submitting\', ?, ?, ?, ?, ?, 0, 0)',
-            [$sessionId, $mediaItemId, $userId, $sessionKey, $track, $artist, $album, $timestamp],
+            [$sessionId, $mediaItemId, $userId, $stored, $track, $artist, $album, $timestamp],
         ) !== null;
     }
 
@@ -201,11 +251,34 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
             if (
                 !is_string($sessionId) || $sessionId === ''
                 || !is_string($mediaItemId) || $mediaItemId === ''
-                || !is_string($sessionKey) || $sessionKey === ''
                 || !is_string($track) || $track === ''
                 || !is_string($artist) || $artist === ''
                 || !is_numeric($timestamp) || !is_numeric($attempts)
             ) {
+                continue;
+            }
+
+            // Envelope handling in the repository's order (see
+            // LastfmSessionRepository::findByUserId): one shape decision on
+            // the stored bytes, the OPENED plaintext is what flows on.
+            if (!is_string($sessionKey) || $sessionKey === '') {
+                continue;
+            }
+            if ($this->cipher !== null) {
+                $opened = $this->cipher->decrypt($sessionKey);
+                if ($opened === null) {
+                    // A recognised envelope that failed authentication (key
+                    // rotation, corruption, or a lagging 64-char column that
+                    // truncated it): strand that one row for
+                    // re-authorization — never forward ciphertext to the
+                    // signer, never fail the whole drain over one row.
+                    continue;
+                }
+                $sessionKey = $opened;
+            } elseif (str_starts_with($sessionKey, self::ENVELOPE_PREFIX)) {
+                // A cipher-era row met by a store WITHOUT its cipher (a
+                // mid-migration wiring mismatch): refuse outright rather
+                // than hand raw `v1:` bytes upstream (finding -043 class).
                 continue;
             }
 

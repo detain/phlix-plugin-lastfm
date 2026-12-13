@@ -16,6 +16,7 @@ use PDOException;
 use Phlix\Plugins\Scrobbler\Lastfm\Database\LastfmMigrationRunner;
 use Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmPlaybackStateTable;
 use Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable;
+use Phlix\Plugins\Scrobbler\Lastfm\LastfmMysqlPlaybackStateStore;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmSessionRepository;
 use Phlix\Shared\Security\SodiumTokenCipher;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -79,6 +80,7 @@ use Workerman\MySQL\Connection;
 #[CoversClass(CreateLastfmSessionsTable::class)]
 #[CoversClass(CreateLastfmPlaybackStateTable::class)]
 #[CoversClass(LastfmSessionRepository::class)]
+#[CoversClass(LastfmMysqlPlaybackStateStore::class)]
 final class LastfmSessionsRealDbTest extends TestCase
 {
     /** @var list<string> Every table the final migration set creates. */
@@ -571,6 +573,184 @@ final class LastfmSessionsRealDbTest extends TestCase
         self::assertNull($repo->findByUserId($uid), 'the re-qualified keyed delete removes exactly the matching envelope row');
 
         $this->deleteSessionRowsByPrefix('pl2-');
+    }
+
+    /**
+     * PLATE2-LASTFM-QUEUE: at-rest encryption executed on the live queue
+     * column. The claim store runs with a REAL SodiumTokenCipher (the same
+     * SSOT + key vocabulary as the sessions leg above) and the shipped DDL
+     * now declares VARCHAR(255): the stored bytes must be the `v1:`
+     * envelope LONGER than the retired 64-char ceiling, the drain must hand
+     * back the OPENED plaintext (the scrobbler signs with it), a legacy
+     * plaintext row written by a cipher-less store must still drain under
+     * the keyed reader (drop-in upgrade), and both an envelope written under
+     * a FOREIGN key and one met by a cipher-less reader must be refused
+     * row-wise — never forwarded as ciphertext. Red-first: written and
+     * executed against the VARCHAR(64) plaintext tree before this leg
+     * landed (stored bytes were the key verbatim, so the envelope pins
+     * convicted).
+     *
+     * Venue note, stated honestly: the store's queries use positional `?`
+     * binds, which the PRISTINE vendor Connection feeds as raw 0-based
+     * offsets a PHP 8 PDOStatement rejects (measured in this lane; the
+     * sessions repository dodges it with named binds). Production stores
+     * only ever meet the host's PhlixMySQLConnection, whose override
+     * re-keys lists to 1-based — so the store is driven here through a
+     * test-local subclass mirroring EXACTLY that host repair. That is the
+     * real deploy-time road, not a test convenience.
+     */
+    public function test_queue_cipher_wired_at_rest_round_trip_on_the_live_column(): void
+    {
+        $this->ensureSchema();
+
+        $cipher = SodiumTokenCipher::fromConfig(str_repeat('3', 64), null, new NullLogger());
+        self::assertInstanceOf(SodiumTokenCipher::class, $cipher, 'fromConfig must accept the pinned 64-hex key form on this venue (sodium ext)');
+        $store = new LastfmMysqlPlaybackStateStore($this->storeConnection(), $cipher);
+
+        $sid = 'pl2q-' . bin2hex(random_bytes(4));
+        $mid = 'pl2q-m';
+        $uid = $this->uid('pl2q');
+        $plain = str_repeat('k', 64); // the field cap: worst case the queue carries
+
+        self::assertTrue($store->claimPair($sid, $mid, $uid, $plain, 'Track', 'Artist', null, 1765000000), 'the sole INSERT IGNORE winner claims the pair');
+        $store->markQueued($sid, $mid, 1, 0);
+
+        $stored = self::db()->query(
+            'SELECT session_key FROM `lastfm_scrobble_claim` WHERE session_id = :s AND media_item_id = :m',
+            ['s' => $sid, 'm' => $mid]
+        );
+        self::assertIsArray($stored);
+        self::assertCount(1, $stored);
+        $envelope = (string) $stored[0]['session_key'];
+        self::assertStringStartsWith('v1:', $envelope, 'the COLUMN must hold the frozen envelope — plaintext at rest in the retry queue is the half-met gap this leg closes');
+        self::assertNotSame($plain, $envelope);
+        self::assertGreaterThan(64, strlen($envelope), 'the envelope exceeds the retired 64-char ceiling — the widened DDL is load-bearing');
+        self::assertLessThanOrEqual(255, strlen($envelope), 'and sits inside the shipped VARCHAR(255) width');
+
+        $due = $store->dueClaims(50);
+        $mine = array_values(array_filter($due, static fn (array $job): bool => $job['session_id'] === $sid));
+        self::assertCount(1, $mine, 'the queued row must drain under the keyed reader');
+        self::assertSame($plain, $mine[0]['session_key'], 'the drain must hand plaintext to the signer, never ciphertext');
+
+        // Transitional coexistence, LIVE: a cipher-less store writes a
+        // legacy plaintext row; the KEYED reader still admits it.
+        $legacySid = 'pl2q-legacy-' . bin2hex(random_bytes(4));
+        $legacyPlain = 'sk-legacy-' . bin2hex(random_bytes(4));
+        $plainStore = new LastfmMysqlPlaybackStateStore($this->storeConnection());
+        self::assertTrue($plainStore->claimPair($legacySid, $mid, $uid, $legacyPlain, 'Track', 'Artist', null, 1765000000));
+        $plainStore->markQueued($legacySid, $mid, 1, 0);
+        $due = $store->dueClaims(50);
+        $legacy = array_values(array_filter($due, static fn (array $job): bool => $job['session_id'] === $legacySid));
+        self::assertCount(1, $legacy, 'the untagged pass-through must admit a plaintext queue row under a cipher — mixed-shape read, live column');
+        self::assertSame($legacyPlain, $legacy[0]['session_key']);
+
+        // A foreign-key envelope is refused row-wise, live.
+        $rogueCipher = SodiumTokenCipher::fromConfig(str_repeat('4', 64), null, new NullLogger());
+        self::assertInstanceOf(SodiumTokenCipher::class, $rogueCipher);
+        $rogueSid = 'pl2q-rogue-' . bin2hex(random_bytes(4));
+        (new LastfmMysqlPlaybackStateStore($this->storeConnection(), $rogueCipher))->claimPair($rogueSid, $mid, $uid, 'sk-rogue-' . bin2hex(random_bytes(4)), 'Track', 'Artist', null, 1765000000);
+        $store->markQueued($rogueSid, $mid, 1, 0);
+        $due = $store->dueClaims(50);
+        self::assertSame([], array_filter($due, static fn (array $job): bool => $job['session_id'] === $rogueSid), 'an envelope that fails authentication must be skipped at the drain, never forwarded (finding -043 posture, live)');
+
+        // The cipher-less reader refuses every v1: row of ours while still
+        // admitting the plaintext one (the mid-wiring-mismatch road).
+        $cipherlessDue = array_values(array_filter(
+            $plainStore->dueClaims(50),
+            static fn (array $job): bool => str_starts_with($job['session_id'], 'pl2q')
+        ));
+        $cipherlessIds = array_column($cipherlessDue, 'session_id');
+        self::assertContains($legacySid, $cipherlessIds, 'cipher-less drain keeps admitting plaintext exactly as before');
+        self::assertNotContains($sid, $cipherlessIds, 'a v1: row met without its cipher must be refused, never leaked upstream');
+        self::assertNotContains($rogueSid, $cipherlessIds);
+
+        self::db()->query('DELETE FROM `lastfm_scrobble_claim` WHERE session_id LIKE :p', ['p' => 'pl2q%']);
+    }
+
+    /**
+     * SHAPE_LAG conviction (PLATE2-LASTFM-QUEUE): why the owner ALTER is
+     * MANDATORY before keying a host whose table was created by the retired
+     * DDL. Against the real column lowered to VARCHAR(64) — the exact
+     * pre-widening shape — a keyed enqueue draws NO error: INSERT IGNORE
+     * turns the data-too-long into a warning and MySQL silently truncates
+     * the envelope (measured 2026-12-12: read-back strlen is 64, a chopped
+     * ciphertext). The truncated row then fails authentication at every
+     * drain forever — the queued scrobble is stranded without ever having
+     * leaked plaintext. Restoring the 255 shape makes the same enqueue
+     * round-trip byte-exact. This leg is the executable evidence behind the
+     * migration docblock hazard note and the owner SQL in the register.
+     */
+    public function test_lagging_sixty_four_column_silently_truncates_the_envelope(): void
+    {
+        $this->ensureSchema();
+        self::db()->query('DELETE FROM `lastfm_scrobble_claim`');
+
+        $cipher = SodiumTokenCipher::fromConfig(str_repeat('3', 64), null, new NullLogger());
+        self::assertInstanceOf(SodiumTokenCipher::class, $cipher);
+        $store = new LastfmMysqlPlaybackStateStore($this->storeConnection(), $cipher);
+        $plain = str_repeat('k', 64);
+        $mid = 'pl2lag-m';
+
+        try {
+            self::db()->query('ALTER TABLE `lastfm_scrobble_claim` MODIFY `session_key` VARCHAR(64) NOT NULL DEFAULT \'\'');
+
+            $sid = 'pl2lag-' . bin2hex(random_bytes(4));
+            self::assertTrue($store->claimPair($sid, $mid, 'pl2lag-user', $plain, 'Track', 'Artist', null, 1765000000), 'the lagged INSERT IGNORE still reports a won claim — the hazard is precisely that it never fails');
+            $store->markQueued($sid, $mid, 1, 0);
+
+            $stored = self::db()->query('SELECT session_key FROM `lastfm_scrobble_claim` WHERE session_id = :s', ['s' => $sid]);
+            self::assertIsArray($stored);
+            $chopped = (string) $stored[0]['session_key'];
+            self::assertStringStartsWith('v1:', $chopped);
+            self::assertSame(64, strlen($chopped), 'the envelope was SILENTLY TRUNCATED to the lagged column width — conviction: on a pre-ALTER host a keyed enqueue destroys its own ciphertext');
+            self::assertNull($cipher->decrypt($chopped), 'the chopped envelope fails authentication — the queued scrobble is permanently stranded (never plaintext at rest, but never replayable either)');
+            $due = $store->dueClaims(50);
+            self::assertSame([], array_filter($due, static fn (array $job): bool => $job['session_id'] === $sid), 'the stranded row is refused at the drain, never forwarded as garbage ciphertext');
+
+            self::db()->query('DELETE FROM `lastfm_scrobble_claim`');
+        } finally {
+            self::db()->query('ALTER TABLE `lastfm_scrobble_claim` MODIFY `session_key` VARCHAR(255) NOT NULL DEFAULT \'\'');
+        }
+
+        // Fidelity on the shipped shape: the same enqueue round-trips exact.
+        $freshSid = 'pl2lag-ok-' . bin2hex(random_bytes(4));
+        self::assertTrue($store->claimPair($freshSid, $mid, 'pl2lag-user', $plain, 'Track', 'Artist', null, 1765000000));
+        $stored = self::db()->query('SELECT session_key FROM `lastfm_scrobble_claim` WHERE session_id = :s', ['s' => $freshSid]);
+        self::assertIsArray($stored);
+        $envelope = (string) $stored[0]['session_key'];
+        self::assertGreaterThan(64, strlen($envelope), 'on the shipped width the FULL envelope lands (proven: 64-col measured truncates at 64, so this arm only passes on the widened shape)');
+        self::assertSame($plain, $cipher->decrypt($envelope), 'byte-exact round trip through the real column');
+
+        self::db()->query('DELETE FROM `lastfm_scrobble_claim` WHERE session_id LIKE :p', ['p' => 'pl2lag%']);
+    }
+
+    /**
+     * A store driver on the PRODUCTION connection shape: the pristine
+     * vendor `workerman/mysql` Connection feeds positional LIST binds as
+     * raw 0-based offsets that a PHP 8 PDOStatement rejects outright
+     * (measured: ValueError at Connection.php bindParam); the host's
+     * PhlixMySQLConnection subclasses the vendor class and repairs EXACTLY
+     * that shape by re-keying lists to 1-based, passing everything else
+     * through untouched. Production stores only ever meet that repaired
+     * road, so the live pins here mirror it — deliberately NOT the named-
+     * bind path the session repository takes, because the store's SQL is
+     * positional by shipped design.
+     */
+    private function storeConnection(): Connection
+    {
+        [$host, $port, $user, $password] = self::databaseConfig();
+
+        return new class($host, $port, $user, $password, self::$scratchDb, 'utf8mb4') extends Connection
+        {
+            public function query($query = '', $params = null, $fetchmode = PDO::FETCH_ASSOC)
+            {
+                if (is_array($params) && $params !== [] && array_keys($params) === range(0, count($params) - 1)) {
+                    $params = array_combine(range(1, count($params)), array_values($params));
+                }
+
+                return parent::query($query, $params, $fetchmode);
+            }
+        };
     }
 
     /**

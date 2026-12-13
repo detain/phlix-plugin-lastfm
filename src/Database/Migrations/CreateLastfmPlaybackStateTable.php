@@ -40,6 +40,25 @@ use Workerman\MySQL\Connection;
  * LastfmMigrationsParityTest's roster. down() drops both; that is the
  * uninstall leg the host invokes and nothing else ever calls it.
  *
+ * SHAPE_LAG (PLATE2-LASTFM-QUEUE, 2026-12-12): the claim table's
+ * `session_key` widened 64 -> 255 to carry a cipher envelope, exactly as
+ * the owner widened the live `lastfm_sessions` column (both ceiling:
+ * worst-case envelope for a 64-byte-capped session key measures 143
+ * bytes = 'v1:' + base64(24-byte nonce + 64 + 16-byte tag)). Migrations
+ * never ALTER an existing table, so hosts whose claim table was created
+ * by the RETIRED 64-char DDL need the owner ALTER BEFORE keyed enqueues
+ * go live — the paste-ready statement ships in the lane register.
+ * HAZARD if keying reaches a lagged host: claimPair's INSERT IGNORE
+ * silences the data-too-long into a warning and MySQL TRUNCATES the
+ * envelope to 64 chars (measured live: no exception, a 64-byte chopped
+ * ciphertext lands). The row never leaks plaintext — the truncation
+ * destroys the ciphertext and the drain refuses the unopenable envelope
+ * row-wise — but the queued scrobble is silently stranded: a durability
+ * loss, not a security loss, and the reason the widening lands as one
+ * coherent change with the cipher leg. Hosts where the table does not
+ * exist yet (lazily created on first playback event) simply get the
+ * widened shape.
+ *
  * @since 1.3.0
  */
 final class CreateLastfmPlaybackStateTable implements MigrationInterface
@@ -84,7 +103,7 @@ final class CreateLastfmPlaybackStateTable implements MigrationInterface
                 `media_item_id` VARCHAR(36) NOT NULL,
                 `user_id` VARCHAR(36) NOT NULL,
                 `state` VARCHAR(16) NOT NULL,
-                `session_key` VARCHAR(64) NOT NULL DEFAULT \'\',
+                `session_key` VARCHAR(255) NOT NULL DEFAULT \'\',
                 `track` VARCHAR(255) DEFAULT NULL,
                 `artist` VARCHAR(255) DEFAULT NULL,
                 `album` VARCHAR(255) DEFAULT NULL,
