@@ -173,12 +173,14 @@ The DEFAULT wiring remains cipher-less, and the host's live writer still
 constructs the repository without a cipher, so today's rows are **plaintext
 as the disclosed transitional state** (finding phlix-lastfm-007): activation
 is host-led, a cross-repo decision covering key custody — now on the shared
-SSOT interface rather than a server-internal class. The column stays
-VARCHAR(64) — the host's live 089 shape, pinned by this plugin's parity
-guard — and a real-length `v1:` envelope does not fit it, so the
-column-widening ALTER is the deliberately owner-host half of the
-S-lastfm-18b family move: it ships WITH the envelope writers (never ahead),
-and this plugin issues no ALTER against the host-owned table. A cipher-less
+SSOT interface rather than a server-internal class. The column is
+VARCHAR(255): the owner widened the live host table (proven 2026-12-12) and
+phlix-server forward migration 145 mirrors that widening in the server repo
+(a guarded MODIFY over the 089 create, whose bytes stay verbatim history),
+so a real-length `v1:` envelope fits on live and fresh boxes alike, and this
+plugin issues no ALTER against the host-owned table either way. The parity
+guard rosters migration 145's exact shape and declares no lag (its own
+staleness law retired the transitional SHAPE_LAG entry when 145 landed). A cipher-less
 wiring leaves today's plaintext shape fully honest either way. Until the
 cipher is wired, anyone with database read access can read these session
 keys — protect the database accordingly, and note that revoking access on

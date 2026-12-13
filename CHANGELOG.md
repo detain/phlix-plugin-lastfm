@@ -90,6 +90,25 @@ from git tags; the `1.2.0` tag landed on 2026-11-02.
 - `phpunit.xml` gains a documenting comment only: the `<source>` census is the exact denominator of the CI floor — extending the census must raise `COVERAGE_FLOOR` in the same change. No behavior change.
 
 ### Changed
+- Parity guard re-anchored for the landed server mirror
+  (`PLATE2-LASTFM-REANCHOR`): phlix-server migration
+  `145_lastfm_sessions_session_key_width.sql` now carries the repo-side
+  mirror of the owner's live `session_key` widening (a 132-idiom guarded
+  MODIFY over the 089 create; 089's bytes stay verbatim history), so the
+  single declared `SHAPE_LAG` pair this guard held since `968242e3` is
+  RETIRED — the guard's own equality arm convicted the leftover entry
+  ("stale — the two files now agree, retire the declared lag") exactly as
+  its retirement ritual prescribes. The "a host ALTER after the create
+  authority fails loudly" law now rides an exact-shape roster
+  (`HOST_LATE_ALTERS`): each rostered late ALTER's file name and MODIFY-leg
+  column shapes are verified against the host file and overlaid onto the
+  effective host shape every comparison runs against; an unregistered late
+  file still convicts "the host moved, re-anchor", and a stale roster
+  entry, a moved basename, or a drifted leg shape convict too. Docs
+  re-anchored to the 145 reality (sessions migration docblock, repository
+  class/save docblocks, README at-rest section); the migration test
+  rosters the new pin arm. ZERO behavior change to cipher, enqueue, drain
+  or wire code — test-and-doc scope only.
 - Scrobble retry queue ciphered at rest (`PLATE2-LASTFM-QUEUE`; closes
   the half-met gap PLATE2-LASTFM-CIPHER's review flagged: the durable
   `lastfm_scrobble_claim` queue persisted the SAME session key in

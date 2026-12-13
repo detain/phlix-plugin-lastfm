@@ -6,9 +6,12 @@
  * Executable cross-repo DDL parity guard (S-19's claimed manual cross-check,
  * made permanent). Replays every migration the plugin ships through its real
  * `up()` against a recording connection, then compares the DDL the plugin
- * would actually issue with the host's latest `CREATE TABLE` for the same
- * table (phlix-server migration 089 today): shared column definitions, the
- * primary key, shared secondary-index shapes, and ENGINE/CHARSET/COLLATE.
+ * would actually issue with the host's EFFECTIVE shape for the same table:
+ * the latest `CREATE TABLE` (phlix-server migration 089, the create
+ * authority) as revised by the rostered late-ALTER mirror legs it carries
+ * (`HOST_LATE_ALTERS` — migration 145's guarded MODIFY of `session_key`
+ * today). Compared: shared column definitions, the primary key, shared
+ * secondary-index shapes, and ENGINE/CHARSET/COLLATE.
  *
  * The two shapes do NOT agree on everything, and that is by decision:
  *  - the host create carries a `username` column and its index that the
@@ -23,7 +26,10 @@
  * Discovery is glob-driven on both sides, so a future plugin table either
  * gains a host mirror (auto-compared) or must be registered in
  * NON_MIRRORED_TABLES with a reason; a host ALTER landing AFTER the create
- * authority fails loudly as "the host moved, re-anchor".
+ * authority fails loudly as "the host moved, re-anchor" UNLESS it is
+ * registered in HOST_LATE_ALTERS with the exact column shapes it declares —
+ * the roster both whitelists the file and pins its legs, and a stale entry
+ * convicts when the host stops landing it.
  *
  * On a plugin-only CI checkout there is no phlix-server tree to read, and
  * the arms honestly skip (same estate skip-discipline as
@@ -89,28 +95,58 @@ final class LastfmMigrationsParityTest extends TestCase
     ];
 
     /**
-     * The one declared shape lag where the plugin DDL already follows the
-     * LIVE host table while the server repo's 089 mirror file still spells
-     * the older shape. The owner widened `session_key` to VARCHAR(255) on
-     * the live table (proven 2026-12-12) so the shared SSOT's `v1:` cipher
-     * envelope fits at rest; the plugin create followed the live shape in
-     * this era, and the 089 mirror alignment moves in its own server lane.
-     * Entry format is [plugin definition, host-file definition]; any other
-     * difference between the two files still convicts, and the entry goes
-     * stale-fail (the equality arm refuses a declared-but-equal pair, and
-     * the consumed-vs-declared exact-set below refuses leftovers) the
-     * moment the mirror lands the same widening.
+     * Host migrations that legally touch a mirrored table AFTER its create
+     * authority, each with the exact column shapes its MODIFY legs declare.
+     * Re-anchored at PLATE2-LASTFM-REANCHOR (2026-12-13): phlix-server
+     * migration 145 (145_lastfm_sessions_session_key_width.sql) carries the
+     * repo-side mirror of the owner's live VARCHAR(255) widening of
+     * `session_key` — a 132-idiom guarded MODIFY whose ALTER leg rides a
+     * quoted PREPARE string (its COMMENT doubled-quoted inside it); 023/089
+     * bytes stay verbatim history. hostCreateFor() refuses to read a host
+     * shape unless the discovered late ALTERs match this roster EXACTLY:
+     * an unregistered late file convicts ("the host moved, re-anchor"), a
+     * roster entry the host no longer lands convicts as stale, a rostered
+     * number whose file basename moved convicts, and a MODIFY leg whose
+     * shape disagrees with the declared definition convicts. The roster then
+     * overlays the declared definitions onto the parsed create, so every
+     * comparison below runs against the post-ALTER effective shape. Parser
+     * domain: `MODIFY [COLUMN] `col` TYPE [NOT ]NULL` legs with no string
+     * defaults; any other spelling fails loudly (unconsumed MODIFY keywords
+     * are counted) rather than being silently skipped.
      *
-     * @var array<string, array<string, array{plugin: string, host: string}>>
+     * @var array<string, array<int, array{file: string, columns: array<string, string>}>>
      */
-    private const SHAPE_LAG = [
+    private const HOST_LATE_ALTERS = [
         'lastfm_sessions' => [
-            'session_key' => [
-                'plugin' => 'varchar(255) not null',
-                'host' => 'varchar(64) not null',
+            145 => [
+                'file' => '145_lastfm_sessions_session_key_width.sql',
+                'columns' => [
+                    'session_key' => 'varchar(255) not null',
+                ],
             ],
         ],
     ];
+
+    /**
+     * Declared shape lags where the plugin DDL intentionally leads the host
+     * repo's create file. Entry format is [plugin definition, host-file
+     * definition]; any other difference between the two files still
+     * convicts, and an entry goes stale-fail (the equality arm refuses a
+     * declared-but-equal pair, and the consumed-vs-declared exact-set below
+     * refuses leftovers) the moment the files agree — that conviction IS
+     * the retirement ritual.
+     *
+     * The roster is EMPTY. The single pair it ever held — `session_key`
+     * [plugin 'varchar(255) not null', host 'varchar(64) not null'],
+     * declared at PLATE2-LASTFM-CIPHER (968242e3) when the plugin DDL
+     * followed the owner's live widening ahead of the server repo — retired
+     * at PLATE2-LASTFM-REANCHOR (2026-12-13): phlix-server migration 145
+     * landed the mirror, the equality arm convicted the leftover entry
+     * exactly as designed, and the post-ALTER shape now rides HOST_LATE_ALTERS.
+     *
+     * @var array<string, array<string, array{plugin: string, host: string}>>
+     */
+    private const SHAPE_LAG = [];
 
     private function serverMigrationsDir(): string
     {
@@ -144,6 +180,35 @@ final class LastfmMigrationsParityTest extends TestCase
             "the host create authority for lastfm_sessions moved to {$host['number']} — re-anchor this guard's expectations",
         );
         self::assertSame('089_lastfm_sessions_username_align.sql', basename($host['file']));
+    }
+
+    public function testHostLateAlterMirrorIsMigration145ForLastfmSessions(): void
+    {
+        $roster = self::HOST_LATE_ALTERS['lastfm_sessions'] ?? [];
+
+        self::assertSame(
+            [145],
+            array_keys($roster),
+            'the late-ALTER roster for lastfm_sessions moved — re-anchor it against the server chain',
+        );
+        self::assertSame(
+            '145_lastfm_sessions_session_key_width.sql',
+            $roster[145]['file'],
+            'the rostered mirror file changed name — re-anchor this guard',
+        );
+        self::assertSame(
+            ['session_key' => 'varchar(255) not null'],
+            $roster[145]['columns'],
+            'the declared post-ALTER shape is the 089-family mirror of the owner-widened live column',
+        );
+
+        $host = $this->hostCreateFor('lastfm_sessions');
+        self::assertNotNull($host);
+        self::assertSame(
+            'varchar(255) not null',
+            $host['parsed']['columns']['session_key'],
+            'the host shape read by this guard must be the post-145 effective one',
+        );
     }
 
     public function testSharedColumnDefinitionsAgreeWithHostCreate(): void
@@ -447,28 +512,110 @@ final class LastfmMigrationsParityTest extends TestCase
             );
         }
 
-        $lateFiles = [];
+        $late = [];
         foreach ($alters as $number => $filesAtNumber) {
             if ($number > $latest) {
-                foreach ($filesAtNumber as $lateFile) {
-                    $lateFiles[] = basename($lateFile);
-                }
+                $late[$number] = $filesAtNumber;
             }
-        }
-        if ($lateFiles !== []) {
-            self::fail(
-                'the host schema moved: ' . implode(', ', $lateFiles)
-                . " alters $table after create authority $latest — re-anchor this guard against the new shape",
-            );
         }
 
         $file = $creates[$latest][0];
+        $parsed = $this->parseCreate((string) file_get_contents($file), $table);
+        $roster = self::HOST_LATE_ALTERS[$table] ?? [];
+
+        $moved = [];
+        foreach ($late as $number => $filesAtNumber) {
+            if (!isset($roster[$number])) {
+                foreach ($filesAtNumber as $lateFile) {
+                    $moved[] = basename($lateFile);
+                }
+                continue;
+            }
+            self::assertSame(
+                [$roster[$number]['file']],
+                array_map('basename', $filesAtNumber),
+                "host late alter $number for $table is not the rostered file — re-anchor this guard",
+            );
+            $parsed = $this->applyLateAlterShapes($table, $filesAtNumber[0], $roster[$number]['columns'], $parsed);
+        }
+        self::assertSame(
+            [],
+            $moved,
+            'the host schema moved: ' . implode(', ', $moved)
+            . " alters $table after create authority $latest — re-anchor this guard against the new shape",
+        );
+        foreach ($roster as $number => $entry) {
+            self::assertArrayHasKey(
+                $number,
+                $late,
+                "HOST_LATE_ALTERS roster for $table is stale: {$entry['file']} no longer lands a late ALTER on the table — re-anchor this guard",
+            );
+        }
 
         return [
             'file' => $file,
             'number' => $latest,
-            'parsed' => $this->parseCreate((string) file_get_contents($file), $table),
+            'parsed' => $parsed,
         ];
+    }
+
+    /**
+     * Verify a rostered late-ALTER file really carries the declared MODIFY
+     * legs and overlay the declared definitions onto the parsed create.
+     *
+     * @param array<string, string> $declared column => normalized definition
+     * @param array<string, mixed>  $parsed   host create parse to revise
+     *
+     * @return array<string, mixed>
+     */
+    private function applyLateAlterShapes(string $table, string $file, array $declared, array $parsed): array
+    {
+        $clean = $this->stripSqlComments((string) file_get_contents($file));
+
+        $legs = [];
+        $matched = preg_match_all(
+            '/ALTER\s+TABLE\s+`?([A-Za-z0-9_]+)`?\s+MODIFY\s+(?:COLUMN\s+)?`?([A-Za-z0-9_]+)`?\s+([A-Za-z0-9_]+(?:\(\d+\))?)\s+(NOT\s+NULL|NULL)(?![A-Za-z0-9_(])/i',
+            $clean,
+            $matches,
+            PREG_SET_ORDER
+        );
+        foreach ($matches as $leg) {
+            if ($leg[1] !== $table) {
+                self::fail(basename($file) . " carries a MODIFY for foreign table {$leg[1]} — the parity parser must be extended deliberately");
+            }
+            $legs[$leg[2]] = $this->normalize($leg[3] . ' ' . $leg[4]);
+        }
+        self::assertSame(
+            substr_count(strtolower($clean), 'modify'),
+            $matched,
+            basename($file) . " carries MODIFY spellings the parity parser did not consume — extend it deliberately"
+        );
+
+        $declaredColumns = array_keys($declared);
+        sort($declaredColumns);
+        $legColumns = array_keys($legs);
+        sort($legColumns);
+        self::assertSame(
+            $declaredColumns,
+            $legColumns,
+            basename($file) . ' revises a different column set than the roster declares — the mirror moved without re-declaring it'
+        );
+
+        foreach ($declared as $column => $definition) {
+            self::assertSame(
+                $definition,
+                $legs[$column],
+                basename($file) . " revises `$column` of $table with a shape other than the rostered one — the mirror moved without re-declaring it"
+            );
+            self::assertArrayHasKey(
+                $column,
+                $parsed['columns'],
+                "late ALTER revises unknown column `$column` of $table — re-anchor the create authority"
+            );
+            $parsed['columns'][$column] = $definition;
+        }
+
+        return $parsed;
     }
 
     /**

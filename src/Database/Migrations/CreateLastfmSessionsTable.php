@@ -51,11 +51,13 @@ use Workerman\MySQL\Connection;
  * shared SSOT's `v1:` sodium envelope (mark + base64 nonce/ciphertext/tag
  * — a captured host-era envelope runs ~130 bytes, over the old 64-char
  * ceiling); the plaintext domain bound stays `LastfmApi::MAX_SESSION_FIELD_BYTES`
- * = 64, which is a shape rule on the KEY, not the column. The server repo's
- * 089 mirror still spells the original VARCHAR(64); its alignment moves in
- * a separate server lane, and until it lands the parity guard
- * (`tests/Unit/LastfmMigrationsParityTest`) pins exactly this one declared
- * lag (its SHAPE_LAG arm — a stale entry fails when the mirror catches up).
+ * = 64, which is a shape rule on the KEY, not the column. The server repo
+ * landed the mirror as forward migration 145 (a guarded MODIFY widening
+ * session_key to VARCHAR(255) — 089's frozen bytes are never edited), so
+ * the parity guard (`tests/Unit/LastfmMigrationsParityTest`) now rosters
+ * exactly that leg's shape (`HOST_LATE_ALTERS`) and no lag is declared:
+ * the guard's own staleness law convicted the leftover SHAPE_LAG entry
+ * when 145 landed, and the entry retired per its documented ritual.
  * This migration stays create-only: the host's table is host-owned and the
  * plugin issues no ALTER against it (finding phlix-lastfm-007).
  *

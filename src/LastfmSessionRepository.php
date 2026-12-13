@@ -48,8 +48,8 @@ use Workerman\MySQL\Connection;
  * cipher-less mode when the key is absent or unusable), and the column
  * has carried envelopes since the owner widened the live host table to
  * VARCHAR(255) (proven 2026-12-12; see the migration docblock — the
- * plugin DDL follows the live shape, with the server repo's 089 mirror
- * lag declared in the parity guard).
+ * plugin DDL follows the live shape, and phlix-server forward migration
+ * 145 mirrors it in the server repo, so the parity guard declares no lag).
  *
  * @package Phlix\Plugins\Scrobbler\Lastfm
  * @since 1.1.0
@@ -193,8 +193,9 @@ class LastfmSessionRepository
      * the original VARCHAR(64) ceiling, so the column carries the owner's
      * live-host widening to VARCHAR(255) (proven 2026-12-12); the plugin
      * create mirrors that shape and still never ALTERs the host-owned
-     * table itself — the mirror alignment of the server repo's 089 file
-     * moves in its own lane (declared lag in the parity guard).
+     * table itself — the server repo landed its mirror alignment as
+     * migration 145 (a guarded MODIFY; 089's bytes stay verbatim history)
+     * and the parity guard retired the declared lag per its own staleness law.
      *
      * Uses the row-alias upsert form (`... AS new`, MySQL 8.0.19+); the
      * `VALUES()` spelling inside `ON DUPLICATE KEY UPDATE` is deprecated
