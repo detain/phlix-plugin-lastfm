@@ -203,6 +203,23 @@ final class LastfmSessionsRealDbTest extends TestCase
             );
         }
 
+        // phlix-lastfm-010: the TTL sweep deletes on updated_at, so BOTH
+        // durable tables must ship a range-accessible index over it —
+        // without one the sweep range-scans the hottest write table on
+        // every pass. Pinned live, not just in the DDL text.
+        foreach ([
+            CreateLastfmPlaybackStateTable::NAME_START => 'idx_lastfm_playback_start_updated_at',
+            CreateLastfmPlaybackStateTable::NAME_CLAIM => CreateLastfmPlaybackStateTable::CLAIM_UPDATED_AT_INDEX,
+        ] as $table => $indexName) {
+            $sweepIndex = self::db()->query("SELECT INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '$table' AND INDEX_NAME = '$indexName'");
+            self::assertIsArray($sweepIndex);
+            self::assertSame(
+                [['INDEX_NAME' => $indexName, 'COLUMN_NAME' => 'updated_at']],
+                $sweepIndex,
+                "$table must carry the named updated_at sweep index on the live server"
+            );
+        }
+
         $engines = self::db()->query('SELECT TABLE_NAME, ENGINE, TABLE_COLLATION FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME');
         self::assertIsArray($engines);
         self::assertSame([
@@ -235,6 +252,54 @@ final class LastfmSessionsRealDbTest extends TestCase
         $row = $repo->findByUserId($uid);
         self::assertIsArray($row, 'seeded row must survive the second ensure');
         self::assertSame($key, $row['session_key']);
+    }
+
+    /**
+     * phlix-lastfm-010, executed live: a legacy box whose claim table
+     * predates the sweep index. The table is lowered to the pre-index
+     * shape (DROP INDEX), the once-per-process latch is reset to what a
+     * fresh worker sees, and one ensure must bring the index back via the
+     * guarded ADD KEY — the STATISTICS probe proves absent, so the ALTER
+     * fires; a re-ensure afterwards is a proven no-op. This is the leg
+     * that makes the sweep's "indexed range delete" docblock true on
+     * every installed box, not only on fresh installs.
+     */
+    public function test_claim_index_parity_leg_repairs_a_legacy_box(): void
+    {
+        $this->ensureSchema();
+        $claim = CreateLastfmPlaybackStateTable::NAME_CLAIM;
+        $index = CreateLastfmPlaybackStateTable::CLAIM_UPDATED_AT_INDEX;
+
+        self::db()->query("ALTER TABLE `$claim` DROP INDEX `$index`");
+        self::assertSame(
+            [],
+            self::db()->query("SELECT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '$claim' AND INDEX_NAME = '$index'"),
+            'the legacy shape must be genuinely index-less before the repair'
+        );
+
+        try {
+            // Fresh worker: both parity latches unset.
+            (new \ReflectionProperty(CreateLastfmPlaybackStateTable::class, 'claimUpdatedAtParityDone'))->setValue(null, false);
+            (new \ReflectionProperty(CreateLastfmSessionsTable::class, 'userIdParityDone'))->setValue(null, false);
+
+            $this->ensureSchema();
+
+            self::assertSame(
+                [['INDEX_NAME' => $index]],
+                self::db()->query("SELECT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '$claim' AND INDEX_NAME = '$index'"),
+                'the parity leg must ADD the named sweep index on the live server'
+            );
+
+            // The repair is once-per-table: with the latch now set, a
+            // re-ensure must leave the schema byte-identical (zero DDL).
+            $before = $this->createTableSnapshots();
+            $this->ensureSchema();
+            self::assertSame($before, $this->createTableSnapshots(), 'the latched re-ensure must issue no further DDL against the repaired table');
+        } finally {
+            // Restore the fresh-install shape for whatever runs next in
+            // the scratch DB (order-independence law).
+            (new \ReflectionProperty(CreateLastfmPlaybackStateTable::class, 'claimUpdatedAtParityDone'))->setValue(null, false);
+        }
     }
 
     /**

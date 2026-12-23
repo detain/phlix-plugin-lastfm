@@ -66,6 +66,26 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
     private const ENVELOPE_PREFIX = 'v1:';
 
     /**
+     * Minimum seconds between TTL sweeps in ONE worker (phlix-lastfm-010).
+     * The sweep's job is to bound the tables between the TTL reads that
+     * already make expired rows invisible; a day of TTL with an hourly
+     * sweep caps garbage at ~25 h of rows while taking the delete pair
+     * off the per-event hot path (it used to run on EVERY
+     * playback.started). Public: the throttle window is part of the
+     * documented law.
+     */
+    public const SWEEP_THROTTLE_SECONDS = 3600.0;
+
+    /**
+     * Monotonic instant ({@see LastfmApi::monotonicSeconds()}) of this
+     * process's last issued sweep, or null before the first. Static: the
+     * throttle is per worker, not per store instance — the estate's
+     * monotonic-clock convention (031) keeps a wall-clock step from
+     * cutting the window short or freezing it.
+     */
+    private static ?float $lastSweepAt = null;
+
+    /**
      * Log seam of {@see self::dueClaims()}'s boundary refusals (see the
      * ctor); every other statement stays silent, as shipped.
      */
@@ -408,11 +428,29 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
 
     /**
      * Opportunistic TTL sweep: discard verdicts and abandoned starts
-     * older than the TTL. Runs on writes only (a cheap indexed range
-     * delete) so the tables bound themselves without a cron.
+     * older than the TTL. Runs on writes only, throttled per worker to
+     * at most one issued sweep per {@see self::SWEEP_THROTTLE_SECONDS}
+     * window (phlix-lastfm-010): the stamp is set before the deletes,
+     * so a sweep that throws is throttled exactly like one that lands —
+     * the sweep is a bounding housekeeping leg, never a correctness
+     * gate (reads already ignore expired rows). A stamp AHEAD of now
+     * (the corrupt-stamp belt LastfmApi::pace() carries) reads as
+     * spent, never as a held window that would wedge the throttle open
+     * for the life of the worker. Both deletes are true
+     * indexed range deletes: the claim table's `idx_claim_updated_at`
+     * (shipped in the CREATE DDL, backfilled on legacy boxes by
+     * CreateLastfmPlaybackStateTable::ensureClaimUpdatedAtParity()) and
+     * the start table's `idx_lastfm_playback_start_updated_at`.
      */
     private function sweepExpired(): void
     {
+        $now = LastfmApi::monotonicSeconds();
+        $last = self::$lastSweepAt;
+        if ($last !== null && $last <= $now && $now - $last < self::SWEEP_THROTTLE_SECONDS) {
+            return;
+        }
+        self::$lastSweepAt = $now;
+
         $cutoff = 'DATE_SUB(NOW(), INTERVAL ' . self::CLAIM_TTL_SECONDS . ' SECOND)';
 
         $this->db->query(

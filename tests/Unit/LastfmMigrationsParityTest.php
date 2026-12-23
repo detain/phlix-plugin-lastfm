@@ -59,13 +59,16 @@ use PHPUnit\Framework\TestCase;
 final class LastfmMigrationsParityTest extends TestCase
 {
     /**
-     * S-lastfm-012: the parity leg carries a once-per-process static
-     * latch, and this guard exercises it through the real runner — each
-     * test must start as a fresh worker does, with the leg unlatched.
+     * S-lastfm-012 / S-lastfm-010: both parity legs carry once-per-process
+     * static latches, and this guard exercises them through the real
+     * runner — each test must start as a fresh worker does, with the legs
+     * unlatched.
      */
     protected function setUp(): void
     {
         (new \ReflectionProperty(CreateLastfmSessionsTable::class, 'userIdParityDone'))
+            ->setValue(null, false);
+        (new \ReflectionProperty(CreateLastfmPlaybackStateTable::class, 'claimUpdatedAtParityDone'))
             ->setValue(null, false);
     }
 
@@ -374,7 +377,10 @@ final class LastfmMigrationsParityTest extends TestCase
                 return [['Tables_in_phlix' => 'lastfm_sessions']];
             }
             if (preg_match('/GET_LOCK/i', $sql)) {
-                return [['GET_LOCK' => 1]]; // the parity lock is free.
+                return [['GET_LOCK' => 1]]; // the parity locks are free.
+            }
+            if (preg_match('/information_schema\.STATISTICS/i', $sql)) {
+                return [['n' => 1]]; // claim index present: this leg pins the user_id ALTER only.
             }
             if (preg_match('/information_schema/i', $sql)) {
                 return [['COLUMN_TYPE' => 'char(36)']];

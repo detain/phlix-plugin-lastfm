@@ -31,9 +31,10 @@ use PHPUnit\Framework\TestCase;
 final class LastfmMigrationRunnerTest extends TestCase
 {
     /**
-     * S-lastfm-012: the parity leg carries a once-per-process static
-     * latch. Every test must see it unset — exactly what a fresh worker
-     * sees — so the leg's queries stay observable per scenario.
+     * S-lastfm-012 / S-lastfm-010: both parity legs carry once-per-process
+     * static latches. Every test must see them unset — exactly what a
+     * fresh worker sees — so the legs' queries stay observable per
+     * scenario.
      */
     protected function setUp(): void
     {
@@ -41,12 +42,14 @@ final class LastfmMigrationRunnerTest extends TestCase
     }
 
     /**
-     * S-lastfm-012 latch seam: settle the parity leg's once-per-process
-     * static back to unset — what a fresh worker process starts with.
+     * S-lastfm-012/010 latch seam: settle both parity legs' once-per-process
+     * statics back to unset — what a fresh worker process starts with.
      */
     private function resetParityLatch(): void
     {
         (new \ReflectionProperty(\Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable::class, 'userIdParityDone'))
+            ->setValue(null, false);
+        (new \ReflectionProperty(\Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmPlaybackStateTable::class, 'claimUpdatedAtParityDone'))
             ->setValue(null, false);
     }
 
@@ -59,7 +62,7 @@ final class LastfmMigrationRunnerTest extends TestCase
         $conn->method('query')->willReturnCallback(function (string $sql) use (&$queries) {
             $queries[] = $sql;
             if (preg_match('/GET_LOCK/i', $sql)) {
-                return [['GET_LOCK' => 1]]; // the parity lock is free: take it.
+                return [['GET_LOCK' => 1]]; // the parity locks are free: take them.
             }
             return [];
         });
@@ -158,6 +161,9 @@ final class LastfmMigrationRunnerTest extends TestCase
             if (preg_match('/GET_LOCK/i', $sql)) {
                 return [['GET_LOCK' => 1]];
             }
+            if (preg_match('/information_schema\.STATISTICS/i', $sql)) {
+                return [['n' => 1]]; // the claim TTL-sweep index is present.
+            }
             if (preg_match('/information_schema/i', $sql)) {
                 return [['COLUMN_TYPE' => 'varchar(36)']];
             }
@@ -167,8 +173,8 @@ final class LastfmMigrationRunnerTest extends TestCase
         (new LastfmMigrationRunner($conn))->run();
 
         self::assertSame([], $this->ddlOf($queries), 'a present table must mean zero CREATE reaches the server');
-        self::assertSame([], $this->alterOf($queries), 'a canonical VARCHAR(36) column must mean zero ALTER');
-        self::assertCount(6, $queries, 'read-only probes only: sessions SHOW, the parity lock take, parity info probe, the parity lock release, and the two playback-state SHOW probes');
+        self::assertSame([], $this->alterOf($queries), 'a canonical VARCHAR(36) column and a present claim index must mean zero ALTER');
+        self::assertCount(9, $queries, 'read-only probes only: sessions SHOW, the sessions parity lock take, parity column probe, the parity lock release, the two playback-state SHOW probes, the claim-index parity lock take, its STATISTICS probe, and its lock release');
     }
 
     /**
@@ -247,6 +253,9 @@ final class LastfmMigrationRunnerTest extends TestCase
             if (preg_match('/GET_LOCK/i', $sql)) {
                 return [['GET_LOCK' => 1]];
             }
+            if (preg_match('/information_schema\.STATISTICS/i', $sql)) {
+                return [['n' => 1]]; // claim index present: only the CHAR(36) column repairs.
+            }
             if (preg_match('/information_schema/i', $sql)) {
                 return [['COLUMN_TYPE' => 'char(36)']];
             }
@@ -284,6 +293,9 @@ final class LastfmMigrationRunnerTest extends TestCase
             if (preg_match('/GET_LOCK/i', $sql)) {
                 return [['GET_LOCK' => 1]];
             }
+            if (preg_match('/information_schema\.STATISTICS/i', $sql)) {
+                return [['n' => 1]]; // claim index present in both runs.
+            }
             if (preg_match('/information_schema/i', $sql)) {
                 return [['COLUMN_TYPE' => $repaired ? 'varchar(36)' : 'char(36)']];
             }
@@ -303,9 +315,9 @@ final class LastfmMigrationRunnerTest extends TestCase
         $alters = $this->alterOf($queries);
         self::assertCount(1, $alters, 'the parity ALTER fires at most once per table');
         self::assertCount(
-            2,
+            4,
             array_filter($queries, static fn (string $sql): bool => (bool) preg_match('/information_schema/i', $sql)),
-            'both runs reached the probe (char(36) then varchar(36)) and exactly one ALTER followed',
+            'both runs reached both probes (sessions char(36) then varchar(36), claim STATISTICS both present) and exactly one ALTER followed',
         );
     }
 
@@ -385,6 +397,9 @@ final class LastfmMigrationRunnerTest extends TestCase
             if (preg_match('/GET_LOCK/i', $sql)) {
                 return [['GET_LOCK' => 1]];
             }
+            if (preg_match('/information_schema\.STATISTICS/i', $sql)) {
+                return [['n' => 1]];
+            }
             if (preg_match('/information_schema/i', $sql)) {
                 return [['COLUMN_TYPE' => 'varchar(36)']];
             }
@@ -394,7 +409,7 @@ final class LastfmMigrationRunnerTest extends TestCase
         (new LastfmMigrationRunner($conn))->run();
 
         self::assertSame([], $this->ddlOf($queries), 'no CREATE when all three tables are proven present');
-        self::assertSame([], $this->alterOf($queries), 'no ALTER when the sessions column already matches');
+        self::assertSame([], $this->alterOf($queries), 'no ALTER when the sessions column and the claim index already match');
     }
 
     /** down() for the playback duo is the uninstall leg: replay-safe drops only. */
@@ -439,6 +454,9 @@ final class LastfmMigrationRunnerTest extends TestCase
             if (preg_match('/GET_LOCK/i', $sql)) {
                 return [['GET_LOCK' => 1]];
             }
+            if (preg_match('/information_schema\.STATISTICS/i', $sql)) {
+                return [['n' => 1]];
+            }
             if (preg_match('/information_schema/i', $sql)) {
                 return [['COLUMN_TYPE' => 'varchar(36)']];
             }
@@ -457,9 +475,9 @@ final class LastfmMigrationRunnerTest extends TestCase
         $runner->run();
 
         self::assertSame(
-            1,
+            2,
             count(array_filter($queries, static fn (string $sql): bool => (bool) preg_match('/GET_LOCK/i', $sql))),
-            'the lock is taken exactly once per process; later ensures short-circuit before it',
+            'both parity locks are taken exactly once per process (sessions + claim index); later ensures short-circuit before them',
         );
         self::assertSame(
             $firstRunParity,
@@ -500,6 +518,9 @@ final class LastfmMigrationRunnerTest extends TestCase
             }
             if (preg_match('/SHOW\s+TABLES/i', $sql)) {
                 return [['Tables_in_phlix' => 'lastfm_sessions']];
+            }
+            if (preg_match('/information_schema\.STATISTICS/i', $sql)) {
+                return [['n' => 1]]; // claim index present: this race is the sessions column's.
             }
             if (preg_match('/information_schema/i', $sql)) {
                 return [['COLUMN_TYPE' => $columnType]];
@@ -561,6 +582,156 @@ final class LastfmMigrationRunnerTest extends TestCase
         self::assertTrue(
             (new \ReflectionProperty(\Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable::class, 'userIdParityDone'))->getValue(null),
             'the completed retry must latch the leg for the rest of the process',
+        );
+    }
+
+    /**
+     * S-lastfm-010: the fresh-install claim DDL must ship the TTL-sweep
+     * range index — the sweep's DELETE targets updated_at, and without
+     * the index it range-scans the hottest write table on every pass.
+     */
+    public function testFreshInstallClaimDdlCarriesTtlSweepIndex(): void
+    {
+        $queries = [];
+        $conn = $this->createMock(\Workerman\MySQL\Connection::class);
+        $this->recorder($conn, $queries);
+
+        (new LastfmMigrationRunner($conn))->run();
+
+        $claim = array_values(array_filter(
+            $this->ddlOf($queries),
+            static fn (string $sql): bool => (bool) preg_match('/CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+`lastfm_scrobble_claim`/i', $sql),
+        ));
+        self::assertCount(1, $claim);
+        self::assertMatchesRegularExpression(
+            '/KEY\s+`idx_claim_updated_at`\s+\(`updated_at`\)/i',
+            $claim[0],
+            'the claim CREATE must declare the named TTL-sweep index',
+        );
+    }
+
+    /**
+     * S-lastfm-010: a legacy box whose claim table predates the index.
+     * The STATISTICS probe positively reports the index absent and the
+     * parity leg issues exactly one ADD KEY — the shape the CREATE now
+     * ships for fresh installs.
+     */
+    public function testClaimIndexParityLegAltersWhenIndexProvenAbsent(): void
+    {
+        $queries = [];
+        $conn = $this->createMock(\Workerman\MySQL\Connection::class);
+        $conn->method('query')->willReturnCallback(function (string $sql) use (&$queries): array {
+            $queries[] = $sql;
+            if (preg_match('/SHOW\s+TABLES/i', $sql)) {
+                return [['Tables_in_phlix' => 'present']];
+            }
+            if (preg_match('/GET_LOCK/i', $sql)) {
+                return [['GET_LOCK' => 1]];
+            }
+            if (preg_match('/information_schema\.STATISTICS/i', $sql)) {
+                return [['n' => 0]]; // legacy box: the index is proven absent.
+            }
+            if (preg_match('/information_schema/i', $sql)) {
+                return [['COLUMN_TYPE' => 'varchar(36)']];
+            }
+
+            return [];
+        });
+
+        (new LastfmMigrationRunner($conn))->run();
+
+        self::assertSame([], $this->ddlOf($queries), 'present tables mean zero CREATE');
+        $alters = $this->alterOf($queries);
+        self::assertCount(1, $alters, 'the proven-absent index gets exactly one parity ALTER');
+        self::assertMatchesRegularExpression(
+            '/ALTER\s+TABLE\s+`lastfm_scrobble_claim`\s+ADD\s+KEY\s+`idx_claim_updated_at`\s+\(`updated_at`\)/i',
+            $alters[0],
+            'the repair must add the named index over updated_at — nothing else',
+        );
+    }
+
+    /**
+     * S-lastfm-010: the claim-index leg is latched once per process like
+     * the sessions leg — after one completed evaluation (here: the probe
+     * positively reports the index present) later ensures short-circuit
+     * at zero parity queries, so a ~14-worker fleet's repeated ensures
+     * never re-probe it inside one worker.
+     */
+    public function testClaimIndexParityLegIsLatchedOncePerProcess(): void
+    {
+        $queries = [];
+        $conn = $this->createMock(\Workerman\MySQL\Connection::class);
+        $conn->method('query')->willReturnCallback(function (string $sql) use (&$queries): array {
+            $queries[] = $sql;
+            if (preg_match('/SHOW\s+TABLES/i', $sql)) {
+                return [['Tables_in_phlix' => 'present']];
+            }
+            if (preg_match('/GET_LOCK/i', $sql)) {
+                return [['GET_LOCK' => 1]];
+            }
+            if (preg_match('/information_schema\.STATISTICS/i', $sql)) {
+                return [['n' => 1]];
+            }
+            if (preg_match('/information_schema/i', $sql)) {
+                return [['COLUMN_TYPE' => 'varchar(36)']];
+            }
+
+            return [];
+        });
+
+        $statisticsOf = static fn (array $log): array => array_values(array_filter(
+            $log,
+            static fn (string $sql): bool => (bool) preg_match('/information_schema\.STATISTICS|ALTER\s+TABLE/i', $sql),
+        ));
+
+        $runner = new LastfmMigrationRunner($conn);
+        $runner->run();
+        $firstRun = $statisticsOf($queries);
+        $runner->run();
+        $runner->run();
+
+        self::assertCount(1, $firstRun, 'the first ensure probes once and issues no ALTER (index present)');
+        self::assertSame(
+            $firstRun,
+            $statisticsOf($queries),
+            'later ensures in the same process must add zero claim-index queries',
+        );
+        self::assertTrue(
+            (new \ReflectionProperty(\Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmPlaybackStateTable::class, 'claimUpdatedAtParityDone'))->getValue(null),
+            'the completed evaluation must latch the leg for the rest of the process',
+        );
+    }
+
+    /**
+     * S-lastfm-010 replay-safety law, stated honestly: unlike the
+     * sessions MODIFY (a no-op DDL when already canonical), a redundant
+     * ADD KEY is MySQL error 1061 — so an UNREADABLE probe shape settles
+     * the leg at zero DDL instead of gambling on a throwing ALTER, and
+     * only a positively-absent probe repairs.
+     */
+    public function testClaimIndexUnreadableProbeSettlesWithoutAlter(): void
+    {
+        $queries = [];
+        $conn = $this->createMock(\Workerman\MySQL\Connection::class);
+        $conn->method('query')->willReturnCallback(function (string $sql) use (&$queries): array {
+            $queries[] = $sql;
+            if (preg_match('/GET_LOCK/i', $sql)) {
+                return [['GET_LOCK' => 1]];
+            }
+
+            return [];
+        });
+
+        (new LastfmMigrationRunner($conn))->run();
+
+        self::assertSame(
+            [],
+            array_values(array_filter($queries, static fn (string $sql): bool => (bool) preg_match('/ALTER\s+TABLE\s+`lastfm_scrobble_claim`/i', $sql))),
+            'an unreadable STATISTICS shape must not fire a potentially-throwing ADD KEY',
+        );
+        self::assertTrue(
+            (new \ReflectionProperty(\Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmPlaybackStateTable::class, 'claimUpdatedAtParityDone'))->getValue(null),
+            'the unreadable shape still settles the leg (the sweep is correct without the index, merely slower)',
         );
     }
 }

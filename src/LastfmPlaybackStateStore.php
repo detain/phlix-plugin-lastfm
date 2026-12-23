@@ -30,8 +30,10 @@ namespace Phlix\Plugins\Scrobbler\Lastfm;
  *    replaced by a durable row).
  *
  * Rows carry a time-to-live instead of needing a sweeper: every read
- * ignores rows older than {@see self::CLAIM_TTL_SECONDS} and every
- * write opportunistically deletes expired rows, so tables stay bounded
+ * ignores rows older than {@see self::CLAIM_TTL_SECONDS} and writes
+ * opportunistically delete expired rows — throttled per worker to at
+ * most one sweep per {@see LastfmMysqlPlaybackStateStore::SWEEP_THROTTLE_SECONDS}
+ * window by the MySQL implementation — so tables stay bounded
  * without a cron. Expired simply means "unknown" again — the scrobbler
  * re-applies its conservative fallback (measure from zero is never
  * assumed; an unknown start that would inflate the verdict is refused).
@@ -49,7 +51,8 @@ interface LastfmPlaybackStateStore
      * Upsert the durable resume offset for a pair and release any prior
      * claim — a new start is authoritative (mirrors the in-process
      * rule that {@see PlaybackStarted} clears the dedupe flag). Also
-     * runs the opportunistic TTL sweep.
+     * attempts the opportunistic TTL sweep (the MySQL store issues it at
+     * most once per worker per throttle window, phlix-lastfm-010).
      */
     public function recordStart(string $sessionId, string $mediaItemId, string $userId, int $startTicks, int $startedAt): void;
 

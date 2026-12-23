@@ -18,11 +18,14 @@ use Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmPlaybackState
  *
  * Issues DDL only when a `SHOW TABLES` pre-check proves the table absent,
  * and the migration itself uses `CREATE TABLE IF NOT EXISTS` as the
- * idempotence backstop, so calling {@see run()} repeatedly is safe. A
- * second, always-on leg — {@see \Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable::ensureUserIdParity()}
- * — reconciles a present 023-era `CHAR(36)` `user_id` column to the
- * canonical `VARCHAR(36)` shape; it is replay-safe by column-type probe,
- * so the ALTER fires at most once per table. The
+ * idempotence backstop, so calling {@see run()} repeatedly is safe. Two
+ * second, always-on legs — {@see \Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable::ensureUserIdParity()}
+ * and {@see \Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmPlaybackStateTable::ensureClaimUpdatedAtParity()}
+ * — reconcile present tables to the canonical shape (a 023-era `CHAR(36)`
+ * `user_id` column to `VARCHAR(36)`; a claim table predating the TTL-sweep
+ * index to the indexed one); each is replay-safe by its own probe, so the
+ * ALTER fires at most once per table. Both ride once-per-process latches
+ * and named GET_LOCKs (S-lastfm-012). The
  * runner is invoked LAZILY — never at boot:
  * {@see \Phlix\Plugins\Scrobbler\Lastfm\LastfmPlugin::onEnable()} does zero
  * I/O, and the migration fires on the FIRST playback event this worker
@@ -54,7 +57,8 @@ final class LastfmMigrationRunner
      * host-mirrored {@see \Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable()}
      * (with its `user_id` parity leg), then the plugin-owned
      * {@see CreateLastfmPlaybackStateTable()} pair that carries the durable
-     * scrobble state (start offsets + submission claims). There is no
+     * scrobble state (start offsets + submission claims) with its claim-index
+     * parity leg (phlix-lastfm-010). There is no
      * registry, ordering, or versioning layer: the legs run in the order
      * written, and a future third migration means extending this method
      * deliberately.
@@ -127,6 +131,12 @@ final class LastfmMigrationRunner
         if (!$this->hasPlaybackState()) {
             (new CreateLastfmPlaybackStateTable())->up($this->db);
         }
+        // The claim table's TTL-sweep index parity leg (phlix-lastfm-010)
+        // runs on every ensure like the sessions leg above: fresh installs
+        // get the index in the CREATE and the probe settles it at zero
+        // DDL; legacy boxes get the one-shot ADD KEY. Latched once per
+        // process, serialized across workers by its named GET_LOCK.
+        (new CreateLastfmPlaybackStateTable())->ensureClaimUpdatedAtParity($this->db);
     }
 
     /**
