@@ -35,8 +35,11 @@ use Workerman\MySQL\Connection;
  *
  * Session keys are stored at rest through {@see LastfmSessionRepository},
  * and the durable retry queue persists the same secret through
- * {@see LastfmMysqlPlaybackStateStore}. When the host process carries the
- * cipher key material ({@see self::CIPHER_KEY_ENV}),
+ * {@see LastfmMysqlPlaybackStateStore}. When the host carries cipher key
+ * material — resolved FILE-FIRST from the host's
+ * `config/scrobblers/trakt.php` with a {@see self::CIPHER_KEY_ENV} fallback
+ * (S-lastfm-016 / finding lastfm-017: the old getenv-only read left
+ * operators who provisioned the file with cipher-less plugin rows) —
  * {@see self::resolveSessions()} rebinds the container-resolved repository
  * and {@see self::resolvePlaybackState()} rebinds the container-resolved
  * store onto the shared SSOT sodium cipher, so new writes land as `v1:`
@@ -45,7 +48,12 @@ use Workerman\MySQL\Connection;
  * repository exactly in its cipher-less compatible mode (byte-identical
  * legacy plaintext-at-rest writes; `v1:` rows refused loudly on read), and
  * the rebind never queries, never throws, and never crashes boot — the WIRE
- * step's zero-I/O law holds on every path.
+ * step's zero-query law holds on every path (the file tier is a local
+ * config include, never DB or network). The cipher-less steady state is
+ * loud, never silent: enable with the durable store active and no cipher
+ * emits exactly one operator warning naming the failed arm (unset / empty /
+ * missing-class; the unusable-value arm is warned once by the shared
+ * {@see \Phlix\Shared\Security\SodiumTokenCipher::fromConfig()} throttle).
  *
  * @package Phlix\Plugins\Scrobbler\Lastfm
  * @since 1.1.0
@@ -56,24 +64,48 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
     public const PLUGIN_NAME = 'lastfm';
 
     /**
-     * Env var carrying the token-encryption key material, mirroring the
-     * server's cipher-delegation idiom exactly (phlix-server
-     * src/Server/Core/Application.php:5805-5806 resolves
-     * `TRAKT_TOKEN_ENCRYPTION_KEY` and TraktOAuthController.php:153-160
-     * builds the shared SSOT SodiumTokenCipher from it). The plugin runs
-     * inside the server host process, so the same env is present at
-     * runtime; the env-only read is the deliberate subset of the server
-     * idiom (the file-config half lives in the host's trakt.php config and
-     * is host-internal — the plugin never parses it). Sharing one key
-     * across the scrobbler token stores is the server's chosen posture; a
-     * LASTFM-specific var would be an owner decision, not a silent drift
-     * made here. Unset/empty (or an unusable value, which shared
-     * fromConfig() maps to null with one operator warning) keeps the
-     * repository in its cipher-less compatible mode — byte-identical
-     * legacy plaintext-at-rest behavior, `v1:` envelope reads refused
-     * loudly by the repository, boot never crashes.
+     * Env var carrying the token-encryption key material — the FALLBACK
+     * tier of the resolution ladder. The primary tier is the host's file
+     * config: {@see self::resolveTokenCipher()} now mirrors the server's
+     * own idiom statement for statement (phlix-server
+     * src/Server/Core/Application.php resolves `token_encryption_key` out
+     * of TraktOperatorConfig::load(config/scrobblers/trakt.php) and falls
+     * back to getenv(); the shipped file seeds the entry from
+     * `TRAKT_TOKEN_ENCRYPTION_KEY` at include time, so the env tier stays
+     * byte-identical for operators who provisioned via the environment,
+     * while operators who hardcoded the file literal — invisible to the
+     * old getenv-only read, finding lastfm-017 — now reach this plugin
+     * too). Decision recorded here per S-lastfm-016; the README leg
+     * folds into S-lastfm-007. Sharing one key across the scrobbler token
+     * stores is the server's chosen posture; a LASTFM-specific var would
+     * be an owner decision, not a silent drift made here. Unset/empty (or
+     * an unusable value, which shared fromConfig() maps to null with one
+     * operator warning on its throttle) keeps the repository in its
+     * cipher-less compatible mode — byte-identical legacy plaintext-at-rest
+     * behavior, `v1:` envelope reads refused loudly by the repository,
+     * boot never crashes — but is no longer SILENT: enable with the
+     * durable store active and no cipher warns once, naming the arm
+     * ({@see self::warnDurableCipherless()}).
      */
     public const CIPHER_KEY_ENV = 'TRAKT_TOKEN_ENCRYPTION_KEY';
+
+    /**
+     * Host file tier of the token key, relative to the host project root —
+     * the same `config/scrobblers/trakt.php` the server's own trakt wiring
+     * includes ({@see self::resolveTokenCipher()}).
+     */
+    private const HOST_CIPHER_CONFIG = 'config/scrobblers/trakt.php';
+
+    /**
+     * How many directories above (and including) this file's directory the
+     * host-root probe walks. Covers the plugins-dir install
+     * (<srv>/var/plugins/<pkg>/src — host root 4 candidates up) and the
+     * vendored install (<srv>/vendor/detain/<pkg>/src — 5 candidates up)
+     * with the shipped trakt plugin's documented dead-path trap in mind:
+     * a fixed dirname() depth bets on one install shape, so this ladder
+     * probes every level instead.
+     */
+    private const HOST_CONFIG_MAX_UPLEVELS = 5;
 
     private ?LastfmScrobbler $scrobbler = null;
     private LoggerInterface $logger;
@@ -89,21 +121,47 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
     private bool $asyncTransportLive = false;
 
     /**
+     * Forces the host config file path for the file tier of
+     * {@see self::resolveTokenCipher()}; null (the production default,
+     * also what PSR-11 autowiring passes) keeps discovery to the upward
+     * walk from this file's directory. Same optional-scalar seam shape
+     * as the trakt plugin's loadConfig($configFile).
+     */
+    private ?string $cipherConfigFile = null;
+
+    /**
+     * Memoized per-enable cipher verdict: the resolved cipher (or null)
+     * plus the arm that produced it. Reset at the top of every
+     * {@see self::onEnable()} so both wire legs and the enable-time posture
+     * warning share exactly one file read and at most one shared
+     * fromConfig() call — the unusable-key warning rides the shared
+     * throttle and must be billed once per enable, never twice.
+     *
+     * @var array{0: ?TokenCipherInterface, 1: string}|null
+     */
+    private ?array $cipherResolution = null;
+
+    /**
      * The constructor MUST stay autowirable — the host loader instantiates the
      * entry class through its PSR-11 container, which cannot build a
      * {@see LastfmConfig} (its `apiKey`/`sharedSecret` are required, un-guessable
      * values). So the config defaults to an empty/disabled one here and the real
      * settings arrive via {@see self::configure()} before `onEnable()`.
      *
-     * @param LastfmConfig|null    $config Optional pre-built config (tests inject one).
-     * @param LoggerInterface|null $logger Optional PSR-3 logger.
+     * @param LastfmConfig|null    $config           Optional pre-built config (tests inject one).
+     * @param LoggerInterface|null $logger           Optional PSR-3 logger.
+     * @param string|null          $cipherConfigFile Optional forced host cipher-config
+     *                                               path (S-lastfm-016 test seam; null
+     *                                               keeps production discovery).
      */
     public function __construct(
         ?LastfmConfig $config = null,
         ?LoggerInterface $logger = null,
+        ?string $cipherConfigFile = null,
     ) {
         $this->config = $config ?? LastfmConfig::fromArray([]);
         $this->logger = $logger ?? new NullLogger();
+        $this->cipherConfigFile = $cipherConfigFile;
     }
 
     /**
@@ -130,10 +188,11 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      *   - {@see LastfmApi} (constructed inline from config + async runner)
      *   - {@see LastfmSessionRepository} (resolved from container — the
      *     container just *constructs* it; no query is issued here. When
-     *     {@see self::CIPHER_KEY_ENV} carries key material the repository
-     *     is re-constructed with the shared SSOT cipher over the host's
-     *     Connection binding — still construct-only, still zero queries;
-     *     see {@see self::resolveSessions()})
+     *     the cipher ladder ({@see self::resolveTokenCipher()}: host file
+     *     tier, else {@see self::CIPHER_KEY_ENV}) yields a usable key the
+     *     repository is re-constructed with the shared SSOT cipher over
+     *     the host's Connection binding — still construct-only, still
+     *     zero queries; see {@see self::resolveSessions()})
      *   - track-resolver callable (a closure over `ItemRepository`; the
      *     `findById` lookup is deferred until an event fires)
      *   - deferred schema-ensure hook (see {@see self::makeSchemaEnsurer()})
@@ -150,6 +209,11 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
             $this->logger->debug('Last.fm plugin not enabled: config incomplete or disabled');
             return;
         }
+
+        // S-lastfm-016: one cipher resolution per enable — the file read
+        // and the shared fromConfig() call are billed once across both wire
+        // legs and the enable-time posture warning below.
+        $this->cipherResolution = null;
 
         $sessions = $this->resolveSessions($container);
         if ($sessions === null) {
@@ -192,13 +256,23 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
         // lazily created lastfm_sessions. Only hosts without a bound
         // Connection (minimal or test containers) fall back to the
         // scrobbler's honest process-local mode.
+        $playbackState = $this->resolvePlaybackState($container);
+
+        // lastfm-017: the durable queue persists the session key, so a
+        // cipher-less enable on a durable host stores it plaintext at
+        // rest. That steady state stays legal but is no longer silent —
+        // exactly one operator warning, naming the failed arm.
+        if ($playbackState !== null) {
+            $this->warnDurableCipherless();
+        }
+
         $this->scrobbler = new LastfmScrobbler(
             $api,
             $sessions,
             $resolveTrack,
             $this->logger,
             $this->makeSchemaEnsurer($container),
-            $this->resolvePlaybackState($container),
+            $playbackState,
             $deferredDispatch,
         );
 
@@ -388,13 +462,15 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
 
     /**
      * Resolve a {@see LastfmSessionRepository} from the container, or
-     * null if the binding is missing. When the host process carries
-     * cipher key material ({@see self::CIPHER_KEY_ENV} -> usable key) the
-     * repository is re-constructed over the host's {@see Connection}
-     * binding with the shared SSOT cipher so session keys are wrapped at
-     * rest; every degradation path keeps the container-resolved,
-     * cipher-less repository (byte-identical legacy behavior). Construct-
-     * only on all paths — the WIRE step's zero-query law holds.
+     * null if the binding is missing. When the host carries cipher key
+     * material (file-first: the host's config/scrobblers/trakt.php, else
+     * {@see self::CIPHER_KEY_ENV} — usable key) the repository is
+     * re-constructed over the host's {@see Connection} binding with the
+     * shared SSOT cipher so session keys are wrapped at rest; every
+     * degradation path keeps the container-resolved, cipher-less
+     * repository (byte-identical legacy behavior). Construct-only on all
+     * paths — the WIRE step's zero-query law holds (the file tier is a
+     * local config include, never DB or network).
      */
     private function resolveSessions(ContainerInterface $container): ?LastfmSessionRepository
     {
@@ -451,28 +527,162 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
     }
 
     /**
-     * Build the shared SSOT cipher from the host env, mirroring the
-     * server's delegation idiom (phlix-server Application.php:5805-5806 +
-     * TraktOAuthController.php:153-160): empty/unset env normalizes to
-     * null at the CALLER, the class_exists guard keeps hosts without the
-     * shared security component cipher-less rather than fatal, and
-     * fromConfig() itself never throws — an unusable key value warns once
-     * through the injected logger and returns null.
+     * Build the shared SSOT cipher from the host's key material —
+     * file-first, env-fallback, mirroring the server's delegation idiom
+     * (phlix-server src/Server/Core/Application.php resolves
+     * `token_encryption_key` out of TraktOperatorConfig::load()
+     * (config/scrobblers/trakt.php) and falls back to getenv(); the
+     * shipped file seeds that entry from TRAKT_TOKEN_ENCRYPTION_KEY at
+     * include time, so env-provisioned installs resolve byte-identically
+     * while file-literal operators — invisible to the old getenv-only
+     * read, finding lastfm-017 — are reached too). S-lastfm-016 recorded
+     * the file-first decision; the README leg folds into S-lastfm-007.
+     * Empty/unset material normalizes to null at the CALLER, the
+     * class_exists guard keeps hosts without the shared security
+     * component cipher-less rather than fatal, and fromConfig() itself
+     * never throws — an unusable key value warns once through the shared
+     * throttle and returns null. Memoized per enable
+     * ({@see self::$cipherResolution}) so both wire legs and the
+     * enable-time posture warning share one resolution.
      */
     private function resolveTokenCipher(): ?TokenCipherInterface
     {
-        $raw = getenv(self::CIPHER_KEY_ENV);
-        $key = is_string($raw) && $raw !== '' ? $raw : null;
+        return $this->cipherResolution()[0];
+    }
+
+    /**
+     * The memoized cipher verdict: the cipher (or null) plus the arm
+     * that produced it, for the log line. Arms:
+     *  - `keyed`          — cipher built from the file tier;
+     *  - `keyed-env`      — cipher built from the env fallback tier;
+     *  - `unset`          — env genuinely unset and no usable file value;
+     *  - `empty`          — env present but empty and no usable file value;
+     *  - `missing-class`  — the shared cipher class is not loadable here;
+     *  - `unusable`       — fromConfig() rejected the configured value
+     *                       (the shared class warned once on its throttle).
+     *
+     * @return array{0: ?TokenCipherInterface, 1: string}
+     */
+    private function cipherResolution(): array
+    {
+        if ($this->cipherResolution !== null) {
+            return $this->cipherResolution;
+        }
+
+        $fileKey = $this->readHostFileKey();
+        $envRaw = getenv(self::CIPHER_KEY_ENV);
+
+        if ($fileKey !== null) {
+            $key = $fileKey;
+            $keyedArm = 'keyed';
+        } elseif (is_string($envRaw) && $envRaw !== '') {
+            $key = $envRaw;
+            $keyedArm = 'keyed-env';
+        } else {
+            $key = null;
+            // No material anywhere: distinguish "operator never set it"
+            // from "operator set it to the empty string" for the log line.
+            $keyedArm = $envRaw === false ? 'unset' : 'empty';
+        }
 
         if ($key === null) {
-            return null;
+            return $this->cipherResolution = [null, $keyedArm];
         }
 
         if (!class_exists(\Phlix\Shared\Security\SodiumTokenCipher::class)) {
+            return $this->cipherResolution = [null, 'missing-class'];
+        }
+
+        $cipher = \Phlix\Shared\Security\SodiumTokenCipher::fromConfig($key, null, $this->logger);
+
+        return $this->cipherResolution = [$cipher, $cipher !== null ? $keyedArm : 'unusable'];
+    }
+
+    /**
+     * Loud, once-per-enable operator notice that the durable retry queue
+     * is live with no cipher, so the session key it persists rests in
+     * plaintext. Legal steady state (the estate accepts plaintext at rest
+     * — INTEG-010), silent-partial-activation is not (finding lastfm-017).
+     * Names the resolution arm ({@see self::cipherResolution()}) so the
+     * operator learns WHICH tier failed. No-op when a cipher resolved or
+     * when no durable store is active (the caller gates on that).
+     */
+    private function warnDurableCipherless(): void
+    {
+        [$cipher, $arm] = $this->cipherResolution();
+        if ($cipher !== null) {
+            return;
+        }
+
+        $armReason = match ($arm) {
+            'empty'         => self::CIPHER_KEY_ENV . ' is set but empty and the host ' . self::HOST_CIPHER_CONFIG . ' tier carries no token_encryption_key',
+            'missing-class' => 'the shared cipher class ' . \Phlix\Shared\Security\SodiumTokenCipher::class . ' is not loadable in this host',
+            'unusable'      => 'the configured key was rejected by the shared cipher (it warned once on its own throttle)',
+            default         => 'no key material: ' . self::CIPHER_KEY_ENV . ' is unset and the host ' . self::HOST_CIPHER_CONFIG . ' tier carries no token_encryption_key',
+        };
+
+        $this->logger->warning(
+            'Last.fm durable playback state is active with NO token cipher — session keys persist PLAINTEXT at rest: '
+            . $armReason
+            . '. Set ' . self::CIPHER_KEY_ENV . ' or the token_encryption_key entry in the host '
+            . self::HOST_CIPHER_CONFIG . ' to envelope them.',
+            ['cipher_arm' => $arm]
+        );
+    }
+
+    /**
+     * Read the `token_encryption_key` entry from the host's
+     * config/scrobblers/trakt.php — the file tier of the ladder. Returns
+     * the non-empty string value or null (absent file, absent/empty
+     * entry, non-array return). The include is a local config read of a
+     * host-owned file — the same trust surface the server's own wiring
+     * includes — never DB or network, and a throw degrades to the env
+     * tier rather than crashing the WIRE step.
+     */
+    private function readHostFileKey(): ?string
+    {
+        $file = $this->cipherConfigFile ?? $this->discoverHostCipherConfig();
+        if ($file === null || !is_file($file)) {
             return null;
         }
 
-        return \Phlix\Shared\Security\SodiumTokenCipher::fromConfig($key, null, $this->logger);
+        try {
+            /** @var mixed $loaded */
+            $loaded = include $file;
+        } catch (\Throwable) {
+            return null;
+        }
+
+        if (!is_array($loaded)) {
+            return null;
+        }
+
+        $raw = $loaded['token_encryption_key'] ?? null;
+
+        return is_string($raw) && $raw !== '' ? $raw : null;
+    }
+
+    /**
+     * Locate the host's trakt operator-config file by walking up from
+     * this file's directory: the plugins-dir install
+     * (<srv>/var/plugins/<pkg>/src) and the vendored install
+     * (<srv>/vendor/detain/<pkg>/src) reach the host root at different
+     * depths, and the shipped trakt plugin's documented fixed-depth
+     * dead-path trap is the reason this probes every level
+     * ({@see self::HOST_CONFIG_MAX_UPLEVELS}) instead of betting on one.
+     * In a bare estate checkout (no host root above) nothing matches and
+     * the tier is simply absent — env-only resolution, as before.
+     */
+    private function discoverHostCipherConfig(): ?string
+    {
+        for ($up = 1; $up <= self::HOST_CONFIG_MAX_UPLEVELS; $up++) {
+            $candidate = dirname(__DIR__, $up) . '/' . self::HOST_CIPHER_CONFIG;
+            if (is_file($candidate)) {
+                return $candidate;
+            }
+        }
+
+        return null;
     }
 
     /**

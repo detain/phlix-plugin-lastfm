@@ -18,6 +18,7 @@ use PHPUnit\Framework\TestCase;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmMysqlPlaybackStateStore;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmPlugin;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmSessionRepository;
+use Phlix\Shared\Security\SodiumTokenCipher;
 use Phlix\Shared\Security\TokenCipherInterface;
 use Psr\Container\ContainerInterface;
 use Psr\Container\NotFoundExceptionInterface;
@@ -34,19 +35,20 @@ use Workerman\MySQL\Connection;
  * the session repository WITH a live cipher, and when it does not, the
  * resolution must stay byte-identically cipher-less.
  *
- * Key material is read from the SAME environment variable the server's own
- * cipher delegation uses (phlix-server 65c17f7e6-era Trakt delegation:
- * `config/scrobblers/trakt.php` line 67 seeds `token_encryption_key` from
- * `TRAKT_TOKEN_ENCRYPTION_KEY`, `src/Server/Core/Application.php` lines
- * 5805-5806 normalise it to `?string`, and `src/Server/Http/Controllers/
- * TraktOAuthController.php` lines 153-160 build the cipher through
- * `SodiumTokenCipher::fromConfig($key, null, $authLogger)` only when that
- * normalised key is non-null AND the shared class exists). The plugin runs
- * inside the server host process, so the same environment is present at its
- * runtime; mirroring the env half of that seam exactly is the deliberate
- * subset — the file-config half is host-internal (the plugin never parses
- * `config/scrobblers/trakt.php`), and an un-wired cipher must degrade to the
- * byte-identical legacy behavior, never to a boot crash.
+ * Key material is resolved by the SAME ladder the server's own cipher
+ * delegation uses (phlix-server 65c17f7e6-era Trakt delegation:
+ * `config/scrobblers/trakt.php` seeds `token_encryption_key` from
+ * `TRAKT_TOKEN_ENCRYPTION_KEY`, `src/Server/Core/Application.php` reads the
+ * file tier FIRST and falls back to the env, and
+ * `src/Server/Http/Controllers/TraktOAuthController.php` builds the cipher
+ * through `SodiumTokenCipher::fromConfig($key, null, $authLogger)` only when
+ * that normalised key is non-null AND the shared class exists). The plugin
+ * runs inside the server host process, so the same env is present at its
+ * runtime; since S-lastfm-016 the plugin reads the file tier too — the old
+ * env-only read was the silent-partial-activation gap finding lastfm-017
+ * named. An un-wired cipher must still degrade to the byte-identical legacy
+ * behavior, never to a boot crash — but no longer to silence: enable with
+ * the durable store active and no cipher warns once, naming the arm.
  *
  * Red-first laws pinned here:
  *  1. KEY PRESENT ⇒ the resolved repository carries a live
@@ -65,6 +67,23 @@ use Workerman\MySQL\Connection;
  *  5. The env var name is the pinned literal 'TRAKT_TOKEN_ENCRYPTION_KEY'
  *     (the server's variable — shared key material, not a private fork).
  *
+ * S-lastfm-016 (finding lastfm-017) adds the file-first + loud legs:
+ *  6. Resolution mirrors the host TraktOperatorConfig idiom FILE-FIRST,
+ *     ENV-FALLBACK: a usable `token_encryption_key` in the host's
+ *     config/scrobblers/trakt.php wires the cipher even with the env
+ *     genuinely unset, the file tier BEATS a configured env value, and an
+ *     empty-entry/dead file path still falls back to the env tier (the
+ *     env-provisioned posture stays byte-identical — the shipped host
+ *     file seeds that entry from the same env var at include time).
+ *  7. Enable with the durable store active and NO cipher emits exactly
+ *     ONE operator warning naming the failed arm (unset / empty /
+ *     unusable / missing-class are distinguished); a keyed enable emits
+ *     none, and a cipher-less enable without a durable store stays quiet.
+ *  8. The cipher verdict is resolved ONCE per enable — both wire legs and
+ *     the posture warning share a single file include and a single
+ *     fromConfig() billing (the shared unusable-key throttle must fire at
+ *     most once per enable, never twice).
+ *
  * @package Phlix\Tests\Unit\Plugins\Scrobbler\Lastfm
  */
 #[CoversClass(LastfmPlugin::class)]
@@ -77,14 +96,28 @@ final class LastfmPluginCipherWiringTest extends TestCase
      */
     private string|false|null $savedKeyEnv = null;
 
+    /**
+     * @var list<string> Temp cipher-config files created by the current test.
+     */
+    private array $tempConfigFiles = [];
+
     protected function setUp(): void
     {
         parent::setUp();
         $this->savedKeyEnv = getenv(LastfmPlugin::CIPHER_KEY_ENV);
+        $this->tempConfigFiles = [];
+        unset($GLOBALS['__phlixLfmCipherIncludes']);
     }
 
     protected function tearDown(): void
     {
+        foreach ($this->tempConfigFiles as $file) {
+            if (is_file($file)) {
+                @unlink($file);
+            }
+        }
+        $this->tempConfigFiles = [];
+        unset($GLOBALS['__phlixLfmCipherIncludes']);
         if ($this->savedKeyEnv === false) {
             putenv(LastfmPlugin::CIPHER_KEY_ENV);
         } elseif ($this->savedKeyEnv === null) {
@@ -372,6 +405,412 @@ final class LastfmPluginCipherWiringTest extends TestCase
         $method = new ReflectionMethod(LastfmPlugin::class, 'resolvePlaybackState');
 
         return $method->invoke($plugin, $container);
+    }
+
+    // ------------------------------------------------------------------
+    // S-lastfm-016 (finding lastfm-017): file-first resolution + loud enable
+    // ------------------------------------------------------------------
+
+    /**
+     * Law 6a: a usable token_encryption_key in the host's
+     * config/scrobblers/trakt.php wires the cipher even when the env is
+     * genuinely unset — the exact operator the old getenv-only read left
+     * storing plaintext rows.
+     */
+    public function testFileTierWiresTheCipherWithTheEnvGenuinelyUnset(): void
+    {
+        putenv(LastfmPlugin::CIPHER_KEY_ENV); // guarantee genuinely-unset
+
+        $file = $this->writeCipherConfig(str_repeat('1', 64));
+
+        $connection = $this->createMock(Connection::class);
+        $legacy = new LastfmSessionRepository($connection);
+        $container = new CipherWiringContainer([
+            LastfmSessionRepository::class => $legacy,
+            Connection::class => $connection,
+        ]);
+        $logger = new CipherWiringRecorderLogger();
+
+        $resolved = $this->resolveSessionsWithConfigFile($container, $logger, $file);
+
+        self::assertInstanceOf(LastfmSessionRepository::class, $resolved);
+        self::assertNotSame($legacy, $resolved, 'a file-provisioned key must rewire the sessions leg — the getenv-only read that missed it is finding lastfm-017');
+
+        $cipher = (new ReflectionProperty(LastfmSessionRepository::class, 'cipher'))->getValue($resolved);
+        self::assertInstanceOf(TokenCipherInterface::class, $cipher, 'the file tier must build the shared cipher');
+        self::assertSame('file-tier-probe', $cipher->decrypt($cipher->encrypt('file-tier-probe')));
+    }
+
+    /**
+     * Law 6b: precedence — the file tier BEATS a configured env value,
+     * mirroring the host ladder (Application.php reads the file config
+     * first, getenv is the ?? fallback). Proven cryptographically: an
+     * envelope from the wired cipher must open under the FILE key, and a
+     * cipher built from the env key could not open it.
+     */
+    public function testFileTierBeatsAConfiguredEnvValue(): void
+    {
+        $fileKey = str_repeat('1', 64);
+        $envKey = base64_encode(str_repeat("\x02", 32));
+        putenv(LastfmPlugin::CIPHER_KEY_ENV . '=' . $envKey);
+
+        $file = $this->writeCipherConfig($fileKey);
+
+        $connection = $this->createMock(Connection::class);
+        $legacy = new LastfmSessionRepository($connection);
+        $container = new CipherWiringContainer([
+            LastfmSessionRepository::class => $legacy,
+            Connection::class => $connection,
+        ]);
+        $logger = new CipherWiringRecorderLogger();
+
+        $resolved = $this->resolveSessionsWithConfigFile($container, $logger, $file);
+
+        $cipher = (new ReflectionProperty(LastfmSessionRepository::class, 'cipher'))->getValue($resolved);
+        self::assertInstanceOf(TokenCipherInterface::class, $cipher);
+
+        $fileCipher = SodiumTokenCipher::fromConfig($fileKey);
+        self::assertNotNull($fileCipher);
+        self::assertSame(
+            'precedence-probe',
+            $fileCipher->decrypt($cipher->encrypt('precedence-probe')),
+            'the ladder must resolve the FILE key when both tiers carry material — env is the fallback, not the winner'
+        );
+    }
+
+    /**
+     * Law 6c: an empty file entry is "no usable file material", so the
+     * env tier still resolves — the shipped host file seeds the entry
+     * from the same env var (empty when unset), and env-provisioned
+     * installs must keep working exactly as before.
+     */
+    public function testEmptyFileEntryFallsBackToTheEnvTier(): void
+    {
+        $envKey = str_repeat('3', 64);
+        putenv(LastfmPlugin::CIPHER_KEY_ENV . '=' . $envKey);
+
+        $file = $this->writeCipherConfig('');
+
+        $connection = $this->createMock(Connection::class);
+        $legacy = new LastfmSessionRepository($connection);
+        $container = new CipherWiringContainer([
+            LastfmSessionRepository::class => $legacy,
+            Connection::class => $connection,
+        ]);
+        $logger = new CipherWiringRecorderLogger();
+
+        $resolved = $this->resolveSessionsWithConfigFile($container, $logger, $file);
+
+        $cipher = (new ReflectionProperty(LastfmSessionRepository::class, 'cipher'))->getValue($resolved);
+        self::assertInstanceOf(TokenCipherInterface::class, $cipher, 'an empty file entry must fall through to the env tier');
+
+        $envCipher = SodiumTokenCipher::fromConfig($envKey);
+        self::assertNotNull($envCipher);
+        self::assertSame('env-fallback-probe', $envCipher->decrypt($cipher->encrypt('env-fallback-probe')));
+    }
+
+    /**
+     * Law 6d: a dead file path (bare estate checkout — no host root
+     * above) falls back to the env tier, byte-identical to the pre-016
+     * env-only posture.
+     */
+    public function testMissingFileFallsBackToTheEnvTier(): void
+    {
+        $envKey = str_repeat('4', 64);
+        putenv(LastfmPlugin::CIPHER_KEY_ENV . '=' . $envKey);
+
+        $connection = $this->createMock(Connection::class);
+        $legacy = new LastfmSessionRepository($connection);
+        $container = new CipherWiringContainer([
+            LastfmSessionRepository::class => $legacy,
+            Connection::class => $connection,
+        ]);
+        $logger = new CipherWiringRecorderLogger();
+
+        $resolved = $this->resolveSessionsWithConfigFile($container, $logger, $this->missingConfigPath());
+
+        $cipher = (new ReflectionProperty(LastfmSessionRepository::class, 'cipher'))->getValue($resolved);
+        self::assertInstanceOf(TokenCipherInterface::class, $cipher, 'a host with no readable config file must keep resolving from the env exactly as before');
+
+        $envCipher = SodiumTokenCipher::fromConfig($envKey);
+        self::assertNotNull($envCipher);
+        self::assertSame('dead-path-probe', $envCipher->decrypt($cipher->encrypt('dead-path-probe')));
+    }
+
+    /**
+     * Law 6e: a non-empty but unusable file value is that tier's answer —
+     * it fails closed to the legacy instance (shared fromConfig rejects
+     * it on its own throttle) rather than quietly trying further tiers
+     * with a value the operator explicitly configured.
+     */
+    public function testUnusableFileValueFailsClosedWithoutRewiring(): void
+    {
+        putenv(LastfmPlugin::CIPHER_KEY_ENV);
+
+        $file = $this->writeCipherConfig('garbage-not-a-32-byte-key');
+
+        $connection = $this->createMock(Connection::class);
+        $legacy = new LastfmSessionRepository($connection);
+        $container = new CipherWiringContainer([
+            LastfmSessionRepository::class => $legacy,
+            Connection::class => $connection,
+        ]);
+        $logger = new CipherWiringRecorderLogger();
+
+        $resolved = $this->resolveSessionsWithConfigFile($container, $logger, $file);
+
+        self::assertSame($legacy, $resolved, 'an unusable configured value must not rewire anything — cipher-less legacy is the fail-closed road');
+        self::assertNotContains(Connection::class, $container->requested, 'with no openable cipher there is nothing to rebind — the Connection probe must not fire');
+    }
+
+    /**
+     * Law 7a: enable with the durable store active and NO cipher emits
+     * exactly ONE operator warning naming the unset arm — lastfm-017's
+     * silent-partial-activation gap, closed. The enable itself still
+     * succeeds (fail-closed posture unchanged).
+     */
+    public function testDurableEnableWithoutCipherWarnsOnceNamingTheUnsetArm(): void
+    {
+        putenv(LastfmPlugin::CIPHER_KEY_ENV); // guarantee genuinely-unset
+
+        [$plugin, $logger] = $this->enableDurableHost($this->missingConfigPath());
+
+        $warnings = $this->durableCipherlessWarnings($logger);
+        self::assertCount(1, $warnings, 'the plaintext-at-rest steady state must be loud exactly once per enable, never silent and never a flood');
+        self::assertSame('warning', $warnings[0]['level']);
+        self::assertStringContainsString('PLAINTEXT', $warnings[0]['message']);
+        self::assertStringContainsString('is unset', $warnings[0]['message']);
+        self::assertStringContainsString('config/scrobblers/trakt.php', $warnings[0]['message'], 'the line must name BOTH provisioning tiers the operator can act on');
+        self::assertSame('unset', $warnings[0]['context']['cipher_arm'] ?? null);
+        self::assertNotEmpty($plugin->subscribedEvents(), 'the warning is posture, not refusal — enable still wires the scrobbler');
+    }
+
+    /**
+     * Law 7b: the empty arm is distinguished from unset — env present but
+     * empty names itself in the log line.
+     */
+    public function testDurableEnableWithEmptyEnvWarnsNamingTheEmptyArm(): void
+    {
+        putenv(LastfmPlugin::CIPHER_KEY_ENV . '=');
+
+        [, $logger] = $this->enableDurableHost($this->missingConfigPath());
+
+        $warnings = $this->durableCipherlessWarnings($logger);
+        self::assertCount(1, $warnings);
+        self::assertStringContainsString('set but empty', $warnings[0]['message']);
+        self::assertSame('empty', $warnings[0]['context']['cipher_arm'] ?? null);
+    }
+
+    /**
+     * Law 7c: the unusable arm is distinguished too — a configured value
+     * the shared cipher rejects names the rejection (and the shared
+     * throttle's own once-per-channel warning, not a per-leg duplicate).
+     */
+    public function testDurableEnableWithUnusableKeyWarnsNamingTheUnusableArm(): void
+    {
+        putenv(LastfmPlugin::CIPHER_KEY_ENV . '=not-a-32-byte-key');
+
+        [, $logger] = $this->enableDurableHost($this->missingConfigPath());
+
+        $warnings = $this->durableCipherlessWarnings($logger);
+        self::assertCount(1, $warnings, 'both wire legs plus the posture check share ONE resolution — the plugin-side line fires once per enable');
+        self::assertStringContainsString('rejected by the shared cipher', $warnings[0]['message']);
+        self::assertSame('unusable', $warnings[0]['context']['cipher_arm'] ?? null);
+    }
+
+    /**
+     * Law 7d: a keyed durable enable stays quiet — the warning is the
+     * cipher-less posture's voice, not every enable's.
+     */
+    public function testKeyedDurableEnableEmitsNoCipherlessWarning(): void
+    {
+        putenv(LastfmPlugin::CIPHER_KEY_ENV . '=' . str_repeat('1', 64));
+
+        [$plugin, $logger] = $this->enableDurableHost($this->missingConfigPath());
+
+        self::assertSame([], $this->durableCipherlessWarnings($logger));
+        self::assertNotEmpty($plugin->subscribedEvents());
+    }
+
+    /**
+     * Law 7e: a cipher-less enable WITHOUT the durable store (process-
+     * local mode — the store lookup failed) warns nothing: the finding
+     * is specifically the durable plaintext-at-rest posture, and the
+     * minimal-container path keeps its existing debug-only shape.
+     */
+    public function testCipherlessEnableWithoutDurableStoreStaysQuiet(): void
+    {
+        putenv(LastfmPlugin::CIPHER_KEY_ENV); // guarantee genuinely-unset
+
+        $connection = $this->createMock(Connection::class);
+        $container = new CipherWiringContainer([
+            LastfmSessionRepository::class => new LastfmSessionRepository($connection),
+            // Deliberately NO store binding.
+        ]);
+        $logger = new CipherWiringRecorderLogger();
+        $plugin = new LastfmPlugin(null, $logger, $this->missingConfigPath());
+        $plugin->configure(['enabled' => true, 'api_key' => 'API_KEY', 'shared_secret' => 'SECRET']);
+
+        $plugin->onEnable($container);
+
+        $warnings = array_values(array_filter($logger->records, static fn (array $r): bool => $r['level'] === 'warning'));
+        self::assertSame([], $warnings, 'no durable queue, no durable-plaintext warning — the process-local degrade keeps its debug-only breadcrumb');
+    }
+
+    /**
+     * Law 8: the cipher verdict is resolved ONCE per enable — a counting
+     * config file proves both wire legs and the posture check share a
+     * single include (and therefore a single fromConfig() billing, so
+     * the shared unusable-key throttle can never fire twice per enable).
+     */
+    public function testCipherResolutionIsBilledOncePerEnable(): void
+    {
+        putenv(LastfmPlugin::CIPHER_KEY_ENV); // guarantee genuinely-unset
+
+        $file = $this->writeCountingCipherConfig(str_repeat('1', 64));
+
+        [$plugin, $logger] = $this->enableDurableHost($file);
+
+        self::assertSame(
+            1,
+            $GLOBALS['__phlixLfmCipherIncludes'] ?? null,
+            'sessions leg + store leg + posture check must share ONE memoized file resolution per enable'
+        );
+        self::assertSame([], $this->durableCipherlessWarnings($logger), 'the file-keyed enable must not warn about plaintext');
+        self::assertNotEmpty($plugin->subscribedEvents());
+    }
+
+    /**
+     * Law 7f: every cipher-less arm carries its own wording in the
+     * operator line (acceptance: unset/empty/missing-class arms
+     * distinguished). Arms are seeded through the memo seam so the
+     * missing-class wording — unconstructible in a venue where the
+     * shared class loads — is pinned too.
+     *
+     * @return array<string, array{0: string, 1: string}>
+     */
+    #[DataProvider('cipherlessArmWordings')]
+    public function testEachCipherlessArmIsNamedInItsOperatorWarning(string $arm, string $needle): void
+    {
+        $logger = new CipherWiringRecorderLogger();
+        $plugin = new LastfmPlugin(null, $logger);
+        (new ReflectionProperty(LastfmPlugin::class, 'cipherResolution'))->setValue($plugin, [null, $arm]);
+
+        (new ReflectionMethod(LastfmPlugin::class, 'warnDurableCipherless'))->invoke($plugin);
+
+        self::assertCount(1, $logger->records);
+        self::assertSame('warning', $logger->records[0]['level']);
+        self::assertStringContainsString($needle, $logger->records[0]['message'], "arm '$arm' must name itself in the log line");
+        self::assertSame($arm, $logger->records[0]['context']['cipher_arm'] ?? null);
+    }
+
+    /**
+     * @return array<string, array{0: string, 1: string}>
+     */
+    public static function cipherlessArmWordings(): array
+    {
+        return [
+            'unset' => ['unset', 'is unset'],
+            'empty' => ['empty', 'set but empty'],
+            'missing-class' => ['missing-class', 'not loadable'],
+            'unusable' => ['unusable', 'rejected by the shared cipher'],
+        ];
+    }
+
+    /**
+     * Drive the private sessions resolver with a forced file tier.
+     */
+    private function resolveSessionsWithConfigFile(ContainerInterface $container, CipherWiringRecorderLogger $logger, ?string $configFile): mixed
+    {
+        $plugin = new LastfmPlugin(null, $logger, $configFile);
+        $method = new ReflectionMethod(LastfmPlugin::class, 'resolveSessions');
+
+        return $method->invoke($plugin, $container);
+    }
+
+    /**
+     * Full onEnable against a host that binds BOTH durable legs (session
+     * repository + MySQL playback-state store + Connection) — the
+     * durable-active posture the lastfm-017 warning gates on.
+     *
+     * @return array{0: LastfmPlugin, 1: CipherWiringRecorderLogger}
+     */
+    private function enableDurableHost(?string $configFile): array
+    {
+        $connection = $this->createMock(Connection::class);
+        $container = new CipherWiringContainer([
+            LastfmSessionRepository::class => new LastfmSessionRepository($connection),
+            LastfmMysqlPlaybackStateStore::class => new LastfmMysqlPlaybackStateStore($connection),
+            Connection::class => $connection,
+        ]);
+        $logger = new CipherWiringRecorderLogger();
+        $plugin = new LastfmPlugin(null, $logger, $configFile);
+        $plugin->configure(['enabled' => true, 'api_key' => 'API_KEY', 'shared_secret' => 'SECRET']);
+
+        $plugin->onEnable($container);
+
+        return [$plugin, $logger];
+    }
+
+    /**
+     * The plugin-side durable-plaintext warning lines only — the shared
+     * cipher's own throttle lines are another channel's and must not
+     * skew the exactly-one count.
+     *
+     * @return list<array{level: mixed, message: string, context: array<string, mixed>}>
+     */
+    private function durableCipherlessWarnings(CipherWiringRecorderLogger $logger): array
+    {
+        return array_values(array_filter(
+            $logger->records,
+            static fn (array $r): bool => $r['level'] === 'warning'
+                && str_contains($r['message'], 'durable playback state is active with NO token cipher'),
+        ));
+    }
+
+    /**
+     * Write a temp host-style cipher config carrying $key as its
+     * token_encryption_key entry (empty string = the shipped file's
+     * "env unset" value).
+     */
+    private function writeCipherConfig(string $key): string
+    {
+        $path = tempnam(sys_get_temp_dir(), 'phlix-lfm-cipher-');
+        self::assertIsString($path);
+        self::assertNotFalse(file_put_contents(
+            $path,
+            '<?php return [\'token_encryption_key\' => ' . var_export($key, true) . '];',
+        ));
+        $this->tempConfigFiles[] = $path;
+
+        return $path;
+    }
+
+    /**
+     * Like {@see self::writeCipherConfig()} but counts includes, proving
+     * the per-enable memoization (law 8).
+     */
+    private function writeCountingCipherConfig(string $key): string
+    {
+        $path = tempnam(sys_get_temp_dir(), 'phlix-lfm-cipher-');
+        self::assertIsString($path);
+        self::assertNotFalse(file_put_contents(
+            $path,
+            '<?php $GLOBALS[\'__phlixLfmCipherIncludes\'] = ($GLOBALS[\'__phlixLfmCipherIncludes\'] ?? 0) + 1;'
+                . ' return [\'token_encryption_key\' => ' . var_export($key, true) . '];',
+        ));
+        $this->tempConfigFiles[] = $path;
+
+        return $path;
+    }
+
+    /**
+     * A path guaranteed not to exist — forces the "no file tier" arm
+     * deterministically instead of betting on the checkout's ancestors.
+     */
+    private function missingConfigPath(): string
+    {
+        return sys_get_temp_dir() . '/phlix-lfm-cipher-missing-' . bin2hex(random_bytes(6)) . '.php';
     }
 }
 
