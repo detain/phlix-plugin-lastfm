@@ -444,6 +444,28 @@ final class LastfmApiHttpTest extends TestCase
     }
 
     /**
+     * S-lastfm-024 (phlix-lastfm-038): a non-positive `Retry-After` names no
+     * usable wait and must parse to null, never to `0`. A literal zero rode
+     * downstream as a real hint and, jitter-multiplied, collapsed to an
+     * immediate replay — bypassing the 60s backoff floor. Null is the shape
+     * the consumer's floor keys on.
+     */
+    public function testNonPositiveRetryAfterParsesToNull(): void
+    {
+        foreach (['0', '-5', 0, -5, '0.0', '-0.4'] as $hint) {
+            $http = static fn (): array => [
+                'status' => 429,
+                'body' => '',
+                'headers' => ['Retry-After' => $hint],
+            ];
+            $api = new LastfmApi('K', 'S', null, $http, 0.0);
+            $outcome = $api->scrobble('SK', 'T', 'A', null, 123);
+            $this->assertTrue($outcome->transient, "hint {$hint}: a 429 stays transient");
+            $this->assertNull($outcome->retryAfterSeconds, "non-positive hint {$hint} must not ride as a value");
+        }
+    }
+
+    /**
      * M-05 pacing: the API self-paces per instance on the monotonic clock
      * (031). Deterministic form (S-lastfm-24): nothing here measures elapsed
      * wall time. The paced pair is judged by the gate's own decision — for

@@ -77,6 +77,38 @@ final class LastfmApiTest extends TestCase
         $this->assertNull($api->getSession('BAD_TOKEN'));
     }
 
+    /**
+     * S-lastfm-024 (phlix-lastfm-030): the session payload is trusted only
+     * inside the 2xx window — a non-2xx answer smuggling a full, valid-shape
+     * session key is a forged verdict from a repointed endpoint, never a
+     * token exchange. Same trust law as updateNowPlaying()/scrobble().
+     */
+    public function testGetSessionRejectsSessionPayloadOnNonSuccessStatus(): void
+    {
+        $sessionBody = (string) json_encode([
+            'session' => ['key' => 'SESSION_KEY', 'name' => 'rj'],
+        ]);
+        foreach ([301, 307, 400, 403, 429, 500] as $status) {
+            $api = $this->apiWith($status, $sessionBody);
+            $this->assertNull($api->getSession('TOKEN'), "forged session smuggled on status {$status}");
+        }
+    }
+
+    /**
+     * The error envelope is the wire's own per-session-key failure flag and
+     * convicts even on a 200 that also carries a session object — a
+     * revoked-token answer must not hydrate a session.
+     */
+    public function testGetSessionRejectsErrorEnvelopeAlongsideSession(): void
+    {
+        $api = $this->apiWith(200, json_encode([
+            'error' => 17,
+            'message' => 'Session failed',
+            'session' => ['key' => 'SESSION_KEY', 'name' => 'rj'],
+        ]));
+        $this->assertNull($api->getSession('TOKEN'));
+    }
+
     public function testGetSessionReturnsNullOnUnparseableBody(): void
     {
         $api = $this->apiWith(200, 'not-json');

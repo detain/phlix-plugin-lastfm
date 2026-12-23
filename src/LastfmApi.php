@@ -184,13 +184,19 @@ class LastfmApi
      * the wire protocol the host mirrors (pinned by unit tests). Deleting
      * and reading session rows are the plugin-side live operations.
      *
-     * @param string $token Request token obtained by redirecting the user
-     *                      through `https://www.last.fm/api/auth/?api_key=...&token=...`.
+     * @param string $token Request token delivered on the callback redirect:
+     *                      the user authorizes at
+     *                      `https://www.last.fm/api/auth/?api_key=...&cb=<callback>`
+     *                      and Last.fm appends `&token=...` when bouncing the
+     *                      browser back to the callback — the authorize link
+     *                      itself never carries a token (phlix-lastfm-030;
+     *                      the README's Connect flow states the real shape).
      *
      * @return array{session_key: string, username: string}|null
      *         Hydrated (trimmed, length/control-char checked) session payload,
-     *         or null when Last.fm rejected the token or the response fields
-     *         fail the inbound boundary parse.
+     *         or null when the HTTP status is not 2xx, Last.fm rejected the
+     *         token (error envelope), or the response fields fail the inbound
+     *         boundary parse.
      */
     public function getSession(string $token): ?array
     {
@@ -202,12 +208,19 @@ class LastfmApi
         $params['api_sig'] = $this->signParams($params);
         $params['format']  = 'json';
 
-        $response = $this->call($params);
-        if ($response === null) {
+        // S-lastfm-024 (phlix-lastfm-030): the session payload is trusted
+        // only inside the 2xx window — a 4xx/5xx (or redirect) answer
+        // carrying a full `session` key is a forged verdict from a repointed
+        // endpoint, not a token exchange. An error envelope is the wire's own
+        // per-session failure flag and convicts even on a 200, same trust
+        // law as updateNowPlaying() and scrobble().
+        $response = $this->dispatch($params);
+        $decoded = $response['decoded'];
+        if (!self::isSuccessStatus($response['status']) || $decoded === null || isset($decoded['error'])) {
             return null;
         }
 
-        $session = $response['session'] ?? null;
+        $session = $decoded['session'] ?? null;
         if (!is_array($session)) {
             return null;
         }
@@ -443,22 +456,6 @@ class LastfmApi
     }
 
     /**
-     * Execute one Last.fm API call via POST and decode the JSON body.
-     *
-     * Thin seam over {@see self::dispatch()} for callers that only need the
-     * decoded body (token exchange); the scrobble paths use dispatch()
-     * directly to keep the transient/terminal classification honest.
-     *
-     * @param array<string, string> $params Final parameter set including `api_sig` + `format=json`.
-     *
-     * @return array<string, mixed>|null Decoded body, or null on failure.
-     */
-    private function call(array $params): ?array
-    {
-        return $this->dispatch($params)['decoded'];
-    }
-
-    /**
      * One signed API dispatch: pacing, transport, status handling, decode.
      *
      * The old shape returned bare `?array`, which threw away the HTTP
@@ -688,6 +685,13 @@ class LastfmApi
      * {@see self::MAX_RETRY_AFTER_SECONDS} is enforced where it becomes a
      * wait.
      *
+     * A non-positive hint (S-lastfm-024 / phlix-lastfm-038) reports null,
+     * not `0`: a literal zero used to ride downstream as a real value and,
+     * multiplied by the backoff jitter, collapsed to an immediate replay —
+     * bypassing the 60s floor that exists precisely so a courtesy-polite
+     * API is not hammered during a transient outage. Null means "the server
+     * named no usable wait", which is what the consumer's floor keys on.
+     *
      * @param array<array-key, mixed> $headers
      */
     private static function retryAfterSeconds(array $headers): ?int
@@ -699,7 +703,11 @@ class LastfmApi
             if (is_array($value)) {
                 $value = reset($value);
             }
-            return is_numeric($value) ? max(0, (int) $value) : null;
+            if (!is_numeric($value)) {
+                return null;
+            }
+            $seconds = (int) $value;
+            return $seconds > 0 ? $seconds : null;
         }
         return null;
     }
