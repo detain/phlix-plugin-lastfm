@@ -26,25 +26,38 @@ It subscribes to `phlix.playback.started` and `phlix.playback.stopped`.
 
 ## Requirements
 
-`phlix_min_server_version: 1.2.0` names a real binding capability. This plugin
-receives its persisted settings — including the `api_key` / `shared_secret`
-pair — exclusively through the host's `ConfigurableInterface::configure(array
-$settings)` call on enable: the interface was introduced in phlix-shared #31
-(shipped first in v0.18.0), and settings-on-enable delivery is the host's
-**1.2.0** release (phlix-server #522). That call is the only channel by which
-dialog values reach `LastfmConfig`, so a host that never makes it cannot run
-this plugin at all; the scrobbler additionally consumes the playback-events
-envelope (`phlix.playback.started` / `phlix.playback.stopped`) as contracted in
-that same host era. The host enforces the floor at install time — the plugin
-loader's `satisfiesServerVersion()` check compares this pin against the
-server's `Phlix\Common\Version::STRING` — which is why the pin stays at the
-honest 1.2.0 capability anchor rather than the current host version.
+Requires a Phlix server at version **1.2.4** or newer. The floor is set by the
+newest of the host-side capabilities this manifest shape depends on:
 
-One nuance, stated for honesty: the `link` / `link_text` field-help keys this
-manifest carries on its credential fields were only accepted by the host's
-manifest validator in the **1.2.1** era (phlix-server #523 — before that, a
-link-carrying manifest failed install as invalid). The capability floor is
-1.2.0; the practical install floor for *this* manifest shape is a 1.2.1+ host.
+- **Settings delivery** — this plugin receives its persisted settings,
+  including the `api_key` / `shared_secret` pair, exclusively through the
+  host's `ConfigurableInterface::configure(array $settings)` call on enable:
+  the interface was introduced in phlix-shared #31 (shipped first in v0.18.0)
+  and settings-on-enable delivery is the host's 1.2.0 release (phlix-server
+  #522). That call is the only channel by which dialog values reach
+  `LastfmConfig`, and the scrobbler consumes the playback-events envelope
+  (`phlix.playback.started` / `phlix.playback.stopped`) as contracted in that
+  same host era.
+- **`link` / `link_text` field-help keys** — accepted by the host's manifest
+  validator from the phlix-shared v0.19.0 line (server tags 1.2.1+,
+  phlix-server #523); before that a link-carrying manifest failed install as
+  invalid.
+- **`tier` classification** — every setting in this manifest carries a
+  `tier` key, which the host's closed (`additionalProperties: false`)
+  manifest schema first admits in phlix-shared **v0.43.0** (measured against
+  the shared schema on disk 2026-12-23). No *released* server bundles that
+  schema line: the newest release, v1.2.3, pins phlix-shared 0.20.0, whose
+  settings schema rejects `tier` outright — so the old `1.2.0` pin was
+  uninstallable on every released host, not merely understated.
+
+1.2.4 is the lowest server version that can carry all three; it matches the
+sibling trakt plugin's floor, raised for the same schema surface. The host
+enforces the floor at install time — the plugin loader's
+`satisfiesServerVersion()` check compares this pin against the server's
+`Phlix\Common\Version::STRING` — and releases currently report `1.2.3`, so
+installs of this manifest are refused on every tagged host until a >= 1.2.4
+server ships. That is the honest state of this dependency set, not a bug in
+the version check.
 
 ## Install
 
