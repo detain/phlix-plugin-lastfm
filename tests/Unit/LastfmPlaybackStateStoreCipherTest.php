@@ -21,6 +21,8 @@ use Phlix\Plugins\Scrobbler\Lastfm\LastfmApi;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmMysqlPlaybackStateStore;
 use Phlix\Shared\Security\SodiumTokenCipher;
 use Phlix\Shared\Security\TokenCipherInterface;
+use Psr\Log\LoggerInterface;
+use Psr\Log\NullLogger;
 use ReflectionNamedType;
 use ReflectionParameter;
 use ReflectionProperty;
@@ -316,5 +318,241 @@ final class LastfmPlaybackStateStoreCipherTest extends TestCase
 
         $cipherProperty = new ReflectionProperty(LastfmMysqlPlaybackStateStore::class, 'cipher');
         $this->assertTrue($cipherProperty->isPrivate(), 'the seam stays private state like the repository mirror');
+    }
+
+    /**
+     * Law 8: the logger seam is optional and last — an unmigrated caller
+     * (and every existing wiring site) keeps the arity-1/arity-2 shape,
+     * while the boundary drop below stays unconditional without one.
+     */
+    public function testBoundaryLoggerSeamIsOptionalAndNullable(): void
+    {
+        $parameter = new ReflectionParameter([LastfmMysqlPlaybackStateStore::class, '__construct'], 'logger');
+        $type = $parameter->getType();
+
+        $this->assertInstanceOf(ReflectionNamedType::class, $type);
+        $this->assertSame(LoggerInterface::class, $type->getName());
+        $this->assertTrue($type->allowsNull());
+        $this->assertTrue($parameter->isDefaultValueAvailable() && $parameter->getDefaultValue() === null);
+        $this->assertSame(2, $parameter->getPosition(), 'the log seam is appended after the cipher seam, never inserted before it');
+    }
+
+    /**
+     * Law 9 (phlix-lastfm-016, cipher-less leg): an over-cap column value is
+     * terminal-dropped at the drain, not skipped-and-refetched forever, and
+     * the drop costs exactly one log line carrying the LENGTH. Before this
+     * cure the value flowed out of dueClaims verbatim and the scrobbler
+     * signed it (LastfmScrobbler::drainDurableClaims()).
+     */
+    public function testCipherlessDrainTerminalDropsAnOverCapKeyWithOneLogLine(): void
+    {
+        $overCap = str_repeat('k', LastfmApi::MAX_SESSION_FIELD_BYTES + 1);
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        $calls = [];
+        $db = $this->scriptedConnection(
+            ["FROM `" . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`' => [
+                $this->claimRow($overCap, 'over'),
+                $this->claimRow('sk-in-cap', 'ok'),
+            ]],
+            $calls
+        );
+
+        $due = (new LastfmMysqlPlaybackStateStore($db, null, $this->warningCollector($warnings)))->dueClaims(5);
+
+        $this->assertSame(
+            ['session-ok'],
+            array_column($due, 'session_id'),
+            'the refused row never rides upstream, and its refusal costs its neighbours nothing (row-wise, never a fatal drain)',
+        );
+        $this->assertSame(
+            [['session-over', 'media-over']],
+            $this->terminalWrites($calls),
+            'a boundary refusal is TERMINAL: the same bytes would refuse on every future drain, so the row must not sit due forever',
+        );
+        $this->assertCount(1, $warnings, 'one log line per drop — the drain does not re-warn on later events for a row already terminal');
+        $this->assertSame(
+            'Last.fm durable claim dropped: session key refused at the session-field boundary',
+            $warnings[0]['message'],
+        );
+        $this->assertSame('user-over', $warnings[0]['context']['user_id']);
+        $this->assertSame('session-over', $warnings[0]['context']['session_id']);
+        $this->assertSame('media-over', $warnings[0]['context']['media_item_id']);
+        $this->assertSame(strlen($overCap), $warnings[0]['context']['key_bytes'], 'the diagnostic is the size, not the secret');
+        $this->assertStringNotContainsString(
+            $overCap,
+            serialize($warnings) . serialize($calls),
+            'the refused key bytes appear in no log context and in no statement bind',
+        );
+    }
+
+    /**
+     * Law 10 (phlix-lastfm-016, the leg the column width cannot catch): an
+     * IN-cap value carrying a control character is refused too. The fixture
+     * is deliberately inside the 64-byte cap, so without the widened
+     * character class the old boundary would have admitted it — this is the
+     * conviction that normalizeSessionField (not the column) is doing the
+     * refusing.
+     */
+    public function testCipherlessDrainTerminalDropsAnInCapControlBearingKey(): void
+    {
+        $tainted = "sk\x01hand-written-row";
+        $this->assertLessThanOrEqual(
+            LastfmApi::MAX_SESSION_FIELD_BYTES,
+            strlen($tainted),
+            'fixture premise: an in-cap value the retired width would have waved through',
+        );
+
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        $calls = [];
+        $db = $this->scriptedConnection(
+            ["FROM `" . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`' => [$this->claimRow($tainted, 'taint')]],
+            $calls
+        );
+
+        $due = (new LastfmMysqlPlaybackStateStore($db, null, $this->warningCollector($warnings)))->dueClaims(5);
+
+        $this->assertSame([], $due, 'a control-bearing session key is never handed to the signer');
+        $this->assertSame([['session-taint', 'media-taint']], $this->terminalWrites($calls));
+        $this->assertCount(1, $warnings);
+        $this->assertSame(strlen($tainted), $warnings[0]['context']['key_bytes']);
+    }
+
+    /**
+     * Law 11 (phlix-lastfm-016, decrypted leg): the boundary runs on what
+     * the cipher OPENED, not only on the column bytes — a decrypt() that
+     * yields an over-cap plaintext is refused and terminal-dropped. The fake
+     * answers every envelope with the oversized value, so the only leg that
+     * can catch it is the one added here.
+     */
+    public function testKeyedDrainTerminalDropsAnOverCapDecryptedPlaintext(): void
+    {
+        $oversized = new class implements TokenCipherInterface {
+            public function encrypt(string $plain): string
+            {
+                return 'v1:' . $plain;
+            }
+
+            public function decrypt(string $cipher): ?string
+            {
+                return str_repeat('p', LastfmApi::MAX_SESSION_FIELD_BYTES + 1);
+            }
+        };
+
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        $calls = [];
+        $db = $this->scriptedConnection(
+            ["FROM `" . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`' => [$this->claimRow('v1:envelope-bytes', 'opened')]],
+            $calls
+        );
+
+        $due = (new LastfmMysqlPlaybackStateStore($db, $oversized, $this->warningCollector($warnings)))->dueClaims(5);
+
+        $this->assertSame([], $due, 'an opened value past the cap is refused exactly like a raw column value past it');
+        $this->assertSame([['session-opened', 'media-opened']], $this->terminalWrites($calls));
+        $this->assertCount(1, $warnings);
+    }
+
+    /**
+     * Law 12 (scope guard): the boundary normalizes the admitted key with
+     * the SAME parse the session row gets — trim, then the caps — so a
+     * padded value drains trimmed rather than being refused for its
+     * whitespace or forwarded with it.
+     */
+    public function testDrainHandsUpstreamTheNormalizedKey(): void
+    {
+        $plain = 'sk-padded-session-key';
+        $calls = [];
+        $db = $this->scriptedConnection(
+            ["FROM `" . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`' => [$this->claimRow('  ' . $plain . "\t", 'pad')]],
+            $calls
+        );
+
+        $due = (new LastfmMysqlPlaybackStateStore($db))->dueClaims(5);
+
+        $this->assertCount(1, $due, 'whitespace around a cipher-less column value is the boundary to trim, not a reason to drop the pair');
+        $this->assertSame($plain, $due[0]['session_key']);
+        $this->assertSame([], $this->terminalWrites($calls), 'an admitted row takes no verdict — the drain stays a read except at a refusal');
+    }
+
+    /**
+     * Law 13 (scope guard): the two STRAND legs keep their old semantics —
+     * an auth-failed envelope and a cipher-era row met without its cipher
+     * are skipped WITHOUT a terminal write, because both are wiring states a
+     * later drain (re-authorization, a keyed rebind) can legitimately
+     * outlive. Only the session-field boundary is terminal.
+     */
+    public function testStrandLegsSkipWithoutATerminalWrite(): void
+    {
+        $foreign = new SodiumTokenCipher(random_bytes(SODIUM_CRYPTO_SECRETBOX_KEYBYTES));
+        $calls = [];
+        $db = $this->scriptedConnection(
+            ["FROM `" . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`' => [
+                $this->claimRow($foreign->encrypt('sk-rotated-away'), 'rogue'),
+            ]],
+            $calls
+        );
+        $this->assertSame([], (new LastfmMysqlPlaybackStateStore($db, $this->keyCipher()))->dueClaims(5));
+        $this->assertSame([], $this->terminalWrites($calls), 'a key-rotation strand stays re-claimable, never terminal-dressed');
+
+        $cipherlessCalls = [];
+        $db = $this->scriptedConnection(
+            ["FROM `" . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`' => [
+                $this->claimRow($this->keyCipher()->encrypt('x'), 'cipher-era'),
+            ]],
+            $cipherlessCalls
+        );
+        $this->assertSame([], (new LastfmMysqlPlaybackStateStore($db))->dueClaims(5));
+        $this->assertSame([], $this->terminalWrites($cipherlessCalls), 'the mid-migration wiring mismatch is a wiring state, not a dead pair');
+    }
+
+    /**
+     * Collect the [session_id, media_item_id] pairs a call list marked
+     * `terminal` — the verdict the boundary drop is required to write.
+     *
+     * @param list<array{0: string, 1: array<array-key, mixed>}> $calls
+     *
+     * @return list<array{0: string, 1: string}>
+     */
+    private function terminalWrites(array $calls): array
+    {
+        $pairs = [];
+        foreach ($calls as [$sql, $params]) {
+            if (
+                str_contains($sql, 'SET state = ?')
+                && ($params[0] ?? null) === 'terminal'
+                && is_string($params[1] ?? null) && is_string($params[2] ?? null)
+            ) {
+                $pairs[] = [$params[1], $params[2]];
+            }
+        }
+
+        return $pairs;
+    }
+
+    /**
+     * PSR-3 warning recorder (house idiom, mirrored from the scrobbler
+     * suite): the store's only log touch is the boundary drop.
+     *
+     * @param array<int, array{message: string, context: array<string, mixed>}> $warnings
+     */
+    private function warningCollector(array &$warnings): NullLogger
+    {
+        return new class ($warnings) extends NullLogger {
+            /** @var array<int, array{message: string, context: array<string, mixed>}> */
+            private array $warningsRef;
+
+            public function __construct(array &$warningsRef)
+            {
+                $this->warningsRef = &$warningsRef;
+            }
+
+            public function warning($message, array $context = []): void
+            {
+                $this->warningsRef[] = ['message' => (string) $message, 'context' => $context];
+            }
+        };
     }
 }

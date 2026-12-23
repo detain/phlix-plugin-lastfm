@@ -11,10 +11,12 @@ declare(strict_types=1);
 
 namespace Phlix\Tests\Unit\Plugins\Scrobbler\Lastfm;
 
+use PDO;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmApi;
+use Phlix\Plugins\Scrobbler\Lastfm\LastfmMysqlPlaybackStateStore;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmOutcome;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmPlaybackStateStore;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmScrobbler;
@@ -24,6 +26,7 @@ use Phlix\Plugins\Scrobbler\Lastfm\PlaybackTicks;
 use Phlix\Shared\Events\Playback\PlaybackStarted;
 use Phlix\Shared\Events\Playback\PlaybackStopped;
 use Psr\Log\NullLogger;
+use Workerman\MySQL\Connection;
 
 /**
  * Unit tests for {@see LastfmScrobbler}.
@@ -2870,6 +2873,68 @@ final class LastfmScrobblerTest extends TestCase
             'Last.fm scrobble queued for retry',
             array_column($warnings, 'message'),
         );
+    }
+
+    /**
+     * phlix-lastfm-016, the signing leg: a corrupt/overlong `session_key`
+     * column value that reaches the durable drain is stopped at the store's
+     * session-field boundary, so the ONLY signer in the replay path —
+     * LastfmApi::scrobble() — is never called with it. Driven through the
+     * real MySQL store over a recording connection: the in-memory fake
+     * hands back whatever it was given, so it cannot convict this road.
+     */
+    public function testDurableDrainNeverSignsAnOverlongColumnKey(): void
+    {
+        $this->stubConnectedSession();
+        $this->api->expects(self::never())->method('scrobble');
+
+        $overCap = str_repeat('k', LastfmApi::MAX_SESSION_FIELD_BYTES + 1);
+        $db = new class ($overCap) extends Connection {
+            /** @var list<array{0: string, 1: list<mixed>}> */
+            public array $statements = [];
+
+            public function __construct(private readonly string $storedKey)
+            {
+                // Deliberately skip the parent ctor: no PDO handle is ever
+                // opened; this recorder only observes the store's statements.
+            }
+
+            public function query($query = '', $params = null, $fetchmode = PDO::FETCH_ASSOC)
+            {
+                $sql = (string) $query;
+                $this->statements[] = [$sql, is_array($params) ? array_values($params) : []];
+                if (!str_contains($sql, 'SELECT')) {
+                    return [];
+                }
+
+                return [[
+                    'session_id'         => 's-corrupt',
+                    'media_item_id'      => 'm-corrupt',
+                    'user_id'            => 'u1',
+                    'session_key'        => $this->storedKey,
+                    'track'              => 'Never Signed',
+                    'artist'             => 'Artist',
+                    'album'              => null,
+                    'scrobble_timestamp' => 1765000000,
+                    'attempts'           => 1,
+                ]];
+            }
+        };
+
+        $scrobbler = $this->buildScrobbler(
+            $this->track(200),
+            null,
+            null,
+            new LastfmMysqlPlaybackStateStore($db),
+        );
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(10), true));
+
+        $terminal = array_values(array_filter(
+            $db->statements,
+            static fn (array $call): bool => str_contains($call[0], 'SET state = ?') && ($call[1][0] ?? null) === 'terminal',
+        ));
+        $this->assertCount(1, $terminal, 'the refused row took its terminal verdict at the store, once');
+        $this->assertSame(['s-corrupt', 'm-corrupt'], [$terminal[0][1][1] ?? null, $terminal[0][1][2] ?? null]);
     }
 
     /** @return callable(string): ?array<string, mixed> */

@@ -13,6 +13,8 @@ namespace Phlix\Plugins\Scrobbler\Lastfm;
 
 use Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmPlaybackStateTable;
 use Phlix\Shared\Security\TokenCipherInterface;
+use Psr\Log\LoggerInterface;
+use Psr\Log\NullLogger;
 use Workerman\MySQL\Connection;
 
 /**
@@ -39,6 +41,11 @@ use Workerman\MySQL\Connection;
  * host — stores and reads byte-identically to the pre-seam writer,
  * refusing only `v1:`-tagged rows it could never open (the short-
  * envelope hazard mirrored from {@see LastfmSessionRepository::findByUserId()}).
+ * Whichever leg produced the key, both then meet the repo's ONE
+ * session-field boundary ({@see LastfmApi::normalizeSessionField()}): a
+ * column value that is over-cap or control-bearing — however it got into
+ * the table — is terminal-dropped at the read, never forwarded to the
+ * signer (phlix-lastfm-016).
  * Activation is host-led through {@see LastfmPlugin::resolvePlaybackState()},
  * which rebinds this store onto the cipher whenever the host carries key
  * material; the shipped column is VARCHAR(255) so envelopes fit — hosts
@@ -59,6 +66,12 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
     private const ENVELOPE_PREFIX = 'v1:';
 
     /**
+     * Log seam of {@see self::dueClaims()}'s boundary refusals (see the
+     * ctor); every other statement stays silent, as shipped.
+     */
+    private LoggerInterface $logger;
+
+    /**
      * @param Connection $db MySQL connection. The store's SQL is positional
      *     `?`-bound by shipped design, which only the host's
      *     `PhlixMySQLConnection` road can execute (its override re-keys
@@ -71,11 +84,20 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
      *     same seam shape as {@see LastfmSessionRepository}). Null — the
      *     default and the unmigrated-host wiring — stores and reads the
      *     key exactly as the pre-seam plugin did.
+     * @param LoggerInterface|null $logger Optional PSR-3 logger for the
+     *     boundary-refusal line {@see self::dueClaims()} emits when it
+     *     terminal-drops a row whose session key fails
+     *     {@see LastfmApi::normalizeSessionField()} (phlix-lastfm-016).
+     *     Null keeps the silent test-venue behavior; the terminal drop
+     *     itself is unconditional, so an unwired host still forwards
+     *     nothing — it just says nothing while refusing.
      */
     public function __construct(
         private readonly Connection $db,
         private readonly ?TokenCipherInterface $cipher = null,
+        ?LoggerInterface $logger = null,
     ) {
+        $this->logger = $logger ?? new NullLogger();
     }
 
     public function recordStart(string $sessionId, string $mediaItemId, string $userId, int $startTicks, int $startedAt): void
@@ -206,6 +228,24 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
     }
 
     /**
+     * Due queued submissions, oldest first, capped.
+     *
+     * Every key that leaves here has passed
+     * {@see LastfmApi::normalizeSessionField()} — the repo's ONE
+     * session-field boundary (trim, non-empty, ≤64 bytes, no C0/DEL/C1 or
+     * Unicode format character) — on both legs: the cipher-less column
+     * bytes and the plaintext a configured cipher opened
+     * (phlix-lastfm-016). Callers sign what this returns, so the bound is
+     * what keeps a corrupt, truncated or hand-written row out of a signed
+     * dispatch.
+     *
+     * A row whose key fails that boundary is not merely skipped: it is
+     * written `terminal` here and logged once, because the same bytes would
+     * refuse on every future drain (an auth-failed envelope and a
+     * cipher-era `v1:` row met without its cipher keep their existing
+     * strand-for-re-authorization skip — both are wiring states a later
+     * drain can legitimately outlive).
+     *
      * @return list<array{session_id:string, media_item_id:string, user_id:string, session_key:string, track:string, artist:string, album:?string, timestamp:int, attempts:int}>
      */
     public function dueClaims(int $limit): array
@@ -281,6 +321,35 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
                 // than hand raw `v1:` bytes upstream (finding -043 class).
                 continue;
             }
+
+            // One boundary, both roads (phlix-lastfm-016): the SAME parse
+            // the wire answer gets in LastfmApi::getSession() and a session
+            // row gets in LastfmSessionRepository::findByUserId() now guards
+            // the durable replay leg, so the 64-byte/control-char ceiling
+            // holds on the cipher-less column bytes AND on whatever the
+            // cipher opened — a truncated, tampered or hand-written value
+            // can never reach signing (LastfmScrobbler::drainDurableClaims()
+            // dispatches exactly this string). A refusal is terminal for
+            // that pair: the same bytes would refuse on every future drain,
+            // so the row takes the repo's terminal verdict (the TTL ages it
+            // out, per the -019 law) and the drop is logged ONCE here rather
+            // than re-logged by every event that skips it.
+            $bounded = LastfmApi::normalizeSessionField($sessionKey);
+            if ($bounded === null) {
+                $this->markTerminal($sessionId, $mediaItemId);
+                $this->logger->warning('Last.fm durable claim dropped: session key refused at the session-field boundary', [
+                    'user_id'       => is_string($userId) ? $userId : '',
+                    'session_id'    => $sessionId,
+                    'media_item_id' => $mediaItemId,
+                    // Length only — never the key bytes. An over-cap number
+                    // names the truncation/tamper leg; an in-cap one is the
+                    // control/format leg.
+                    'key_bytes'     => strlen($sessionKey),
+                ]);
+
+                continue;
+            }
+            $sessionKey = $bounded;
 
             $due[] = [
                 'session_id'     => $sessionId,
