@@ -90,6 +90,26 @@ from git tags; the `1.2.0` tag landed on 2026-11-02.
 - `phpunit.xml` gains a documenting comment only: the `<source>` census is the exact denominator of the CI floor — extending the census must raise `COVERAGE_FLOOR` in the same change. No behavior change.
 
 ### Changed
+- Housekeeping sweep (`phlix-lastfm-040`/`-041`, S-lastfm-026): the
+  `composer.json` `suggest` block that repeated the hard-required
+  `workerman/http-client` is dropped (a manifest pin in
+  `LastfmBootSafetyTest` now refuses it); the rule-file citation of the
+  nonexistent `Phlix\Plugins\PluginManager::runMigrations()` is replaced with
+  the true "schema managed elsewhere" statement (the host's own SQL
+  migrations create the mirrored table); the three src docblocks and the
+  README Connect heading/body say **Web Auth** where they said "OAuth" (the
+  host's literal `oauth` route paths are untouched), and the `enabled`
+  settings cell uses `boolean` to match the manifest; stale pre-promotion
+  posture annotations refreshed (the "--no-dev install default" inline arm is
+  now the stripped-install exception, and `has()` names the sessions table
+  rather than "the one table this runner owns"); internal ticket IDs are out
+  of integrator-facing README prose; the `User-Agent` phlix-server repo URL is
+  stated as a deliberate product-attribution choice; and both cross-repo guard
+  tests (`LastfmSignatureVectorsTest`, `LastfmMigrationsParityTest`) now
+  declare their plugin-only-CI skip posture in their headers and in the
+  README's Development section — a plugin-only green run does not convict
+  host-side signing or DDL drift. `LastfmSignatureVectorsTest` gains the house
+  copyright header. Docs/manifest only; no behavior change.
 - Parity guard re-anchored for the landed server mirror
   (`PLATE2-LASTFM-REANCHOR`): phlix-server migration
   `145_lastfm_sessions_session_key_width.sql` now carries the repo-side

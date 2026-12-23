@@ -1802,7 +1802,7 @@ class LastfmScrobbler
      * while the host UI still shows the account connected. Deleting the
      * row stops the replay and flips the UI to disconnected (existence ==
      * connected is the host's read law); the user re-authenticates through
-     * the normal OAuth flow. Cleanup failure is contained locally with its
+     * the normal Web Auth flow. Cleanup failure is contained locally with its
      * own warning — it must never replace the diagnostic that already
      * fired, and never throws into the `Throwable` boundary. The durable
      * claims wipe runs AFTER the reconnect warning and behind its own

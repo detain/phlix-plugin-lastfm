@@ -173,7 +173,7 @@ class LastfmSessionRepository
      * replaces the previous key.
      *
      * Reference implementation only: session rows are written by the
-     * **host** after its OAuth callback, never from plugin runtime (no src
+     * **host** after its Web Auth callback, never from plugin runtime (no src
      * callers) — this method mirrors the host's live insert, column for
      * column (`phlix-server` `LastfmSessionRepository::save()` writes only
      * `user_id`, `session_key`, `connected_at`), and is pinned by unit

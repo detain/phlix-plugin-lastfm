@@ -32,6 +32,17 @@ use PHPUnit\Framework\TestCase;
  * exact same VECTORS array verbatim later (owner/architect decision deferred
  * on whether the signer moves into phlix-shared or a cross-repo parity guard
  * lands — see the S-20-style enforcement arms below).
+ *
+ * Parity-skip posture (declared, phlix-lastfm-040): the host-twin arm below
+ * reads the phlix-server checkout beside this repo and `markTestSkipped`s
+ * when the twin file or class is absent — the normal state of plugin-only CI
+ * (`.github/workflows/test.yml`). A plugin-only green run therefore does NOT
+ * prove the host twin still agrees with these goldens: host-side signing
+ * drift is convicted only by jobs running from the estate checkout. The skip
+ * names its reason; it is never silent.
+ *
+ * @copyright 2026 Joe Huss <detain@interserver.net>
+ * @license   MIT
  */
 #[CoversClass(LastfmApi::class)]
 final class LastfmSignatureVectorsTest extends TestCase

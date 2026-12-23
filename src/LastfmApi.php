@@ -179,7 +179,7 @@ class LastfmApi
      * expires unless the user revokes it from their Last.fm settings.
      *
      * Reference implementation only: the connect flow is served by the
-     * **host** (its OAuth callback performs this exchange and persists the
+     * **host** (its Web Auth callback performs this exchange and persists the
      * key), so nothing in plugin runtime calls this method — it documents
      * the wire protocol the host mirrors (pinned by unit tests). Deleting
      * and reading session rows are the plugin-side live operations.
@@ -483,6 +483,11 @@ class LastfmApi
         $this->pace();
 
         $body = http_build_query($params, '', '&', PHP_QUERY_RFC3986);
+        // The User-Agent cites the phlix-server repo URL deliberately
+        // (phlix-lastfm-041): Last.fm attributes API traffic to the
+        // product, and Phlix — server plus plugins — is the product, so
+        // the plugin identifies the estate's public surface, not its own
+        // repo.
         $headers = [
             'Content-Type'   => 'application/x-www-form-urlencoded',
             'Content-Length' => (string) strlen($body),

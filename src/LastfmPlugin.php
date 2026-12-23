@@ -276,8 +276,9 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
         // Fire-and-forget seam (phlix-lastfm-004): only when the async
         // transport is live AND this build's Swoole exposes a spawn
         // primitive does the scrobbler hand submissions to the scheduler;
-        // otherwise it dispatches inline exactly as before (S-lastfm-14
-        // owns making the transport a runtime require estate-wide).
+        // otherwise it dispatches inline exactly as before. The transport
+        // became a runtime require estate-wide (phlix-lastfm-006), so the
+        // async arm — not the inline one — is the production default.
         $deferredDispatch = self::buildDeferredDispatch(
             $api,
             $this->asyncTransportLive ? self::coroutineSpawn() : null
@@ -378,10 +379,10 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * coroutine scheduler is reachable, the submission itself is handed
      * off (fire-and-forget) and no verdict is awaited on the request at
      * all — the completion callback settles it under the same queueing,
-     * breaker and purge laws. On hosts without that transport (the
-     * --no-dev install default, phlix-lastfm-006) submissions stay inline
-     * on the worker, bounded by the pacing floor; S-lastfm-14 owns
-     * flipping that posture.
+     * breaker and purge laws. On hosts without that transport (only a
+     * stripped or partially-deployed install, since phlix-lastfm-006 made
+     * the package a runtime require) submissions stay inline on the
+     * worker, bounded by the pacing floor.
      *
      * @return array<class-string, callable>
      */

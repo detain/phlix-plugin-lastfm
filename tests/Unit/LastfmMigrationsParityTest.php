@@ -31,10 +31,14 @@
  * the roster both whitelists the file and pins its legs, and a stale entry
  * convicts when the host stops landing it.
  *
- * On a plugin-only CI checkout there is no phlix-server tree to read, and
- * the arms honestly skip (same estate skip-discipline as
- * LastfmSignatureVectorsTest's host-twin arm); the value is local and
- * estate-wide runs.
+ * Parity-skip posture (declared, phlix-lastfm-040): on a plugin-only CI
+ * checkout there is no phlix-server tree to read, and the host-read arms
+ * honestly skip (same estate skip-discipline as
+ * LastfmSignatureVectorsTest's host-twin arm). A plugin-only green run
+ * therefore does NOT prove the host DDL still matches: a host-side rename
+ * passes plugin CI silently until a job running from the estate checkout
+ * notices — that venue is the enforcement point, and the value is local
+ * and estate-wide runs.
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT

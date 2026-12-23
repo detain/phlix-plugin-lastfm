@@ -85,7 +85,7 @@ Configure these in the Phlix admin **Plugins → Configure** dialog.
 
 | Setting | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `enabled` | bool | no | `false` | Master on/off for Last.fm scrobbling. Parsing is strict. A real bool, or a canonical true string (`'true'`, `'1'`, `'on'`, `'yes'` — case-insensitive), enables it. The canonical false strings (`'false'`, `'0'`, `'off'`, `'no'`, `''`) disable it. Anything else — junk strings such as `'banana'`, numbers other than `1`/`0`, `null`, arrays — stays disabled. |
+| `enabled` | boolean | no | `false` | Master on/off for Last.fm scrobbling. Parsing is strict. A real boolean, or a canonical true string (`'true'`, `'1'`, `'on'`, `'yes'` — case-insensitive), enables it. The canonical false strings (`'false'`, `'0'`, `'off'`, `'no'`, `''`) disable it. Anything else — junk strings such as `'banana'`, numbers other than `1`/`0`, `null`, arrays — stays disabled. |
 | `api_key` | string | **yes** | — | Your Last.fm API key. Create a free API account at [last.fm/api/account/create](https://www.last.fm/api/account/create). The scrobbler reads this key only from this dialog; until the legacy global lastfm.api_key host overlay is retired, both stores must hold the same value. |
 | `shared_secret` | string (secret) | **yes** | — | The "Shared secret" shown next to your API key on your [Last.fm API accounts](https://www.last.fm/api/accounts) page. Used to sign authenticated requests. The scrobbler signs with this secret only from this dialog; if it diverges from the legacy global lastfm.shared_secret host overlay, scrobbles fail with Last.fm error 13 (INVALID_SIGNATURE). |
 
@@ -97,8 +97,8 @@ Configure these in the Phlix admin **Plugins → Configure** dialog.
 > rows in the host's `server_settings` store, applied over `config/lastfm.php`
 > (which itself pulls `LASTFM_API_KEY` / `LASTFM_SHARED_SECRET` /
 > `LASTFM_ENABLED` from the environment), and never consults this dialog. That
-> dual surface is being retired pending the host-side ruling (phlix-server
-> S-34); until it lands, **keep both stores holding identical `api_key` and
+> dual surface is being retired pending a host-side ruling; until it
+> lands, **keep both stores holding identical `api_key` and
 > `shared_secret` values.** The overlay is also **baked at boot** — the
 > handshake controller is built when its routes are registered — so after
 > filling or editing it, **restart the server** before clicking Connect.
@@ -121,8 +121,8 @@ Configure these in the Phlix admin **Plugins → Configure** dialog.
 >   deliberately **not** purged, so seeing it never means the stored session
 >   went bad.
 >
-> This wording is interim and finalizes when the overlay retirement
-> (phlix-server S-34) lands.
+> This wording is interim and finalizes when the host-side overlay
+> retirement lands.
 
 > The web-auth "Connect Last.fm" handshake (authorize + callback; the host's
 > routes spell it `oauth`) is served by the **host** at
@@ -189,8 +189,8 @@ Row removal is therefore owned by code, not the storage engine:
 
 ### Session-key at-rest storage (cipher leg — host-led activation)
 
-`lastfm_sessions.session_key` holds long-lived Last.fm bearer keys. Since
-S-lastfm-18 the plugin's repository carries an OPTIONAL at-rest cipher leg —
+`lastfm_sessions.session_key` holds long-lived Last.fm bearer keys. The
+plugin's repository carries an OPTIONAL at-rest cipher leg —
 the shared v0.60.0 `TokenCipherInterface` SSOT
 (`Phlix\Shared\Security\SodiumTokenCipher`): with a cipher wired, writes are
 stored under the frozen `v1:` envelope and reads decrypt transparently;
@@ -199,11 +199,11 @@ ciphertext rows coexist across a transition. A recognised-but-failed
 envelope reads as "not connected" (re-authorization) rather than handing raw
 ciphertext to Last.fm, and a cipher-less read refuses `v1:` rows outright —
 a short-plaintext envelope would otherwise slip through the 64-byte
-session-field boundary (findings phlix-lastfm-007, -043 posture).
+session-field boundary.
 
 The DEFAULT wiring remains cipher-less, and the host's live writer still
 constructs the repository without a cipher, so today's rows are **plaintext
-as the disclosed transitional state** (finding phlix-lastfm-007): activation
+as the disclosed transitional state**: activation
 is host-led, a cross-repo decision covering key custody — now on the shared
 SSOT interface rather than a server-internal class. The column is
 VARCHAR(255): the owner widened the live host table (proven 2026-12-12) and
@@ -219,7 +219,7 @@ keys — protect the database accordingly, and note that revoking access on
 the Last.fm account page invalidates a leaked key (the plugin's self-heal
 and the host's reconnect paths delete or replace the row).
 
-## Connect (admin-only web auth)
+## Connect (admin-only Web Auth)
 
 Two preconditions the dialog cannot satisfy on its own:
 
@@ -229,7 +229,7 @@ Two preconditions the dialog cannot satisfy on its own:
    (`LASTFM_*` env) — never this plugin's dialog. Fill the overlay with the
    same values as the dialog.
 2. **Then restart the server.** The overlay and the env are read once, at
-   boot, when the OAuth routes are registered; an overlay filled (or edited)
+   boot, when the Web Auth routes are registered; an overlay filled (or edited)
    without a restart still bounces, because the running gate holds the old
    config.
 
@@ -379,6 +379,14 @@ php scripts/security-audit-check.php
 ```
 
 Static analysis is configured in `phpstan.neon` (level 9 over `src`).
+
+The two cross-repo guard tests — `tests/Unit/LastfmSignatureVectorsTest`
+(host-twin signing arm) and `tests/Unit/LastfmMigrationsParityTest` (host
+DDL read) — need the `phlix-server` checkout beside this repo; on a
+plugin-only CI checkout (what `.github/workflows/test.yml` runs) those
+arms mark themselves skipped by name. A plugin-only green run therefore
+does not convict host-side signing or DDL drift: the estate/server job is
+the enforcement venue for the pinned parity.
 
 `scripts/security-audit-check.php` audits the whole of `composer.lock` — runtime
 **and** `require-dev` dependencies — via `composer audit --locked`, and runs in CI

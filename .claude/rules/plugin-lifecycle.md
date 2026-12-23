@@ -30,9 +30,12 @@ paths:
   boundary contains it, so one bad event cannot leave the instance permanently
   believing the schema exists.
 - At runtime the ensure hook resolves `LastfmMigrationRunner` from the DI
-  container; a runner that is not registered is a no-op that counts as ensured
-  (host installs run migrations through
-  `Phlix\Plugins\PluginManager::runMigrations()` regardless).
+  container; a runner that is not registered is a no-op that counts as
+  ensured — the "schema managed elsewhere" verdict: on host installs the
+  mirrored `lastfm_sessions` table is already created by the host's own SQL
+  migrations (023/089/145), and the plugin defers its remaining DDL to this
+  first-use seam. There is no separate host-side plugin-migration entry
+  point.
 - DDL is replay-safe: `CreateLastfmSessionsTable` issues `CREATE TABLE IF NOT
   EXISTS` behind a `SHOW TABLES` pre-check in `LastfmMigrationRunner`, and
   carries a `down()` (`DROP TABLE IF EXISTS`) counterpart. Plugin runtime code

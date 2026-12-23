@@ -204,13 +204,15 @@ final class LastfmBootSafetyTest extends TestCase
             'a duplicate require-dev declaration cannot rescue the --no-dev install and only invites drift',
         );
 
-        // The suggest note is deliberately KEPT (plan: manifest shape): it is
-        // orientation prose for consumers reading the manifest, not the
-        // dependency's load-bearing declaration.
-        self::assertArrayHasKey(
+        // The suggest block was removed (phlix-lastfm-041 / S-lastfm-026):
+        // suggesting a package the manifest already hard-requires is
+        // contradictory orientation — a consumer cannot opt into what
+        // install already gives it. The require pin above is the whole
+        // declaration.
+        self::assertArrayNotHasKey(
             'workerman/http-client',
             $manifest['suggest'] ?? [],
-            'the suggest orientation note stays in the manifest',
+            'a hard-required package must not also sit in suggest',
         );
     }
 

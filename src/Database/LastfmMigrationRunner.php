@@ -140,7 +140,9 @@ final class LastfmMigrationRunner
     }
 
     /**
-     * Cheap existence probe for the one table this runner owns.
+     * Cheap existence probe for the host-mirrored sessions table; the
+     * plugin-owned playback pair has its own probe,
+     * {@see self::hasPlaybackState()}.
      *
      * @return bool True only when the probe positively shows a row;
      *               every other shape (empty list, non-array return,
