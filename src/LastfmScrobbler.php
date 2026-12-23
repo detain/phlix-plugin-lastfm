@@ -1603,12 +1603,18 @@ class LastfmScrobbler
      * Twin budgets per event (021): the batch is capped at
      * {@see self::MAX_DRAIN_PER_EVENT} due claims and the loop admits no
      * dispatch once the {@see self::MAX_DRAIN_SECONDS} window is spent —
-     * the rest of the batch simply stays due.
+     * the excess past the cap was never handed out, so it simply stays
+     * due. What this call DID hand out it also owns: dueClaims claims
+     * each row it returns (phlix-lastfm-009), so a row skipped by the
+     * mid-drain guards below sits `submitting` for this worker's verdict
+     * (or the TTL) rather than riding back into another drain.
      * Attempt semantics mirror {@see self::drainRetryQueue()}; the submit
      * tuple (session-key snapshot, timestamp) persisted at queueing time
-     * makes the replay Last.fm-dedup-identical. A throw anywhere leaves
-     * rows untouched (strictly better than the in-process queue's
-     * swap-and-lose) and costs one warning.
+     * makes the replay Last.fm-dedup-identical. A throw costs one warning
+     * and loses nothing but the answer: the claimed rows stay `submitting`
+     * until the TTL, exactly like a crash between the live claimPair and
+     * its verdict — the ownership flip is what buys the cross-worker
+     * single-dispatch, and an un-answered claim is its accepted cost.
      */
     private function drainDurableClaims(): void
     {
@@ -1633,9 +1639,13 @@ class LastfmScrobbler
                     continue;
                 }
                 if (self::drainDeadlineReached($this->drainDeadlineAt, LastfmApi::monotonicSeconds())) {
-                    // Window spent: the rest of the batch is NOT lost —
-                    // dueClaims is a pure read, so every skipped row stays
-                    // 'queued' and a later stop event re-fetches it.
+                    // Window spent. Rows past the cap were never handed out
+                    // by dueClaims, so they stay 'queued' and a later stop
+                    // re-fetches them; the row this call DID take (index 0,
+                    // the only one the 004 cap admits) is claimed and stays
+                    // 'submitting' for this worker's verdict or the TTL —
+                    // unreachable while the cap is one, kept as the belt for
+                    // any future count relaxation.
                     $this->logger->debug('Last.fm durable claim drain stopped: total-time budget spent', [
                         'dispatched'     => $index,
                         'remaining'      => count($due) - $index,

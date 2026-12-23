@@ -87,13 +87,21 @@ interface LastfmPlaybackStateStore
     public function readClaimState(string $sessionId, string $mediaItemId): ?string;
 
     /**
-     * Move a claimed pair into the durable retry set with the next
-     * eligible moment (epoch seconds) and the attempt count spent so far.
+     * Move a claim this worker holds into the durable retry set with the
+     * next eligible moment (epoch seconds) and the attempt count spent so
+     * far.
+     *
+     * The write is predicated on the `submitting` state: a pair that
+     * already settled carries someone else's verdict and is left alone
+     * (phlix-lastfm-009), so a late answer can never re-open a `done`.
      */
     public function markQueued(string $sessionId, string $mediaItemId, int $attempts, int $notBeforeAt): void;
 
     /**
      * Mark the pair's scrobble accepted — the cross-worker dedupe verdict.
+     *
+     * Written only onto a claim the caller owns (`submitting`), so the
+     * first settled verdict is the last word (phlix-lastfm-009).
      */
     public function markDone(string $sessionId, string $mediaItemId): void;
 
@@ -102,6 +110,9 @@ interface LastfmPlaybackStateStore
      * retries) — repeats must not re-dispatch a doomed track, but the
      * verdict ages out via the TTL so a genuinely changed situation
      * (fixed metadata, new session) can scrobble later.
+     *
+     * Predicated on `submitting` like every other verdict
+     * (phlix-lastfm-009).
      */
     public function markTerminal(string $sessionId, string $mediaItemId): void;
 
@@ -113,7 +124,16 @@ interface LastfmPlaybackStateStore
     public function releaseClaim(string $sessionId, string $mediaItemId): void;
 
     /**
-     * Due queued submissions, oldest first, capped.
+     * Due queued submissions, oldest first, capped — CLAIMED, not merely
+     * read.
+     *
+     * An implementation must hand back only rows this call took ownership
+     * of (the MySQL store flips `queued`→`submitting` per row and keeps the
+     * ones whose UPDATE affected a row, phlix-lastfm-009): a drain that
+     * dispatches what a plain SELECT returned lets two workers sign the
+     * same listen. Rows the implementation declines to use come back to
+     * `queued` with the maturity they were found at, so a strand stays
+     * re-claimable.
      *
      * @return list<array{session_id:string, media_item_id:string, user_id:string, session_key:string, track:string, artist:string, album:?string, timestamp:int, attempts:int}>
      */

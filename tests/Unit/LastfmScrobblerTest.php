@@ -2993,7 +2993,13 @@ final class LastfmScrobblerTest extends TestCase
                 $sql = (string) $query;
                 $this->statements[] = [$sql, is_array($params) ? array_values($params) : []];
                 if (!str_contains($sql, 'SELECT')) {
-                    return [];
+                    // vendor workerman/mysql answers a write with the
+                    // affected-row COUNT, and the drain's ownership flip
+                    // (phlix-lastfm-009) reads that count as its verdict.
+                    // The premise here is the ordinary road — one due row,
+                    // found and claimed by this worker — so every write
+                    // reports the one row it changed.
+                    return 1;
                 }
 
                 return [[
@@ -3006,6 +3012,7 @@ final class LastfmScrobblerTest extends TestCase
                     'album'              => null,
                     'scrobble_timestamp' => 1765000000,
                     'attempts'           => 1,
+                    'not_before_at'      => 0,
                 ]];
             }
         };
@@ -3141,7 +3148,10 @@ final class InMemoryPlaybackStateStore implements LastfmPlaybackStateStore
     public function markQueued(string $sessionId, string $mediaItemId, int $attempts, int $notBeforeAt): void
     {
         $key = $sessionId . '|' . $mediaItemId;
-        if (!isset($this->claims[$key])) {
+        // Predicated like the MySQL store (phlix-lastfm-009): only a claim
+        // this worker holds goes back to the queue, so a late verdict on a
+        // settled pair is a no-op rather than an inversion.
+        if (($this->claims[$key]['state'] ?? null) !== 'submitting') {
             return;
         }
         $this->claims[$key]['state'] = 'queued';
@@ -3185,7 +3195,15 @@ final class InMemoryPlaybackStateStore implements LastfmPlaybackStateStore
             ];
         }
         usort($rows, static fn (array $a, array $b): int => $a['attempts'] <=> $b['attempts']);
-        return array_slice($rows, 0, $limit);
+        $rows = array_slice($rows, 0, $limit);
+        // Flip-and-fetch, exactly like the MySQL store (phlix-lastfm-009):
+        // what this method returns it has taken ownership of, so a verdict
+        // written after the flip lands on a claim nobody else can touch.
+        foreach ($rows as $job) {
+            $this->claims[$job['session_id'] . '|' . $job['media_item_id']]['state'] = 'submitting';
+        }
+
+        return $rows;
     }
 
     public function deleteClaimsForUser(string $userId): void
@@ -3221,9 +3239,13 @@ final class InMemoryPlaybackStateStore implements LastfmPlaybackStateStore
     private function setState(string $sessionId, string $mediaItemId, string $state): void
     {
         $key = $sessionId . '|' . $mediaItemId;
-        if (isset($this->claims[$key])) {
-            $this->claims[$key]['state'] = $state;
-            $this->claims[$key]['not_before_at'] = 0;
+        // Verdicts land on a claim the writer owns (phlix-lastfm-009): a
+        // pair already settled is left at its first verdict, so a late
+        // answer cannot invert it.
+        if (($this->claims[$key]['state'] ?? null) !== 'submitting') {
+            return;
         }
+        $this->claims[$key]['state'] = $state;
+        $this->claims[$key]['not_before_at'] = 0;
     }
 }

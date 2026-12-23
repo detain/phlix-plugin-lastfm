@@ -82,6 +82,11 @@ final class LastfmPlaybackStateStoreCipherTest extends TestCase
      * records every [sql, params] call for assertion (same house idiom as
      * LastfmSessionRepositoryCipherTest — store binds are positional lists).
      *
+     * Writes answer the way vendor workerman/mysql answers them — with the
+     * affected-row COUNT, not a row set — because the drain's ownership
+     * flip (phlix-lastfm-009) reads that count as its verdict. A scripted
+     * row set must therefore only reach the SELECT legs.
+     *
      * @param array<string, list<array<string, mixed>>> $results keyed by match token
      * @param list<array{0: string, 1: array<array-key, mixed>}> $calls out-record
      */
@@ -90,8 +95,11 @@ final class LastfmPlaybackStateStoreCipherTest extends TestCase
         $db = $this->createMock(Connection::class);
         $db->method('query')->willReturnCallback(
             /** @param array<array-key, mixed> $params */
-            function (string $sql, ?array $params = null) use ($results, &$calls): ?array {
+            function (string $sql, ?array $params = null) use ($results, &$calls): mixed {
                 $calls[] = [$sql, $params ?? []];
+                if (preg_match('/^\s*(UPDATE|DELETE|INSERT)/i', $sql) === 1) {
+                    return $this->writeVerdict($sql);
+                }
                 foreach ($results as $token => $rows) {
                     if (str_contains($sql, $token)) {
                         return $rows;
@@ -103,6 +111,19 @@ final class LastfmPlaybackStateStoreCipherTest extends TestCase
         );
 
         return $db;
+    }
+
+    /**
+     * The write leg of the double: `1` (the row this caller was allowed to
+     * write) for every statement whose state predicate still matches, `0`
+     * for a write that arrives after the pair settled — which is exactly
+     * the answer a drain must be able to act on.
+     *
+     * @return int|list<array<string, mixed>>
+     */
+    private function writeVerdict(string $sql): int|array
+    {
+        return preg_match("/AND state = '(queued|submitting)'/", $sql) === 1 ? 1 : [];
     }
 
     /**

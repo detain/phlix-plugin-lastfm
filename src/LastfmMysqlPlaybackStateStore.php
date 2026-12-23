@@ -21,11 +21,18 @@ use Workerman\MySQL\Connection;
  * MySQL-backed durable playback state (the plugin-owned tables created
  * by {@see CreateLastfmPlaybackStateTable}).
  *
- * Claim atomicity relies on the pair primary key: `INSERT IGNORE`
- * reports exactly one winner across every worker (`query()` returns a
- * non-null insert id only when a row was actually written). Verdicts
- * are plain `UPDATE`s — reading one requires the row to exist, which
- * only a successful claim (or an active queue entry) can produce.
+ * Claim atomicity relies on the pair primary key on the submit leg:
+ * `INSERT IGNORE` reports exactly one winner across every worker
+ * (`query()` returns a non-null insert id only when a row was actually
+ * written). The queue leg is atomic the same way but by PREDICATE
+ * (phlix-lastfm-009): `dueClaims()` hands a row out only after its own
+ * `UPDATE … SET state = 'submitting' … WHERE … AND state = 'queued'`
+ * reported that row (the affected-rows select), and every verdict write
+ * names the state it is allowed to leave — `submitting` for the
+ * accepted/terminal marks and for the re-queue. A write whose predicate
+ * no longer matches affects zero rows, so the FIRST settled verdict wins
+ * and a slow worker's late answer can never invert a persisted `done`
+ * back into the retry queue.
  *
  * Row narrowing follows the {@see LastfmSessionRepository} house idiom:
  * positional `?` binds, defensive `is_array`/`is_string` guards on
@@ -219,12 +226,19 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
         return is_string($state) && $state !== '' ? $state : null;
     }
 
+    /**
+     * Re-queue a claim this worker OWNS: the write is predicated on
+     * `submitting` (phlix-lastfm-009), so a verdict that arrives after the
+     * pair already settled elsewhere affects zero rows — a late answer
+     * cannot pull a persisted `done` back into the retry set.
+     */
     public function markQueued(string $sessionId, string $mediaItemId, int $attempts, int $notBeforeAt): void
     {
         $this->db->query(
             'UPDATE `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`
              SET state = \'queued\', attempts = ?, not_before_at = ?
-             WHERE session_id = ? AND media_item_id = ?',
+             WHERE session_id = ? AND media_item_id = ?
+               AND state = \'submitting\'',
             [$attempts, $notBeforeAt, $sessionId, $mediaItemId],
         );
     }
@@ -248,7 +262,23 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
     }
 
     /**
-     * Due queued submissions, oldest first, capped.
+     * Claim due queued submissions, oldest first, capped.
+     *
+     * The claim is the law here (phlix-lastfm-009): a candidate read does
+     * not hand out work, an `UPDATE … WHERE state = 'queued'` does. Each
+     * row this method returns was flipped to `submitting` by THIS caller
+     * and by nobody else — a second worker that read the same candidate
+     * sees zero affected rows and skips it. Nothing downstream has to
+     * wonder whether the row it is answering for is still its own, and
+     * every verdict write (`markQueued`, `markDone`, `markTerminal`)
+     * carries the matching `state = 'submitting'` predicate, so a verdict
+     * that lands after the pair settled elsewhere writes nothing instead
+     * of inverting a persisted `done` back into the retry set.
+     *
+     * The flip is why a skipped row is written BACK to `queued` here with
+     * its own maturity: the strand legs below hold a claim they are not
+     * using, and leaving it `submitting` would make a recoverable wiring
+     * state invisible to every later drain until the TTL aged it out.
      *
      * Every key that leaves here has passed
      * {@see LastfmApi::normalizeSessionField()} — the repo's ONE
@@ -270,8 +300,12 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
      */
     public function dueClaims(int $limit): array
     {
+        // Candidates only: nothing here is owned until the flip below, so
+        // two workers may read the same row and exactly one of them drains
+        // it. `not_before_at` comes along so a row this caller declines to
+        // use can be handed back with the maturity it was found at.
         $rows = $this->db->query(
-            'SELECT session_id, media_item_id, user_id, session_key, track, artist, album, scrobble_timestamp, attempts
+            'SELECT session_id, media_item_id, user_id, session_key, track, artist, album, scrobble_timestamp, attempts, not_before_at
              FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`
              WHERE state = \'queued\'
                AND not_before_at <= UNIX_TIMESTAMP()
@@ -318,10 +352,28 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
                 continue;
             }
 
+            /** @var mixed $notBeforeAt */
+            $notBeforeAt = $row['not_before_at'] ?? 0;
+            // The maturity and attempt count the row was FOUND at: what a
+            // strand leg hands back, so a skipped claim is no worse off
+            // than it was before this caller read it.
+            $foundAt = is_numeric($notBeforeAt) ? (int) $notBeforeAt : 0;
+            $foundAttempts = (int) $attempts;
+
+            // Flip-and-fetch (phlix-lastfm-009): ownership is bought with
+            // the UPDATE, never with the read. A candidate another worker
+            // flipped first affects zero rows here and is not ours to
+            // dispatch, so no pair can be signed twice by two drains.
+            if (!$this->claimDueRow($sessionId, $mediaItemId)) {
+                continue;
+            }
+
             // Envelope handling in the repository's order (see
             // LastfmSessionRepository::findByUserId): one shape decision on
             // the stored bytes, the OPENED plaintext is what flows on.
             if (!is_string($sessionKey) || $sessionKey === '') {
+                $this->markQueued($sessionId, $mediaItemId, $foundAttempts, $foundAt);
+
                 continue;
             }
             if ($this->cipher !== null) {
@@ -331,7 +383,11 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
                     // rotation, corruption, or a lagging 64-char column that
                     // truncated it): strand that one row for
                     // re-authorization — never forward ciphertext to the
-                    // signer, never fail the whole drain over one row.
+                    // signer, never fail the whole drain over one row. The
+                    // strand is handed back as `queued` because this caller
+                    // holds the claim it just refused to use.
+                    $this->markQueued($sessionId, $mediaItemId, $foundAttempts, $foundAt);
+
                     continue;
                 }
                 $sessionKey = $opened;
@@ -339,6 +395,10 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
                 // A cipher-era row met by a store WITHOUT its cipher (a
                 // mid-migration wiring mismatch): refuse outright rather
                 // than hand raw `v1:` bytes upstream (finding -043 class).
+                // Wiring states a keyed rebind can outlive, so the row
+                // returns to the queue rather than riding on as `submitting`.
+                $this->markQueued($sessionId, $mediaItemId, $foundAttempts, $foundAt);
+
                 continue;
             }
 
@@ -416,12 +476,50 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
         return is_numeric($n) ? (int) $n : 0;
     }
 
+    /**
+     * Take ownership of one due row by PREDICATE (phlix-lastfm-009).
+     *
+     * `UPDATE … WHERE state = 'queued'` is the whole claim: MySQL reports
+     * one affected row for the worker that made the flip and zero for
+     * every worker that was too late, which is the same one-winner verdict
+     * `INSERT IGNORE` gives the submit leg — the pair key for a row that
+     * does not exist yet, the state predicate for one that does. The
+     * affected-rows count is the selection: no read of this row can hand
+     * out work, so the window in which two drains could sign the same
+     * listen is closed at the moment of the claim, not at the verdict.
+     */
+    private function claimDueRow(string $sessionId, string $mediaItemId): bool
+    {
+        // vendor workerman/mysql: an UPDATE answers with rowCount() — the
+        // affected-rows count — never with a row set.
+        $affected = $this->db->query(
+            'UPDATE `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`
+             SET state = \'submitting\'
+             WHERE session_id = ? AND media_item_id = ?
+               AND state = \'queued\'',
+            [$sessionId, $mediaItemId],
+        );
+
+        return is_numeric($affected) && (int) $affected === 1;
+    }
+
+    /**
+     * Settle a claim this worker owns.
+     *
+     * The `state = 'submitting'` predicate is the point (phlix-lastfm-009):
+     * a verdict is written onto a claim, and a claim that already settled
+     * (or already went back to the queue) is not this caller's to rewrite.
+     * A late answer therefore affects zero rows — the first settled verdict
+     * stands, and `done` can never be inverted back to `queued` and
+     * re-submitted until the TTL ages the pair out.
+     */
     private function markState(string $sessionId, string $mediaItemId, string $state): void
     {
         $this->db->query(
             'UPDATE `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`
              SET state = ?, not_before_at = 0
-             WHERE session_id = ? AND media_item_id = ?',
+             WHERE session_id = ? AND media_item_id = ?
+               AND state = \'submitting\'',
             [$state, $sessionId, $mediaItemId],
         );
     }
