@@ -16,6 +16,8 @@ use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmMysqlPlaybackStateStore;
+use Phlix\Plugins\Scrobbler\Lastfm\LastfmPlaybackStateStore;
+use Phlix\Plugins\Scrobbler\Lastfm\LastfmScrobbler;
 use Workerman\MySQL\Connection;
 
 /**
@@ -36,6 +38,13 @@ use Workerman\MySQL\Connection;
  * state it is allowed to leave. Both convictions below are RED on the
  * pre-cure store: law 1 sees two writers drain one row, law 2 sees `done`
  * invert to `queued`.
+ *
+ * The round-1 review added the second half of the claim law, and laws 5,
+ * 5b and 5c carry it: a row the drain claims and then refuses must be
+ * handed back COSTED (an attempt and a future maturity), because the drain
+ * admits one row per event in `not_before_at` order — a strand released at
+ * its own maturity owns the queue forever. Law 7 binds the refusal budget
+ * to the dispatch attempt budget so the two cannot drift.
  *
  * The venue is a shared row table behind two store instances — the same
  * pair-keyed table the two production workers meet — with the vendor's
@@ -173,38 +182,96 @@ final class LastfmPlaybackStateClaimAtomicityTest extends TestCase
     }
 
     /**
-     * Law 5: a row the drain refuses to use is HANDED BACK, not left
-     * claimed. The strand legs (an auth-failed envelope, a `v1:` row met
-     * without its cipher) are wiring states a later drain can outlive, so
-     * leaving them `submitting` would hide them from every re-claim until
-     * the TTL — and the pre-cure store never claimed them at all, so the
-     * cure must not strand them either.
+     * Law 5 (r1 re-aim): a row the drain refuses to use is HANDED BACK and
+     * the refusal COSTS it — one attempt and a maturity in the future.
+     *
+     * The strand legs (an auth-failed envelope, a `v1:` row met without its
+     * cipher) are wiring states a later drain can outlive, so leaving them
+     * `submitting` would hide them from every re-claim until the TTL. But
+     * handing them back at the maturity they were FOUND at — the shape this
+     * file first pinned — is the mirror-image bug the r1 review convicted:
+     * the candidate read is `ORDER BY not_before_at ASC` and the drain
+     * admits ONE row per event, so a strictly-oldest refused row re-takes
+     * that slot on every event, no other due claim ever drains, the row
+     * never spends an attempt (so it can never exhaust), and each write
+     * refreshes `updated_at`, which keeps it inside the TTL window forever.
+     * A refusal must therefore move the row off the head of the queue.
      */
-    public function testARefusedRowReturnsToTheQueueWithItsMaturity(): void
+    public function testARefusedRowIsHandedBackCostedNotWhereItStood(): void
     {
         $table = new SharedClaimTable();
         $maturity = time() - 30;
         // A cipher-era envelope row met by a cipher-less store: the
         // refusal leg must skip it AND release the claim it took.
-        $table->seed('s-strand', 'm-strand', 'queued', 4, $maturity, 'v1:not-this-ciphers-key');
+        $table->seed('s-strand', 'm-strand', 'queued', 0, $maturity, 'v1:not-this-ciphers-key');
 
         $store = new LastfmMysqlPlaybackStateStore(new ClaimTableConnection($table));
 
+        $beforeRefusal = time();
         $this->assertSame([], $store->dueClaims(5), 'raw envelope bytes are never forwarded to the signer');
         $this->assertSame('queued', $table->stateOf('s-strand', 'm-strand'), 'a strand is handed back to the queue, not left claimed [lastfm-009]');
-        $this->assertSame($maturity, $table->notBeforeOf('s-strand', 'm-strand'), 'the row comes back at the maturity it was found at — a refused claim must not become due-earlier or later');
-        $this->assertSame(4, $table->attemptsOf('s-strand', 'm-strand'), 'a refusal spends no attempt');
+        $this->assertSame(1, $table->attemptsOf('s-strand', 'm-strand'), 'a refusal spends an attempt — a row that costs nothing can never exhaust');
+        $this->assertGreaterThanOrEqual(
+            $beforeRefusal + LastfmPlaybackStateStore::REFUSAL_BACKOFF_SECONDS,
+            $table->notBeforeOf('s-strand', 'm-strand'),
+            'a refusal moves the row OUT of the due window: handed back at its own maturity it re-takes the single drain slot on every event [lastfm-009 r1]',
+        );
+        $this->assertGreaterThan($maturity, $table->notBeforeOf('s-strand', 'm-strand'), 'the refused row yields its head position to the rest of the queue');
 
-        // Re-claimable: the next drain's flip finds a `queued` row again
-        // (the second refusal below is the same wiring state persisting,
-        // not the row having gone invisible).
+        // Re-claimable once the backoff matures: the strand is a wiring
+        // state, not a dead pair — the next drain's flip must find it.
+        $table->rows['s-strand|m-strand']['not_before_at'] = time() - 1;
         $this->assertSame([], $store->dueClaims(5));
         $flips = array_values(array_filter(
             $table->statements,
             static fn (array $call): bool => str_contains($call[0], "SET state = 'submitting'"),
         ));
         $this->assertCount(2, $flips, 'a handed-back strand is claimed a second time — a row left `submitting` could never be');
-        $this->assertSame('queued', $table->stateOf('s-strand', 'm-strand'));
+        $this->assertSame(2, $table->attemptsOf('s-strand', 'm-strand'), 'the second refusal spends the second attempt');
+    }
+
+    /**
+     * Law 5b: the refusal budget is the row's bounded life. Once a strand
+     * has spent {@see LastfmPlaybackStateStore::MAX_CLAIM_REFUSALS}
+     * refusals it settles `terminal` instead of re-queueing, so a wiring
+     * state that never heals cannot occupy the durable table forever —
+     * the same verdict the transient-retry path reaches from the wire.
+     */
+    public function testARefusalBudgetExhaustionSettlesTheRowTerminal(): void
+    {
+        $table = new SharedClaimTable();
+        $spent = LastfmPlaybackStateStore::MAX_CLAIM_REFUSALS - 1;
+        $table->seed('s-last', 'm-last', 'queued', $spent, time() - 30, 'v1:not-this-ciphers-key');
+        $store = new LastfmMysqlPlaybackStateStore(new ClaimTableConnection($table));
+
+        $this->assertSame([], $store->dueClaims(5));
+
+        $this->assertSame('terminal', $table->stateOf('s-last', 'm-last'), 'the refusal that spends the budget settles the row — it is not handed back a fourth time [lastfm-009 r1]');
+        $this->assertNull(
+            $table->statementMatching("SET state = 'queued'"),
+            'an exhausted strand takes no re-queue write',
+        );
+    }
+
+    /**
+     * Law 5c: a refused row no longer blocks the queue behind it. Two
+     * claims, the refused one strictly older: the next drain must be able
+     * to hand out the YOUNGER one, which is the whole point of costing the
+     * refusal (head-of-line starvation conviction).
+     */
+    public function testARefusedRowDoesNotStarveTheClaimsBehindIt(): void
+    {
+        $table = new SharedClaimTable();
+        $table->seed('s-head', 'm-head', 'queued', 0, time() - 4000, 'v1:not-this-ciphers-key');
+        $table->seed('s-behind', 'm-behind', 'queued', 0, time() - 10, 'sk-usable-key');
+        $store = new LastfmMysqlPlaybackStateStore(new ClaimTableConnection($table));
+
+        $first = $store->dueClaims(1);
+        $this->assertSame([], $first, 'the drain admits one row and the head of the queue is the strand it refuses');
+
+        $second = $store->dueClaims(1);
+        $this->assertCount(1, $second, 'the refused strand yielded its slot — the next due claim drains on the following event [lastfm-009 r1]');
+        $this->assertSame('s-behind', $second[0]['session_id']);
     }
 
     /**
@@ -225,6 +292,23 @@ final class LastfmPlaybackStateClaimAtomicityTest extends TestCase
         $this->assertSame(2, $table->attemptsOf('s-requeue', 'm-requeue'));
         $this->assertGreaterThanOrEqual(time() + 59, $table->notBeforeOf('s-requeue', 'm-requeue'));
         $this->assertCount(0, $store->dueClaims(5), 'a re-queued row is not due before its backoff matures');
+    }
+
+    /**
+     * Law 7: the two attempt budgets are ONE number by law. The wire
+     * settles a pair `terminal` after {@see LastfmScrobbler::MAX_SCROBBLE_ATTEMPTS}
+     * failed dispatches and the drain settles a strand after
+     * {@see LastfmPlaybackStateStore::MAX_CLAIM_REFUSALS} refusals; a row
+     * must have ONE bounded life however it spends it, so the two cannot
+     * drift apart silently.
+     */
+    public function testTheRefusalBudgetEqualsTheDispatchAttemptBudget(): void
+    {
+        $this->assertSame(
+            LastfmScrobbler::MAX_SCROBBLE_ATTEMPTS,
+            LastfmPlaybackStateStore::MAX_CLAIM_REFUSALS,
+            'a refused claim and a rejected claim share one attempt ceiling [lastfm-009 r1]',
+        );
     }
 
     /**

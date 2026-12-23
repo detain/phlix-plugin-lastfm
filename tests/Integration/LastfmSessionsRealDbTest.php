@@ -17,6 +17,7 @@ use Phlix\Plugins\Scrobbler\Lastfm\Database\LastfmMigrationRunner;
 use Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmPlaybackStateTable;
 use Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmMysqlPlaybackStateStore;
+use Phlix\Plugins\Scrobbler\Lastfm\LastfmPlaybackStateStore;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmSessionRepository;
 use Phlix\Shared\Security\SodiumTokenCipher;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -709,25 +710,56 @@ final class LastfmSessionsRealDbTest extends TestCase
         self::assertCount(1, $legacy, 'the untagged pass-through must admit a plaintext queue row under a cipher — mixed-shape read, live column');
         self::assertSame($legacyPlain, $legacy[0]['session_key']);
 
+        // CLAIM law, live column (phlix-lastfm-009): what dueClaims() handed
+        // out it also TOOK. The drained rows sit `submitting` on the real
+        // table, not `queued` — a second worker's drain cannot hand the same
+        // listen to someone else, which is the whole point of the flip. This
+        // is the live conviction the store docblock sends here.
+        $stateAfterDrain = self::claimRowOf($legacySid, $mid);
+        self::assertIsArray($stateAfterDrain);
+        self::assertSame('submitting', $stateAfterDrain['state'], 'a row dueClaims() returned was claimed by it — the queue leg is flip-and-fetch on the live column too [lastfm-009]');
+
         // A foreign-key envelope is refused row-wise, live.
         $rogueCipher = SodiumTokenCipher::fromConfig(str_repeat('4', 64), null, new NullLogger());
         self::assertInstanceOf(SodiumTokenCipher::class, $rogueCipher);
         $rogueSid = 'pl2q-rogue-' . bin2hex(random_bytes(4));
         (new LastfmMysqlPlaybackStateStore($this->storeConnection(), $rogueCipher))->claimPair($rogueSid, $mid, $uid, 'sk-rogue-' . bin2hex(random_bytes(4)), 'Track', 'Artist', null, 1765000000);
         $store->markQueued($rogueSid, $mid, 1, 0);
+        $beforeRefusal = time();
         $due = $store->dueClaims(50);
         self::assertSame([], array_filter($due, static fn (array $job): bool => $job['session_id'] === $rogueSid), 'an envelope that fails authentication must be skipped at the drain, never forwarded (finding -043 posture, live)');
 
+        // A refusal COSTS the row (r1 major 1, live column): it goes back to
+        // `queued` with an attempt spent and a maturity outside the due
+        // window, so it yields the head of the queue instead of re-taking the
+        // single drain slot on every event forever.
+        $rogueRow = self::claimRowOf($rogueSid, $mid);
+        self::assertIsArray($rogueRow);
+        self::assertSame('queued', $rogueRow['state'], 'a refused strand is handed back to the queue, not left claimed');
+        self::assertSame(2, (int) $rogueRow['attempts'], 'the refusal spent an attempt on the live column');
+        self::assertGreaterThanOrEqual(
+            $beforeRefusal + LastfmPlaybackStateStore::REFUSAL_BACKOFF_SECONDS,
+            (int) $rogueRow['not_before_at'],
+            'the refused row is parked out of the due window — a strand re-queued at its own maturity starves every claim behind it [lastfm-009 r1]',
+        );
+
         // The cipher-less reader refuses every v1: row of ours while still
-        // admitting the plaintext one (the mid-wiring-mismatch road).
+        // admitting the plaintext one (the mid-wiring-mismatch road). The
+        // legacy row must be re-queued first: the keyed drain above TOOK it
+        // (009), so `state = 'queued'` no longer describes it — pre-009 the
+        // drain was a pure read and the row was still sitting there.
+        $plainStore->markQueued($legacySid, $mid, 1, 0);
+        $requeuedRow = self::claimRowOf($legacySid, $mid);
+        self::assertIsArray($requeuedRow);
+        self::assertSame('queued', $requeuedRow['state'], 'premise: the owning worker may hand its own claim back');
         $cipherlessDue = array_values(array_filter(
             $plainStore->dueClaims(50),
             static fn (array $job): bool => str_starts_with($job['session_id'], 'pl2q')
         ));
         $cipherlessIds = array_column($cipherlessDue, 'session_id');
-        self::assertContains($legacySid, $cipherlessIds, 'cipher-less drain keeps admitting plaintext exactly as before');
+        self::assertContains($legacySid, $cipherlessIds, 'a cipher-less drain admits a re-queued plaintext row under the claim law — the refusal is about the key shape, never the queue leg');
         self::assertNotContains($sid, $cipherlessIds, 'a v1: row met without its cipher must be refused, never leaked upstream');
-        self::assertNotContains($rogueSid, $cipherlessIds);
+        self::assertNotContains($rogueSid, $cipherlessIds, 'a strand parked behind its refusal backoff is not due, so the next drain admits someone else');
 
         self::db()->query('DELETE FROM `lastfm_scrobble_claim` WHERE session_id LIKE :p', ['p' => 'pl2q%']);
     }
@@ -740,10 +772,11 @@ final class LastfmSessionsRealDbTest extends TestCase
      * turns the data-too-long into a warning and MySQL silently truncates
      * the envelope (measured 2026-12-12: read-back strlen is 64, a chopped
      * ciphertext). The truncated row then fails authentication at every
-     * drain forever — the queued scrobble is stranded without ever having
-     * leaked plaintext. Restoring the 255 shape makes the same enqueue
-     * round-trip byte-exact. This leg is the executable evidence behind the
-     * migration docblock hazard note and the owner SQL in the register.
+     * drain until its refusal budget settles it terminal — the queued
+     * scrobble is stranded without ever having leaked plaintext. Restoring
+     * the 255 shape makes the same enqueue round-trip byte-exact. This leg
+     * is the executable evidence behind the migration docblock hazard note
+     * and the owner SQL in the register.
      */
     public function test_lagging_sixty_four_column_silently_truncates_the_envelope(): void
     {
@@ -768,7 +801,7 @@ final class LastfmSessionsRealDbTest extends TestCase
             $chopped = (string) $stored[0]['session_key'];
             self::assertStringStartsWith('v1:', $chopped);
             self::assertSame(64, strlen($chopped), 'the envelope was SILENTLY TRUNCATED to the lagged column width — conviction: on a pre-ALTER host a keyed enqueue destroys its own ciphertext');
-            self::assertNull($cipher->decrypt($chopped), 'the chopped envelope fails authentication — the queued scrobble is permanently stranded (never plaintext at rest, but never replayable either)');
+            self::assertNull($cipher->decrypt($chopped), 'the chopped envelope fails authentication — the queued scrobble is stranded (never plaintext at rest, and never replayable until the refusal budget settles it terminal)');
             $due = $store->dueClaims(50);
             self::assertSame([], array_filter($due, static fn (array $job): bool => $job['session_id'] === $sid), 'the stranded row is refused at the drain, never forwarded as garbage ciphertext');
 
@@ -816,6 +849,25 @@ final class LastfmSessionsRealDbTest extends TestCase
                 return parent::query($query, $params, $fetchmode);
             }
         };
+    }
+
+    /**
+     * Read a claim row back off the REAL table — the state/attempts/
+     * not_before_at triple the claim law writes. Named binds here (not the
+     * store's positional road): this is the suite's own observation of the
+     * column, not a statement the store issues.
+     *
+     * @return array<string, mixed>|null
+     */
+    private static function claimRowOf(string $sessionId, string $mediaItemId): ?array
+    {
+        $rows = self::db()->query(
+            'SELECT state, attempts, not_before_at FROM `lastfm_scrobble_claim` WHERE session_id = :s AND media_item_id = :m',
+            ['s' => $sessionId, 'm' => $mediaItemId]
+        );
+        self::assertIsArray($rows, 'a SELECT against the live claim table must return a row list');
+
+        return $rows[0] ?? null;
     }
 
     /**

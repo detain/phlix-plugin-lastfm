@@ -48,6 +48,33 @@ interface LastfmPlaybackStateStore
     public const CLAIM_TTL_SECONDS = 86400;
 
     /**
+     * Attempts one claim may spend before it settles `terminal`.
+     *
+     * Mirrors {@see LastfmScrobbler::MAX_SCROBBLE_ATTEMPTS} on purpose: the
+     * row has ONE bounded life whether the wire rejects it (the drain's
+     * transient leg) or the drain itself refuses it (a row it claims and
+     * then declines to dispatch — see the refusal law on
+     * {@see self::dueClaims()}). The equality is pinned in the
+     * claim-atomicity suite so the two numbers cannot drift apart
+     * (phlix-lastfm-009).
+     */
+    public const MAX_CLAIM_REFUSALS = 3;
+
+    /**
+     * Seconds a refused claim is handed back for.
+     *
+     * A refusal must move the row OUT of the due window, not leave it where
+     * it was found: the drain admits one claim per event ordered by
+     * `not_before_at`, so a row that is refused at its own maturity takes
+     * that one slot on every event and nothing else in the durable queue
+     * ever drains. The floor is wide because what a drain refuses is a
+     * WIRING state (a truncated envelope, a `v1:` row met without its
+     * cipher) — those heal on the order of a rebind or a restart, not of
+     * one playback event.
+     */
+    public const REFUSAL_BACKOFF_SECONDS = 900;
+
+    /**
      * Upsert the durable resume offset for a pair and release any prior
      * claim — a new start is authoritative (mirrors the in-process
      * rule that {@see PlaybackStarted} clears the dedupe flag). Also
@@ -131,9 +158,18 @@ interface LastfmPlaybackStateStore
      * of (the MySQL store flips `queued`→`submitting` per row and keeps the
      * ones whose UPDATE affected a row, phlix-lastfm-009): a drain that
      * dispatches what a plain SELECT returned lets two workers sign the
-     * same listen. Rows the implementation declines to use come back to
-     * `queued` with the maturity they were found at, so a strand stays
-     * re-claimable.
+     * same listen.
+     *
+     * A row the implementation claims and then declines to use is a
+     * REFUSAL, and a refusal must cost the row something (phlix-lastfm-009
+     * r1): it goes back to `queued` with one attempt spent and a maturity
+     * at least {@see self::REFUSAL_BACKOFF_SECONDS} ahead, and once it has
+     * spent {@see self::MAX_CLAIM_REFUSALS} it settles `terminal` instead.
+     * Handing it back at the maturity it was found at is not neutral — the
+     * drain admits the single oldest-due row per event, so a row refused at
+     * its own maturity re-takes that slot on every event forever, starving
+     * the whole queue and never aging out (the refresh also keeps it inside
+     * the TTL window it would otherwise escape through).
      *
      * @return list<array{session_id:string, media_item_id:string, user_id:string, session_key:string, track:string, artist:string, album:?string, timestamp:int, attempts:int}>
      */

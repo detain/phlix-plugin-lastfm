@@ -275,10 +275,19 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
      * that lands after the pair settled elsewhere writes nothing instead
      * of inverting a persisted `done` back into the retry set.
      *
-     * The flip is why a skipped row is written BACK to `queued` here with
-     * its own maturity: the strand legs below hold a claim they are not
-     * using, and leaving it `submitting` would make a recoverable wiring
-     * state invisible to every later drain until the TTL aged it out.
+     * The flip is why a skipped row must be written BACK here at all:
+     * the strand legs below hold a claim they are not using, and leaving
+     * it `submitting` would make a recoverable wiring state invisible to
+     * every later drain until the TTL aged it out. Handing it back at the
+     * maturity it was FOUND at is the mirror-image bug, though (r1
+     * finding): the candidate read orders by `not_before_at` and the drain
+     * admits ONE row per event, so a row refused at its own maturity takes
+     * that single slot on every event, starves the rest of the durable
+     * queue, and — because the write refreshes `updated_at` — never ages
+     * out through the TTL either. A refusal therefore COSTS the row: one
+     * attempt and a {@see LastfmPlaybackStateStore::REFUSAL_BACKOFF_SECONDS}
+     * maturity, until {@see LastfmPlaybackStateStore::MAX_CLAIM_REFUSALS}
+     * refusals settle it `terminal` (see {@see self::refuseClaim()}).
      *
      * Every key that leaves here has passed
      * {@see LastfmApi::normalizeSessionField()} — the repo's ONE
@@ -292,9 +301,11 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
      * A row whose key fails that boundary is not merely skipped: it is
      * written `terminal` here and logged once, because the same bytes would
      * refuse on every future drain (an auth-failed envelope and a
-     * cipher-era `v1:` row met without its cipher keep their existing
+     * cipher-era `v1:` row met without its cipher keep their
      * strand-for-re-authorization skip — both are wiring states a later
-     * drain can legitimately outlive).
+     * drain can legitimately outlive, so they are costed through
+     * {@see self::refuseClaim()} and settle `terminal` only once the
+     * refusal budget is spent).
      *
      * @return list<array{session_id:string, media_item_id:string, user_id:string, session_key:string, track:string, artist:string, album:?string, timestamp:int, attempts:int}>
      */
@@ -302,10 +313,11 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
     {
         // Candidates only: nothing here is owned until the flip below, so
         // two workers may read the same row and exactly one of them drains
-        // it. `not_before_at` comes along so a row this caller declines to
-        // use can be handed back with the maturity it was found at.
+        // it. `not_before_at` stays in the WHERE/ORDER BY (it is the due
+        // window and the queue order) but leaves the payload: a refusal is
+        // no longer handed back at the maturity it was found at.
         $rows = $this->db->query(
-            'SELECT session_id, media_item_id, user_id, session_key, track, artist, album, scrobble_timestamp, attempts, not_before_at
+            'SELECT session_id, media_item_id, user_id, session_key, track, artist, album, scrobble_timestamp, attempts
              FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`
              WHERE state = \'queued\'
                AND not_before_at <= UNIX_TIMESTAMP()
@@ -352,12 +364,11 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
                 continue;
             }
 
-            /** @var mixed $notBeforeAt */
-            $notBeforeAt = $row['not_before_at'] ?? 0;
-            // The maturity and attempt count the row was FOUND at: what a
-            // strand leg hands back, so a skipped claim is no worse off
-            // than it was before this caller read it.
-            $foundAt = is_numeric($notBeforeAt) ? (int) $notBeforeAt : 0;
+            // The attempt count the row was FOUND at, which a refusal
+            // charges one against: the bounded life belongs to the row that
+            // was refused, not to some earlier worker's replay. The maturity
+            // it was found at is deliberately NOT carried along any more —
+            // a refusal no longer hands the row back at it.
             $foundAttempts = (int) $attempts;
 
             // Flip-and-fetch (phlix-lastfm-009): ownership is bought with
@@ -372,7 +383,7 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
             // LastfmSessionRepository::findByUserId): one shape decision on
             // the stored bytes, the OPENED plaintext is what flows on.
             if (!is_string($sessionKey) || $sessionKey === '') {
-                $this->markQueued($sessionId, $mediaItemId, $foundAttempts, $foundAt);
+                $this->refuseClaim($sessionId, $mediaItemId, $foundAttempts);
 
                 continue;
             }
@@ -384,9 +395,10 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
                     // truncated it): strand that one row for
                     // re-authorization — never forward ciphertext to the
                     // signer, never fail the whole drain over one row. The
-                    // strand is handed back as `queued` because this caller
-                    // holds the claim it just refused to use.
-                    $this->markQueued($sessionId, $mediaItemId, $foundAttempts, $foundAt);
+                    // caller holds the claim it just refused, so the strand
+                    // is paid for (see refuseClaim): a row handed back at its
+                    // own maturity re-takes the single drain slot forever.
+                    $this->refuseClaim($sessionId, $mediaItemId, $foundAttempts);
 
                     continue;
                 }
@@ -395,9 +407,9 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
                 // A cipher-era row met by a store WITHOUT its cipher (a
                 // mid-migration wiring mismatch): refuse outright rather
                 // than hand raw `v1:` bytes upstream (finding -043 class).
-                // Wiring states a keyed rebind can outlive, so the row
-                // returns to the queue rather than riding on as `submitting`.
-                $this->markQueued($sessionId, $mediaItemId, $foundAttempts, $foundAt);
+                // A wiring state a keyed rebind can outlive, so the row
+                // returns to the queue — costed, not where it stood.
+                $this->refuseClaim($sessionId, $mediaItemId, $foundAttempts);
 
                 continue;
             }
@@ -501,6 +513,53 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
         );
 
         return is_numeric($affected) && (int) $affected === 1;
+    }
+
+    /**
+     * Hand back a claim this caller took and then refused to use (r1 cure).
+     *
+     * The refusal legs in {@see self::dueClaims()} hold a row they flipped
+     * to `submitting` and will not dispatch — a wiring state a later drain
+     * can outlive (a `v1:` row met without its cipher, an envelope that
+     * fails authentication, an empty key). Releasing it back to `queued` at
+     * the maturity it was FOUND at is what wedges the queue (r1 major 1):
+     * the candidate read is `ORDER BY not_before_at ASC` and the drain
+     * admits ONE row per event, so a row refused at its own maturity takes
+     * that one slot on every event and nothing else in the durable queue
+     * ever drains; the write also refreshes `updated_at`, so the row stays
+     * inside the TTL window it would otherwise age out of, and because the
+     * attempt count was handed back verbatim it could never reach
+     * `MAX_SCROBBLE_ATTEMPTS` either.
+     *
+     * The cure is that a refusal COSTS the row, exactly like a wire failure
+     * costs it: one attempt spent and a maturity a full
+     * {@see LastfmPlaybackStateStore::REFUSAL_BACKOFF_SECONDS} ahead, which
+     * moves it off the head of the queue so the next event admits someone
+     * else. Once it has spent {@see LastfmPlaybackStateStore::MAX_CLAIM_REFUSALS}
+     * refusals the row settles `terminal` instead of re-queuing — the same
+     * bounded life the transient-retry path gives a doomed pair — so a
+     * wiring state that never heals cannot live in the table forever.
+     *
+     * Both writes are predicated on `submitting` (phlix-lastfm-009): the
+     * caller owns the row it is costing, and a row another worker already
+     * settled is left at that verdict.
+     */
+    private function refuseClaim(string $sessionId, string $mediaItemId, int $foundAttempts): void
+    {
+        $refusals = $foundAttempts + 1;
+
+        if ($refusals >= self::MAX_CLAIM_REFUSALS) {
+            $this->markTerminal($sessionId, $mediaItemId);
+
+            return;
+        }
+
+        $this->markQueued(
+            $sessionId,
+            $mediaItemId,
+            $refusals,
+            time() + self::REFUSAL_BACKOFF_SECONDS,
+        );
     }
 
     /**

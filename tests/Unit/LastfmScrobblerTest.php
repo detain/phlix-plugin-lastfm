@@ -677,9 +677,10 @@ final class LastfmScrobblerTest extends TestCase
 
     /**
      * phlix-lastfm-014 durable twin: dueClaims fetches the whole batch
-     * BEFORE the loop, so the same mid-batch guard must stop the durable
-     * drain from re-dispatching a user's remaining claims after their
-     * session was just purged (and their claims just wiped).
+     * BEFORE the loop (it then flips only the rows it hands out, per 009),
+     * so the same mid-batch guard must stop the durable drain from
+     * re-dispatching a user's remaining claims after their session was
+     * just purged (and their claims just wiped).
      */
     public function testDurableMidBatchPurgeSkipsRemainingClaims(): void
     {
@@ -1577,6 +1578,84 @@ final class LastfmScrobblerTest extends TestCase
         $this->assertGreaterThanOrEqual(time() + 59, $store->claims['s-old|m-old2']['not_before_at']);
     }
 
+    /**
+     * r1 minor 2: a claim the drain TOOK and then failed to ANSWER is
+     * handed back, not left `submitting`.
+     *
+     * After the 009 ownership flip an un-answered claim is not merely
+     * pending — `dueClaims()` reads `queued` only, so a row abandoned in
+     * `submitting` by a throw inside its own answer is lost until the TTL
+     * deletes it, where pre-cure (a pure-read drain) a later stop event
+     * replayed it. So the row's answer is a guarded leg of its own: the
+     * throw spends an attempt and buys the backoff, exactly like the
+     * transient wire failure above, and the drain stays healthy enough to
+     * keep going (the outer "state store unavailable" line is the store
+     * being unreachable, which this is not).
+     */
+    public function testDurableDrainHandBacksAClaimItsAnswerThrewOn(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $store->claims['s-old|m-old2'] = self::claimRow('queued', 'u1', 'SK', 'Old Song', 'Artist', 1, time() - 1);
+        $this->stubConnectedSession();
+        $this->api->expects(self::exactly(1))->method('scrobble')
+            ->willThrowException(new \RuntimeException('signing exploded'));
+
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        $scrobbler = $this->buildScrobbler($this->track(200), $this->warningCollector($warnings), null, $store);
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(10), true));
+
+        $this->assertSame('queued', $store->readClaimState('s-old', 'm-old2'), 'the claim this drain took but could not answer goes back to the queue — nothing ever re-claims a submitting row');
+        $this->assertSame(2, $store->claims['s-old|m-old2']['attempts'], 'the unanswered attempt is spent, so a row that throws forever cannot hold the queue open');
+        $this->assertGreaterThanOrEqual(time() + 59, $store->claims['s-old|m-old2']['not_before_at'], 'the hand-back respects the retry floor, not an immediate replay');
+
+        $unanswered = array_values(array_filter(
+            $warnings,
+            static fn (array $w): bool => $w['message'] === "Last.fm durable claim unanswered by the drain — the row keeps its remaining attempts",
+        ));
+        $this->assertCount(1, $unanswered, 'the lost answer is announced once');
+        $this->assertSame('queued', $unanswered[0]['context']['verdict']);
+        $this->assertSame('RuntimeException', $unanswered[0]['context']['exception']);
+        $this->assertSame('m-old2', $unanswered[0]['context']['media_item_id']);
+        $this->assertArrayNotHasKey('track', $unanswered[0]['context'], 'the privacy pins of every other drain line hold here too');
+        $this->assertNotContains(
+            'Last.fm scrobble state store unavailable — falling back to in-process state',
+            array_column($warnings, 'message'),
+            'a per-row throw is not the store being down',
+        );
+    }
+
+    /** The same throw leg settles the row `terminal` once its attempts are spent. */
+    public function testDurableDrainSettlesAThrowingClaimTerminalWhenAttemptsAreSpent(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $store->claims['s-old|m-old2'] = self::claimRow(
+            'queued',
+            'u1',
+            'SK',
+            'Old Song',
+            'Artist',
+            LastfmScrobbler::MAX_SCROBBLE_ATTEMPTS - 1,
+            time() - 1,
+        );
+        $this->stubConnectedSession();
+        $this->api->expects(self::exactly(1))->method('scrobble')
+            ->willThrowException(new \RuntimeException('signing exploded'));
+
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        $scrobbler = $this->buildScrobbler($this->track(200), $this->warningCollector($warnings), null, $store);
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(10), true));
+
+        $this->assertSame('terminal', $store->readClaimState('s-old', 'm-old2'), 'the last unanswered attempt closes the pair instead of re-queueing it');
+        $unanswered = array_values(array_filter(
+            $warnings,
+            static fn (array $w): bool => str_starts_with($w['message'], 'Last.fm durable claim unanswered by the drain'),
+        ));
+        $this->assertCount(1, $unanswered);
+        $this->assertSame('terminal', $unanswered[0]['context']['verdict']);
+    }
+
     /** Durable mode + unknown start: refuse, warn, and claim NOTHING. */
     public function testDurableUnknownStartRefusesWithoutClaiming(): void
     {
@@ -2139,7 +2218,8 @@ final class LastfmScrobblerTest extends TestCase
     /**
      * 004 COUNT budget (durable): dueClaims is fetched with the per-event
      * cap (ONE under 004), so a gated event replays at most one claim; the
-     * excess simply never leaves 'queued' (dueClaims is a pure read).
+     * excess simply never leaves 'queued' (dueClaims hands out only what it
+     * flipped, and the cap admits one).
      */
     public function testDurableDrainAdmitsAtMostTheCountBudget(): void
     {
@@ -2168,7 +2248,7 @@ final class LastfmScrobblerTest extends TestCase
         $this->assertSame(['Old Song 1'], $dispatched, 'the earliest due claim is the admitted replay');
         $this->assertSame('done', $store->readClaimState('s-old1', 'm-old1'));
         for ($i = 2; $i <= 8; $i++) {
-            $this->assertSame('queued', $store->readClaimState('s-old' . $i, 'm-old' . $i), 'the excess stays due');
+            $this->assertSame('queued', $store->readClaimState('s-old' . $i, 'm-old' . $i), 'the excess was never flipped, so it stays due');
             $this->assertSame(1, $store->claims['s-old' . $i . '|m-old' . $i]['attempts']);
         }
     }
@@ -2228,7 +2308,7 @@ final class LastfmScrobblerTest extends TestCase
         $this->assertSame(1, $calls, 'one admitted replay per event — nothing beyond the in-flight claim runs');
         $this->assertSame('done', $store->readClaimState('s-old1', 'm-old1'));
         for ($i = 2; $i <= 6; $i++) {
-            $this->assertSame('queued', $store->readClaimState('s-old' . $i, 'm-old' . $i), 'the skipped rows stay due');
+            $this->assertSame('queued', $store->readClaimState('s-old' . $i, 'm-old' . $i), 'the rows past the one admission were never claimed, so they stay due');
             $this->assertSame(1, $store->claims['s-old' . $i . '|m-old' . $i]['attempts']);
         }
         // With one admission per event the loop never reaches a second

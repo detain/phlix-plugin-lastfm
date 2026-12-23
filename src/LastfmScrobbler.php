@@ -1607,14 +1607,19 @@ class LastfmScrobbler
      * due. What this call DID hand out it also owns: dueClaims claims
      * each row it returns (phlix-lastfm-009), so a row skipped by the
      * mid-drain guards below sits `submitting` for this worker's verdict
-     * (or the TTL) rather than riding back into another drain.
+     * (or the TTL) rather than riding back into another drain; what a row
+     * this call fails to ANSWER costs is stated on
+     * {@see self::handBackUnansweredClaim()}.
      * Attempt semantics mirror {@see self::drainRetryQueue()}; the submit
      * tuple (session-key snapshot, timestamp) persisted at queueing time
-     * makes the replay Last.fm-dedup-identical. A throw costs one warning
-     * and loses nothing but the answer: the claimed rows stay `submitting`
-     * until the TTL, exactly like a crash between the live claimPair and
-     * its verdict — the ownership flip is what buys the cross-worker
-     * single-dispatch, and an un-answered claim is its accepted cost.
+     * makes the replay Last.fm-dedup-identical. A throw inside one row's
+     * answer no longer costs the listen (r1 minor 2): the claim this call
+     * flipped is handed back to `queued` with an attempt spent by
+     * {@see self::handBackUnansweredClaim()}, because after the ownership
+     * flip an un-answered claim is not merely pending — nothing ever
+     * re-claims a `submitting` row, so losing the answer loses the row
+     * until the TTL deletes it. Only a throw that outlives THAT write (the
+     * store itself is unreachable) falls to the outer containment.
      */
     private function drainDurableClaims(): void
     {
@@ -1653,54 +1658,67 @@ class LastfmScrobbler
                     ]);
                     break;
                 }
-                $outcome = $this->api->scrobble(
-                    $job['session_key'],
-                    $job['track'],
-                    $job['artist'],
-                    $job['album'],
-                    $job['timestamp'],
-                );
-                $this->recordScrobbleOutcome($outcome);
-                if ($outcome->success) {
-                    $store->markDone($job['session_id'], $job['media_item_id']);
-                    continue;
-                }
-                $this->logger->warning('Last.fm queued scrobble attempt failed', $outcome->logContext() + [
-                    'user_id'  => $job['user_id'],
-                    'attempts' => $job['attempts'],
-                ]);
-                if ($outcome->isInvalidSignature()) {
-                    $this->warnInvalidSignatureConfig($outcome, 'drain', (string) $job['user_id']);
-                }
-                if ($outcome->isInvalidSession()) {
-                    if ($this->purgeSessionIfInvalid($outcome, $job['user_id'], $job['session_key'])) {
-                        $purgedDuringDrain[$job['user_id']] = true;
-                    }
-                    try {
-                        $store->releaseClaim($job['session_id'], $job['media_item_id']);
-                    } catch (\Throwable) {
-                    }
-                    continue;
-                }
-                if ($outcome->transient && $job['attempts'] < self::MAX_SCROBBLE_ATTEMPTS) {
-                    $store->markQueued(
-                        $job['session_id'],
-                        $job['media_item_id'],
-                        $job['attempts'] + 1,
-                        (int) ceil(time() + self::retryBackoffSeconds($outcome->retryAfterSeconds)),
+                // r1 minor 2: the flip bought ownership BEFORE any of this,
+                // so a throw anywhere below left the row `submitting` with
+                // no verdict — nothing in the codebase re-claims a
+                // `submitting` row, so the listen was LOST where pre-cure it
+                // stayed `queued` and a later stop replayed it. Answering
+                // one claim is therefore its own guarded leg, and its
+                // failure hands the row back costed. A hand-back that itself
+                // throws escapes to the outer containment, which is the
+                // right verdict: the store is down, stop draining.
+                try {
+                    $outcome = $this->api->scrobble(
+                        $job['session_key'],
+                        $job['track'],
+                        $job['artist'],
+                        $job['album'],
+                        $job['timestamp'],
                     );
-                    continue;
+                    $this->recordScrobbleOutcome($outcome);
+                    if ($outcome->success) {
+                        $store->markDone($job['session_id'], $job['media_item_id']);
+                        continue;
+                    }
+                    $this->logger->warning('Last.fm queued scrobble attempt failed', $outcome->logContext() + [
+                        'user_id'  => $job['user_id'],
+                        'attempts' => $job['attempts'],
+                    ]);
+                    if ($outcome->isInvalidSignature()) {
+                        $this->warnInvalidSignatureConfig($outcome, 'drain', (string) $job['user_id']);
+                    }
+                    if ($outcome->isInvalidSession()) {
+                        if ($this->purgeSessionIfInvalid($outcome, $job['user_id'], $job['session_key'])) {
+                            $purgedDuringDrain[$job['user_id']] = true;
+                        }
+                        try {
+                            $store->releaseClaim($job['session_id'], $job['media_item_id']);
+                        } catch (\Throwable) {
+                        }
+                        continue;
+                    }
+                    if ($outcome->transient && $job['attempts'] < self::MAX_SCROBBLE_ATTEMPTS) {
+                        $store->markQueued(
+                            $job['session_id'],
+                            $job['media_item_id'],
+                            $job['attempts'] + 1,
+                            (int) ceil(time() + self::retryBackoffSeconds($outcome->retryAfterSeconds)),
+                        );
+                        continue;
+                    }
+                    // Terminal / exhausted: mark so the pair stops re-dispatching
+                    // (019 law); the WARNING carries NO track/artist (privacy
+                    // pins mirrored from the in-process drain).
+                    $store->markTerminal($job['session_id'], $job['media_item_id']);
+                    $this->logger->warning('Last.fm queued scrobble dropped after exhausting retries', [
+                        'user_id'       => $job['user_id'],
+                        'attempts'      => $job['attempts'],
+                        'media_item_id' => $job['media_item_id'],
+                        'max_attempts'  => self::MAX_SCROBBLE_ATTEMPTS,
+                    ]);
+                } catch (\Throwable $t) {
+                    $this->handBackUnansweredClaim($store, $job, $t);
                 }
-                // Terminal / exhausted: mark so the pair stops re-dispatching
-                // (019 law); the WARNING carries NO track/artist (privacy
-                // pins mirrored from the in-process drain).
-                $store->markTerminal($job['session_id'], $job['media_item_id']);
-                $this->logger->warning('Last.fm queued scrobble dropped after exhausting retries', [
-                    'user_id'       => $job['user_id'],
-                    'attempts'      => $job['attempts'],
-                    'media_item_id' => $job['media_item_id'],
-                    'max_attempts'  => self::MAX_SCROBBLE_ATTEMPTS,
-                ]);
             }
         } catch (\Throwable $t) {
             $this->logger->warning('Last.fm scrobble state store unavailable — falling back to in-process state', [
@@ -1709,6 +1727,55 @@ class LastfmScrobbler
                 'error'     => LogSafety::boundedMessage($t),
             ]);
         }
+    }
+
+    /**
+     * Put a claim the drain took but could not answer back where a later
+     * event can find it (r1 minor 2).
+     *
+     * The row lies `submitting` under this caller's flip with no verdict on
+     * it, and `dueClaims()` reads `queued` only — left alone, the durable
+     * queue loses the listen until the TTL deletes the row. So the hand-back
+     * mirrors the transient-failure leg exactly: one attempt spent, a
+     * backoff maturity, and the terminal verdict once the attempt budget is
+     * gone (the same bounded life the wire gives a doomed pair, so a row
+     * that throws on every event cannot occupy the queue forever).
+     *
+     * Every write here is predicated on `submitting` (phlix-lastfm-009), so
+     * a claim that DID settle before the throw — the verdict landed and the
+     * statement after it exploded — keeps that verdict: a hand-back can
+     * never re-open a `done`.
+     *
+     * A hand-back that throws is deliberately NOT contained: that is the
+     * store being unreachable, which is the outer leg's business.
+     *
+     * @param array{session_id:string, media_item_id:string, user_id:string, session_key:string, track:string, artist:string, album:?string, timestamp:int, attempts:int} $job
+     */
+    private function handBackUnansweredClaim(LastfmPlaybackStateStore $store, array $job, \Throwable $t): void
+    {
+        $attempts = $job['attempts'] + 1;
+        $exhausted = $attempts >= self::MAX_SCROBBLE_ATTEMPTS;
+        if ($exhausted) {
+            $store->markTerminal($job['session_id'], $job['media_item_id']);
+        } else {
+            $store->markQueued(
+                $job['session_id'],
+                $job['media_item_id'],
+                $attempts,
+                (int) ceil(time() + self::retryBackoffSeconds(null)),
+            );
+        }
+
+        // NO track/artist: the privacy pins of every other drain line.
+        $this->logger->warning('Last.fm durable claim unanswered by the drain — the row keeps its remaining attempts', [
+            'user_id'       => $job['user_id'],
+            'media_item_id' => $job['media_item_id'],
+            'attempts'      => $attempts,
+            'max_attempts'  => self::MAX_SCROBBLE_ATTEMPTS,
+            'verdict'       => $exhausted ? 'terminal' : 'queued',
+            'exception'     => get_class($t),
+            'error'         => LogSafety::boundedMessage($t),
+        ]);
     }
 
     /**
