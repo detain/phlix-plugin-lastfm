@@ -16,11 +16,17 @@ Connects a Phlix server to your Last.fm account:
   enforcing Last.fm's official rule (track longer than 30 seconds **and** more
   than 50% *played*) measured from where playback started on this server, so
   resuming a half-finished track cannot credit its unplayed beginning.
-- **Per-user connection** — connects each Phlix user to Last.fm through the
-  **web-auth** flow served by the host: the host performs the authorize +
-  callback handshake and persists one session key per user into
+- **Connection — admin-only, one account today** — the Last.fm link is made
+  through the **web-auth** flow served by the host: the host performs the
+  authorize + callback handshake and persists one session key per user into
   `lastfm_sessions`; the plugin signs authenticated calls with your shared
-  secret and consumes those stored session keys when scrobbling.
+  secret and consumes those stored session keys when scrobbling. Both
+  handshake routes are registered behind the host's `AdminMiddleware` and the
+  only surface that drives them is the admin **Services** page, so a member
+  cannot connect their own account: one Connect run links **the admin who
+  performed it**, and that is the only user whose playback scrobbles. The
+  per-user row shape is the schema's capacity, not a member-facing promise —
+  see Connect below.
 
 It subscribes to `phlix.playback.started` and `phlix.playback.stopped`.
 
@@ -87,16 +93,24 @@ Configure these in the Phlix admin **Plugins → Configure** dialog.
 > dialog values above are the **only** source the scrobbler reads: the plugin
 > builds its request-signing client solely from its own settings blob. The
 > host's web-auth handshake is a separate consumer — it reads the legacy global
-> `lastfm.api_key` / `lastfm.shared_secret` settings (applied over
-> `config/lastfm.php`) and never consults this dialog. That dual surface is
-> being retired pending the host-side ruling (phlix-server S-34); until it
-> lands, **keep both stores holding identical `api_key` and `shared_secret`
-> values.** If they diverge:
+> overlay only: the `lastfm.api_key` / `lastfm.shared_secret` / `lastfm.enabled`
+> rows in the host's `server_settings` store, applied over `config/lastfm.php`
+> (which itself pulls `LASTFM_API_KEY` / `LASTFM_SHARED_SECRET` /
+> `LASTFM_ENABLED` from the environment), and never consults this dialog. That
+> dual surface is being retired pending the host-side ruling (phlix-server
+> S-34); until it lands, **keep both stores holding identical `api_key` and
+> `shared_secret` values.** The overlay is also **baked at boot** — the
+> handshake controller is built when its routes are registered — so after
+> filling or editing it, **restart the server** before clicking Connect.
+> If they diverge:
 >
-> - **Host overlay filled, dialog empty** — the UI shows Connected, but the
->   plugin is not usable and nothing scrobbles.
+> - **Host overlay filled, dialog empty** — the UI shows Connected (the status
+>   endpoint re-reads the overlay per request), but the plugin is not usable
+>   and nothing scrobbles.
 > - **Dialog filled, host overlay empty** — Connect fails: the handshake has
->   no API key with which to start the auth request.
+>   no API key with which to start the auth request, and the browser bounces
+>   to `/app/admin/services?lastfm=not_configured`. Provision the overlay
+>   (`server_settings lastfm.*` or the `LASTFM_*` env) and restart.
 > - **Both filled but different** — the session key is minted under the host's
 >   pair while scrobbles are signed with the dialog's copy: every scrobble is
 >   rejected with Last.fm error 13 (`INVALID_SIGNATURE`) — a terminal config
@@ -115,7 +129,11 @@ Configure these in the Phlix admin **Plugins → Configure** dialog.
 > `GET /api/v1/oauth/lastfm` and `GET /api/v1/oauth/lastfm/callback`.
 > The `cb=` URL the host sends to Last.fm is resolved by the estate
 > `CallbackUrl` allowlist law — **never blindly from the request `Host:`**:
-> an operator-written `callback_url` in the host's plugin-settings store counts
+> an operator-set `callback_url` counts only when it comes from the host's
+> env/config-file — `LASTFM_CALLBACK_URL`, read by `config/lastfm.php`. It is
+> **not** a dialog field, and the settings overlay map carries no
+> `lastfm.callback_url` key, so nothing written through the admin UI or the
+> plugin-settings store is ever consulted here. A set value counts
 > only if it is absolute *and* its path is exactly
 > `/api/v1/oauth/lastfm/callback`, and otherwise the request host is trusted
 > only when it matches the server's `PHLIX_DOMAIN` exactly (the value
@@ -123,15 +141,16 @@ Configure these in the Phlix admin **Plugins → Configure** dialog.
 > neither branch yields a trusted callback, Connect fails closed: the browser
 > bounces to `/app/admin/services?lastfm=not_configured` and no auth request is
 > minted. The plugin manifest itself declares no `callback_url` setting.
-> Per-user session keys are stored in `lastfm_sessions` and consumed by the
-> scrobbler.
+> Session keys are stored in `lastfm_sessions` per user row and consumed by the
+> scrobbler — but the handshake is admin-gated, so today only the connecting
+> admin ever has a row (see Connect below).
 
 ### Where to get your credentials
 
 1. Sign in to Last.fm and open [**Create an API account**](https://www.last.fm/api/account/create).
 2. Fill in the application name/description. For the **Callback URL**,
    register the exact URL the host will send as `cb=` — under the default
-   (no `callback_url` override) that is
+   (no `LASTFM_CALLBACK_URL` override) that is
    `https://<PHLIX_DOMAIN>/api/v1/oauth/lastfm/callback`, where
    `<PHLIX_DOMAIN>` is the server's allowlisted host exactly as configured
    (including its port if that value carries one). The host sends that URL on
@@ -200,31 +219,55 @@ keys — protect the database accordingly, and note that revoking access on
 the Last.fm account page invalidates a leaked key (the plugin's self-heal
 and the host's reconnect paths delete or replace the row).
 
-## Connect (per-user web auth)
+## Connect (admin-only web auth)
 
-With `enabled`, `api_key` and `shared_secret` configured, the account link is
-driven entirely by the **host** — the plugin never touches the handshake, it
-only consumes the rows the host persists. The journey:
+Two preconditions the dialog cannot satisfy on its own:
+
+1. **The legacy overlay must supply the credentials.** The host's handshake
+   gate reads only the global overlay — `server_settings` `lastfm.api_key` /
+   `lastfm.shared_secret` / `lastfm.enabled`, applied over `config/lastfm.php`
+   (`LASTFM_*` env) — never this plugin's dialog. Fill the overlay with the
+   same values as the dialog.
+2. **Then restart the server.** The overlay and the env are read once, at
+   boot, when the OAuth routes are registered; an overlay filled (or edited)
+   without a restart still bounces, because the running gate holds the old
+   config.
+
+The link is also **admin-only**: both handshake routes sit behind the host's
+`AdminMiddleware` and the only surface that drives them is the admin
+**Services** page, so a non-admin member is refused before any auth request is
+minted — members cannot connect their own accounts. One Connect run links
+**the admin who performed it**, and since the scrobbler submits only for a
+user who has a session row, every listener's plays scrobble to that **one**
+Last.fm account (a member with no row scrobbles nothing). The per-user
+`lastfm_sessions` shape is the schema's capacity for a future member-facing
+flow, not a promise of one today.
+
+With the overlay provisioned, the server restarted, and `enabled`, `api_key`
+and `shared_secret` configured, the account link is driven entirely by the
+**host** — the plugin never touches the handshake, it only consumes the rows
+the host persists. The journey:
 
 1. **Authorize** — `GET /api/v1/oauth/lastfm` resolves the callback per the
    allowlist law above, mints a CSRF `state`, and 302s the browser to
    `https://www.last.fm/api/auth/?api_key=…&cb=<resolved-callback>?state=…`.
-   If the config is unusable or no trusted callback can be derived, the click
+   If the boot-baked config is unusable — no overlay, or an overlay filled
+   without the restart above — or no trusted callback can be derived, the click
    bounces to `/app/admin/services?lastfm=not_configured` **before** any state
    is seeded — that bounce is itself a silent-disable signal (see
    Troubleshooting).
-2. **Allow on Last.fm** — the user approves the connection; Last.fm redirects
-   back to the registered callback with `&token=` appended.
+2. **Allow on Last.fm** — the connecting admin approves the connection;
+   Last.fm redirects back to the registered callback with `&token=` appended.
 3. **Callback** — `GET /api/v1/oauth/lastfm/callback` validates `state`
    first (unknown, expired, or cookie-mismatched states are refused before any
    token exchange happens), then exchanges the token via Last.fm
-   `auth.getSession` and upserts one session-key row for **the user whose
+   `auth.getSession` and upserts one session-key row for **the admin whose
    browser session initiated step 1** into `lastfm_sessions`.
 4. **Result** — 302 back to `/app/admin/services?lastfm=connected` on success;
    `?lastfm=error` on a missing/invalid token, a failed exchange, a forged or
    expired `state`, or config that stopped being usable mid-handshake.
 
-A freshly connected user can take up to 60 seconds to scrobble if this worker
+A freshly connected admin can take up to 60 seconds to scrobble if this worker
 had recently cached their no-session state (`NEGATIVE_SESSION_CACHE_SECONDS`);
 the cache self-heals on that TTL. The invalid-session self-heal (the
 session-cleared path in Troubleshooting) purges a cached absence immediately;
@@ -234,8 +277,14 @@ ages out on the same TTL.
 ## Verify
 
 - **Connection state** — `GET /api/v1/admin/services/lastfm/status` (admin
-  auth) answers `{"connected": true, "username": "<last.fm user>",
-  "api_key_set": true}`; the host's Services page reflects it.
+  auth) answers `{"connected": true, "username": "3f2a9c14-…", "api_key_set":
+  true}`. The host stores no Last.fm display name for this flow: `username`
+  echoes the operator-set `LASTFM_USERNAME` when one exists and otherwise the
+  **UUID of the connected user** — a UUID in that field is the expected
+  answer, not a broken lookup. `connected` is keyed to the **requesting**
+  admin's own row, and `api_key_set` re-reads the overlay per request, so it
+  can report true while the boot-baked Connect gate still bounces until a
+  restart. The host's Services page reflects it.
   `POST /api/v1/admin/services/lastfm/disconnect` deletes the stored session
   row.
 - **Enable** — a successful enable logs one `info` line, `Last.fm plugin
@@ -303,7 +352,7 @@ quoted verbatim from `src/`):
 | `Last.fm migration runner not registered in container, skipping` (debug) | No DDL runner in the container, so the deferred schema-ensure is skipped entirely | Host-side registration problem; tables are never ensured for this deployment |
 | `Last.fm migration runner failed — schema ensure stays pending for the next event` (warning) | The lazy `CREATE TABLE` for `lastfm_sessions` failed on the first playback event — most commonly the server's DB user lacks `CREATE` privilege (reconciling a legacy `CHAR(36)` `user_id` also needs `ALTER`) | Grant `CREATE` (plus `ALTER` on legacy installs) to the server DB user; the ensure retries on the next event and never blocks boot |
 | `Last.fm scrobble refused: start offset unknown — refusing to credit the full playhead` (warning) | A stop arrived with no recorded start for that (session, item) pair — e.g. the server restarted mid-play, the in-process start LRU (`MAX_START_CACHE`, 256 entries) rolled over, or the durable store lost the row | Expected for orphaned stops; a fresh play start re-seeds the offset and scrobbles normally |
-| `Last.fm session cleared — the API rejected the stored session key; reconnect required` (warning) | Last.fm returned invalid-session envelope error 9, 17 or 88: the stored key is dead (revoked or out of sync), so the plugin deletes the row and drops that user's queued scrobbles and claims | Have that user run Connect again — after the reconnect, expect up to the 60 s negative-cache window above |
+| `Last.fm session cleared — the API rejected the stored session key; reconnect required` (warning) | Last.fm returned invalid-session envelope error 9, 17 or 88: the stored key is dead (revoked or out of sync), so the plugin deletes the row and drops that user's queued scrobbles and claims | Have an admin run Connect again — the row is re-minted for whoever initiates the handshake, and the handshake is admin-only (see Connect above); after the reconnect, expect up to the 60 s negative-cache window above |
 | `Last.fm INVALID_SIGNATURE — configured API secret pairing is broken; fix config, no reconnect can heal it; stored session NOT purged` (error) | Envelope error 13: the configured `shared_secret` does not pair with `api_key` (or was rotated on Last.fm without updating here). The session is deliberately **not** purged — reconnecting cannot fix a config fault | Re-copy the shared secret from the Last.fm API account page into `shared_secret` |
 | `Last.fm scrobble circuit breaker open — dispatch paused after consecutive transient failures` (warning) | 5 consecutive transient failures tripped the per-process breaker; scrobble dispatch is paused for 300 s (skips are logged at debug as `Last.fm scrobble dispatch skipped: circuit breaker open`) | Normally self-heals after the cooldown; if it recurs, check Last.fm status and your aggregate per-key rate (N workers × 0.2 s floor) |
 | `Last.fm scrobble retry queue overflow — oldest submission dropped` (warning) | More than 50 failed submissions were pending in one worker's in-process queue | Reduce per-key pressure (fewer workers per Last.fm account, or accept drops); see Limits above |
@@ -314,8 +363,11 @@ Connect has one **log-free** silent disable: a bounce landing on
 `/app/admin/services?lastfm=not_configured` means either the config is not
 usable or the host refused to derive a trusted callback — verify the
 `PHLIX_DOMAIN` value matches the host you browse to (see the blockquote under
-Settings), or set an exact-path `callback_url` override in the host's plugin
-settings.
+Settings), or set an exact-path `callback_url` in the host's env/config-file
+(`LASTFM_CALLBACK_URL`) — it is not a dialog or plugin-settings key. A third
+cause is the boot-bake: the overlay is filled but the server has not been
+restarted since, so the running handshake still sees the old config (see
+Connect above).
 
 ## Development
 
