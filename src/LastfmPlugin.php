@@ -851,6 +851,29 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * Build the track-metadata resolver. We deliberately do not require
      * a hard dependency on `ItemRepository` so plugin tests can stub it.
      *
+     * Duration and artist are sourced from `metadata_json` (finding
+     * lastfm-001, S-lastfm-001): the host resolves tracks through
+     * `ItemRepository::findById()`, which is `SELECT * FROM media_items`
+     * hydrated by `hydrateItem()` (phlix-server
+     * src/Media/Library/ItemRepository.php:327-345, :4114-4123) — and the
+     * media_items table (phlix-server migrations/001_initial_schema.sql:40-55
+     * plus every later ADD COLUMN leg) carries NO duration column and NO
+     * artist column. `duration_ticks` exists only on playback_state /
+     * watch_history, so the pre-fix read of `$row['duration_ticks']` was
+     * always null on a real host row → `meetsScrobbleRules` refused the
+     * null → scrobbles never dispatched; the adjacent `$row['artist']`
+     * belt was never populated either. Durations live in metadata_json
+     * under the ingestor's key: `duration_seconds` (MediaScanner probe
+     * arm), `duration_secs` (AudioScanner music arm, float-valued) or
+     * `duration_ms` (audiobook ingest). They are mapped through the
+     * package's single unit naming ({@see PlaybackTicks}): seconds are
+     * converted to ticks and back via {@see PlaybackTicks::fromSeconds()}
+     * / {@see PlaybackTicks::toSeconds()}, so a float-seconds value
+     * truncates toward zero exactly like a tick count and a future
+     * contract change stays one file. An unparsed / absent / non-numeric /
+     * non-positive duration stays null — the honest "unknown" arm the
+     * scrobbler refuses, never an invented length.
+     *
      * @return callable(string): ?array{title: string, artist: string, album: ?string, duration_seconds: ?int}
      */
     private function resolveTrackResolver(ContainerInterface $container): callable
@@ -872,22 +895,78 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
             }
             /** @var array<string, mixed> $meta */
             $meta = is_array($row['metadata'] ?? null) ? $row['metadata'] : [];
+            if ($meta === [] && is_string($row['metadata_json'] ?? null)) {
+                // Defensive leg: the host always hands over hydrateItem()'s
+                // decoded `metadata`, but the seat's acceptance names
+                // metadata_json as the source — a raw SELECT * row must map
+                // through the JSON column too rather than resolve to null.
+                /** @var mixed $decoded */
+                $decoded = json_decode($row['metadata_json'], true);
+                $meta = is_array($decoded) ? $decoded : [];
+            }
             $title = is_string($row['name'] ?? null) ? $row['name'] : null;
-            $artist = is_string($meta['artist'] ?? null) ? $meta['artist']
-                : (is_string($row['artist'] ?? null) ? $row['artist'] : null);
+            // metadata_json only: media_items has no `artist` column, so the
+            // old top-level belt was dead code (finding lastfm-001).
+            $artist = is_string($meta['artist'] ?? null) ? $meta['artist'] : null;
             if ($title === null || $artist === null) {
                 return null;
             }
-            $durationTicksRaw = $row['duration_ticks'] ?? 0;
-            $durationTicks = is_numeric($durationTicksRaw) ? (int) $durationTicksRaw : 0;
+            $durationTicks = self::metadataDurationTicks($meta);
             $album = is_string($meta['album'] ?? null) ? $meta['album'] : null;
             return [
                 'title'            => $title,
                 'artist'           => $artist,
                 'album'            => $album,
-                'duration_seconds' => $durationTicks > 0 ? PlaybackTicks::toSeconds($durationTicks) : null,
+                'duration_seconds' => $durationTicks === null ? null : PlaybackTicks::toSeconds($durationTicks),
             ];
         };
+    }
+
+    /**
+     * The item's duration from metadata_json, expressed in host ticks
+     * ({@see PlaybackTicks}), or null when the ingestors never recorded one.
+     *
+     * Key order is the ingestors' precedence: `duration_seconds`
+     * (MediaScanner probe + re-probe legs) before `duration_secs`
+     * (AudioScanner, float-valued) before `duration_ms` (audiobook
+     * chapters). Numeric values count; non-numeric or non-positive values
+     * fall through to the next key and then to null, because an unknown
+     * duration is the arm {@see LastfmScrobbler::meetsScrobbleRules()}
+     * refuses — a guessed one would write false history.
+     *
+     * @param array<string, mixed> $meta
+     */
+    private static function metadataDurationTicks(array $meta): ?int
+    {
+        $seconds = null;
+        foreach (['duration_seconds', 'duration_secs'] as $key) {
+            $raw = $meta[$key] ?? null;
+            if (is_numeric($raw) && (float) $raw > 0) {
+                $seconds = (float) $raw;
+                break;
+            }
+        }
+        if ($seconds === null) {
+            $ms = $meta['duration_ms'] ?? null;
+            if (is_numeric($ms) && (float) $ms > 0) {
+                $seconds = ((float) $ms) / 1000.0;
+            }
+        }
+        if ($seconds === null) {
+            return null;
+        }
+        if ($seconds > (PHP_INT_MAX / PlaybackTicks::TICKS_PER_SECOND)) {
+            // Absurdly large value (e.g. a scientific-notation string the
+            // cast would wrap): refuse rather than overflow into a wrong
+            // positive duration.
+            return null;
+        }
+
+        // Whole seconds, truncated toward zero — the same conservative
+        // direction PlaybackTicks::toSeconds() documents for ticks, so a
+        // float-seconds ingestor value never rounds up into an extra
+        // played second.
+        return PlaybackTicks::fromSeconds((int) $seconds);
     }
 
     /** Cooperative-wait ceiling (seconds) — just above the 10s transfer timeout. */

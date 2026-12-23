@@ -171,6 +171,46 @@ final class LastfmScrobblerTest extends TestCase
     }
 
     /**
+     * S-lastfm-001 (finding lastfm-001) — the dispatch pin that is red on
+     * master: the resolver here is the plugin's REAL
+     * {@see \Phlix\Plugins\Scrobbler\Lastfm\LastfmPlugin::resolveTrackResolver()}
+     * seam fed a media_items row shaped exactly as the host's
+     * `ItemRepository::findById()` returns it (metadata_json-hydrated, and
+     * NO `duration_ticks` key, because media_items has no such column —
+     * phlix-server migrations/001_initial_schema.sql). Every other stop test
+     * in this file hand-builds the resolver's OUTPUT array, which is the
+     * shape that hid the finding: on master the resolver read
+     * `$row['duration_ticks']`, yielded duration null for every real host
+     * row, and `meetsScrobbleRules` refused the null, so scrobbles never
+     * dispatched on a live host. The row helper and resolver harness are the
+     * ones in {@see LastfmPluginTrackResolverTest} (same idiom as
+     * LastfmApiTest borrowing LastfmSignatureVectorsTest::VECTORS).
+     */
+    public function testHostShapedItemRowDispatchesScrobbleThroughTheRealResolver(): void
+    {
+        $this->sessions->method('findByUserId')->willReturn([
+            'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
+        ]);
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
+        $this->api->expects(self::once())
+            ->method('scrobble')
+            ->with('SK', 'Song', 'Artist', 'Album', self::isInt())
+            ->willReturn(LastfmOutcome::success());
+
+        $row = LastfmPluginTrackResolverTest::hostItemRow([
+            'artist' => 'Artist', 'album' => 'Album', 'duration_seconds' => 200,
+        ]);
+        $scrobbler = $this->buildScrobbler(
+            LastfmPluginTrackResolverTest::realResolver($this, $row)
+        );
+
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'media-1', 'd', 0));
+        // 101 of 200 seconds played: >30s AND >50%, so the rules pass and the
+        // scrobble must reach the API.
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'media-1', 'd', PlaybackTicks::fromSeconds(101), true));
+    }
+
+    /**
      * M-04 [review lastfm__srphp M04] — a failed API outcome must never be
      * silently discarded: the now-playing path logs a warning carrying the
      * typed error fields (response-side only; no credentials).
