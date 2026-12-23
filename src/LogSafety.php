@@ -14,18 +14,27 @@ namespace Phlix\Plugins\Scrobbler\Lastfm;
 /**
  * Bounds and character-class guards for text leaving the plugin.
  *
- * Three members, one shared control/format character class, two ceilings:
+ * Three members, one shared control/format character class, one key-material
+ * shape, two ceilings:
  *
  *  - {@see self::boundedMessage()} caps exception text forwarded into log
- *    context. The host connection class forces PDO emulated prepares, which
- *    re-materializes bound parameters as quoted literals inside SQL exception
- *    messages. Today the plugin's live statements bind only the user UUID —
- *    session keys never pass through a plugin-side bound write (`save()` is
- *    host-mirrored reference code with zero runtime callers) — but a log line
- *    that forwards `getMessage()` verbatim turns any future bound-value choice
- *    into a potential log leak and an unbounded line. Truncating at the catch
- *    boundary keeps the diagnostic head (error class, SQLSTATE, the first clause)
- *    while capping both effects at once.
+ *    context AND redacts key material inside it. The host connection class
+ *    forces PDO emulated prepares, which re-materializes bound parameters as
+ *    quoted literals inside SQL exception messages. The durable claim path
+ *    binds the user's live session key
+ *    ({@see LastfmMysqlPlaybackStateStore::claimPair()}) — ciphertext when a
+ *    host cipher is wired, plaintext verbatim on the cipher-less default —
+ *    so a plaintext key DOES pass a plugin-side bound write, and a store
+ *    error can re-materialize it inside the kept head of a bounded line,
+ *    where truncation alone would log the secret in the clear (review
+ *    phlix-lastfm-023). The opaque-run leg therefore treats every
+ *    claim-table value shape — a 32+ character hex/base64 run, i.e. a
+ *    Last.fm session key or a sealed envelope body — as key material and
+ *    replaces it before the cut. Truncating at the catch boundary still
+ *    keeps the diagnostic head (error class, SQLSTATE, the first clause)
+ *    while capping the unbounded-line effect; the identifiers a head
+ *    legitimately names (hyphenated user UUIDs, snake_case table and column
+ *    names) never form a run that long, so they survive as diagnostics.
  *  - {@see self::scrubbed()} neutralizes and caps RESPONSE-sourced strings
  *    (envelope message, ignore reason) on their way to outcomes, logs, and
  *    queue records, bounded by {@see self::MAX_RESPONSE_STRING_BYTES}.
@@ -48,8 +57,33 @@ final class LogSafety
     public const MAX_MARKER_BYTES = 64;
 
     /**
+     * The key-material shape on the cipher-less claim path: an unbroken run
+     * of 32 or more characters from the hex/base64 alphabet — the exact
+     * shape of a Last.fm session key (32 hex) and of a sealed envelope body
+     * (base64 after the `v1:` marker). Emulated prepares re-materialize the
+     * bound session key of {@see LastfmMysqlPlaybackStateStore::claimPair()}
+     * as a quoted literal inside SQL exception text, so this run IS a secret
+     * (review phlix-lastfm-023). Byte-semantics pattern: the class never
+     * crosses a non-alphabet byte, so hyphenated UUIDs, snake_case table and
+     * column names, and dotted hosts break their runs well below 32 and
+     * survive as diagnostics.
+     */
+    private const KEY_MATERIAL_PATTERN = '/[A-Za-z0-9+\/=]{32,}/';
+
+    /** Replacement for every {@see self::KEY_MATERIAL_PATTERN} conviction. */
+    public const REDACTION_MARKER = '[redacted]';
+
+    /**
      * The throwable's message, cut to at most `$maxBytes` on a character
      * boundary, plus a marker naming the original size when it was cut.
+     *
+     * Key material is scrubbed BEFORE the cut: the durable claim path binds
+     * the user's live session key — plaintext verbatim on the cipher-less
+     * default — so a store error can re-materialize it inside the kept head,
+     * where truncation alone would log the secret in the clear. The
+     * redaction runs regardless of length; the truncation marker then names
+     * the size of what the scrub produced, matching
+     * {@see self::scrubbed()}'s post-scrub accounting.
      *
      * @throws \InvalidArgumentException when `$maxBytes` is not positive —
      *         a zero bound would silently discard every diagnostic.
@@ -62,7 +96,11 @@ final class LogSafety
             );
         }
 
-        $message = $t->getMessage();
+        // Byte-class pattern: cannot fail on malformed input; the guard is
+        // honesty, not a leak road — on failure the original text would
+        // still meet the ceiling below.
+        $message = preg_replace(self::KEY_MATERIAL_PATTERN, self::REDACTION_MARKER, $t->getMessage())
+            ?? $t->getMessage();
         if (strlen($message) <= $maxBytes) {
             return $message;
         }

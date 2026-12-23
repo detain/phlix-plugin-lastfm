@@ -17,7 +17,8 @@ use PHPUnit\Framework\TestCase;
 use Phlix\Plugins\Scrobbler\Lastfm\LogSafety;
 
 /**
- * The forwarded-exception-text bound (review lastfm__secaudit info).
+ * The forwarded-exception-text bound (review lastfm__secaudit info) and its
+ * key-material redaction leg (review phlix-lastfm-023).
  *
  * @package Phlix\Tests\Unit\Plugins\Scrobbler\Lastfm
  */
@@ -32,13 +33,16 @@ final class LogSafetyTest extends TestCase
 
     public function testMessageOfExactlyTheCeilingIsNotMarkedTruncated(): void
     {
-        $message = str_repeat('a', LogSafety::MAX_EXCEPTION_MESSAGE_BYTES);
+        // Hyphen-broken filler: an unbroken 512-byte alphabet run is key
+        // material and meets the redaction leg (S-lastfm-020) — this pin is
+        // about the ceiling boundary, so it must not trip that leg.
+        $message = str_repeat('a-', LogSafety::MAX_EXCEPTION_MESSAGE_BYTES / 2);
         $this->assertSame($message, LogSafety::boundedMessage(new \RuntimeException($message)));
     }
 
     public function testOversizedMessageIsBoundedWithTheHeadIntact(): void
     {
-        $message = 'HEAD-SURVIVES: drive full on ' . str_repeat('x', 4096) . ' sk=TAIL-MUST-NOT-LOG';
+        $message = 'HEAD-SURVIVES: drive full on ' . str_repeat('x-', 2048) . ' sk=TAIL-MUST-NOT-LOG';
         $bounded = LogSafety::boundedMessage(new \RuntimeException($message));
 
         $this->assertStringStartsWith('HEAD-SURVIVES: ', $bounded);
@@ -71,6 +75,89 @@ final class LogSafetyTest extends TestCase
         $this->expectException(\InvalidArgumentException::class);
         $this->expectExceptionMessage('A log-message bound must be positive, got 0.');
         LogSafety::boundedMessage(new \RuntimeException('x'), 0);
+    }
+
+    /**
+     * Key-material shapes the cipher-less claim path can re-materialize into
+     * a SQL exception: a 32-hex Last.fm session key, and the base64 body of a
+     * sealed `v1:` envelope (both an unbroken run of the hex/base64 alphabet).
+     */
+    public static function provideKeyMaterialShapes(): array
+    {
+        return [
+            'plaintext session key (32 hex)' => ['0123456789abcdef0123456789abcdef'],
+            'sealed envelope body (base64)' => [base64_encode(str_repeat("\x01", 32))],
+        ];
+    }
+
+    /**
+     * The acceptance pin (review phlix-lastfm-023): the durable claim path
+     * binds the user's live session key, and the host connection's emulated
+     * prepares re-materialize that bound value as a quoted literal inside the
+     * SQL exception text. A plaintext key surfacing through a store-error
+     * context must be REDACTED, not merely bounded — the diagnostic head
+     * survives, the secret does not.
+     */
+    #[DataProvider('provideKeyMaterialShapes')]
+    public function testSessionKeySurfacingThroughStoreErrorIsRedacted(string $key): void
+    {
+        $message = "SQLSTATE[HY000]: General error: 1366 at row 1 — "
+            . 'INSERT INTO `lastfm_playback_state_claim` (session_key) VALUES (\'' . $key . '\')';
+
+        $bounded = LogSafety::boundedMessage(new \RuntimeException($message));
+
+        $this->assertStringNotContainsString($key, $bounded, 'the bound session key must never reach the log line');
+        $this->assertStringContainsString(LogSafety::REDACTION_MARKER, $bounded);
+        $this->assertStringContainsString('SQLSTATE[HY000]', $bounded, 'the diagnostic head survives the redaction');
+    }
+
+    /**
+     * Redaction runs regardless of length: a key inside a short line that
+     * would otherwise pass through the ceiling untouched is still scrubbed.
+     */
+    public function testKeyMaterialIsRedactedEvenBelowTheCeiling(): void
+    {
+        $key = 'abcdef0123456789abcdef0123456789';
+        $message = 'failed to persist session key ' . $key;
+
+        $this->assertSame(
+            'failed to persist session key ' . LogSafety::REDACTION_MARKER,
+            LogSafety::boundedMessage(new \RuntimeException($message)),
+        );
+    }
+
+    /**
+     * The scrub runs BEFORE the cut: a key sitting inside the kept head of an
+     * oversized line — where truncation alone would log it in the clear — is
+     * redacted.
+     */
+    public function testKeyMaterialInsideTheKeptHeadIsRedactedBeforeTheCut(): void
+    {
+        $key = '0123456789abcdef0123456789abcdef';
+        $message = 'SQLSTATE[HY000]: VALUES (\'' . $key . '\') — '
+            . str_repeat('x-', 4096)
+            . ' sk=TAIL-MUST-NOT-LOG';
+
+        $bounded = LogSafety::boundedMessage(new \RuntimeException($message));
+
+        $this->assertStringNotContainsString($key, $bounded);
+        $this->assertStringNotContainsString('TAIL-MUST-NOT-LOG', $bounded);
+        $this->assertStringContainsString(LogSafety::REDACTION_MARKER, $bounded);
+        $this->assertStringContainsString('SQLSTATE[HY000]', $bounded);
+    }
+
+    /**
+     * The leg must convict key material and nothing else: the identifiers a
+     * diagnostic head legitimately names — a hyphenated user UUID, snake_case
+     * table and column names, a dotted host — never form a 32+ character run,
+     * so a short line built from them passes through byte-identically.
+     */
+    public function testDiagnosticsAreNotFalseConvictions(): void
+    {
+        $message = 'Duplicate entry for user f47ac10b-58cc-4372-a567-0e02b2c3d479 '
+            . 'on lastfm_playback_state_claim.session_key at api.last.fm';
+
+        $this->assertSame($message, LogSafety::boundedMessage(new \RuntimeException($message)));
     }
 
     public function testScrubbedNonPositiveCeilingFailsFast(): void

@@ -1030,7 +1030,7 @@ final class LastfmScrobblerTest extends TestCase
     public function testHookFailureExceptionTextIsBoundedInLogs(): void
     {
         $longMessage = 'SQLSTATE[HY000]: MySQL server has gone away — query was '
-            . str_repeat('x', 4096)
+            . str_repeat('x-', 2048)
             . " sk=NEVER-LOG-THIS-TAIL";
         $this->sessions->method('findByUserId')->willThrowException(new \RuntimeException($longMessage));
 
