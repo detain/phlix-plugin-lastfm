@@ -31,6 +31,26 @@ use PHPUnit\Framework\TestCase;
 final class LastfmMigrationRunnerTest extends TestCase
 {
     /**
+     * S-lastfm-012: the parity leg carries a once-per-process static
+     * latch. Every test must see it unset — exactly what a fresh worker
+     * sees — so the leg's queries stay observable per scenario.
+     */
+    protected function setUp(): void
+    {
+        $this->resetParityLatch();
+    }
+
+    /**
+     * S-lastfm-012 latch seam: settle the parity leg's once-per-process
+     * static back to unset — what a fresh worker process starts with.
+     */
+    private function resetParityLatch(): void
+    {
+        (new \ReflectionProperty(\Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable::class, 'userIdParityDone'))
+            ->setValue(null, false);
+    }
+
+    /**
      * @param \Workerman\MySQL\Connection&\PHPUnit\Framework\MockObject\MockObject $conn
      * @param array<int, string> $queries
      */
@@ -38,6 +58,9 @@ final class LastfmMigrationRunnerTest extends TestCase
     {
         $conn->method('query')->willReturnCallback(function (string $sql) use (&$queries) {
             $queries[] = $sql;
+            if (preg_match('/GET_LOCK/i', $sql)) {
+                return [['GET_LOCK' => 1]]; // the parity lock is free: take it.
+            }
             return [];
         });
     }
@@ -132,6 +155,9 @@ final class LastfmMigrationRunnerTest extends TestCase
             if (preg_match('/SHOW\s+TABLES/i', $sql)) {
                 return [['Tables_in_phlix' => 'lastfm_sessions']];
             }
+            if (preg_match('/GET_LOCK/i', $sql)) {
+                return [['GET_LOCK' => 1]];
+            }
             if (preg_match('/information_schema/i', $sql)) {
                 return [['COLUMN_TYPE' => 'varchar(36)']];
             }
@@ -142,7 +168,7 @@ final class LastfmMigrationRunnerTest extends TestCase
 
         self::assertSame([], $this->ddlOf($queries), 'a present table must mean zero CREATE reaches the server');
         self::assertSame([], $this->alterOf($queries), 'a canonical VARCHAR(36) column must mean zero ALTER');
-        self::assertCount(4, $queries, 'read-only probes only: sessions SHOW, parity info probe, and the two playback-state SHOW probes');
+        self::assertCount(6, $queries, 'read-only probes only: sessions SHOW, the parity lock take, parity info probe, the parity lock release, and the two playback-state SHOW probes');
     }
 
     /**
@@ -156,6 +182,9 @@ final class LastfmMigrationRunnerTest extends TestCase
         $conn = $this->createMock(\Workerman\MySQL\Connection::class);
         $conn->method('query')->willReturnCallback(function (string $sql) use (&$queries) {
             $queries[] = $sql;
+            if (preg_match('/GET_LOCK/i', $sql)) {
+                return [['GET_LOCK' => 1]];
+            }
             if (preg_match('/SHOW\s+TABLES/i', $sql)) {
                 return 0; // e.g. a driver returning an affected-rows int
             }
@@ -215,6 +244,9 @@ final class LastfmMigrationRunnerTest extends TestCase
             if (preg_match('/SHOW\s+TABLES/i', $sql)) {
                 return [['Tables_in_phlix' => 'lastfm_sessions']];
             }
+            if (preg_match('/GET_LOCK/i', $sql)) {
+                return [['GET_LOCK' => 1]];
+            }
             if (preg_match('/information_schema/i', $sql)) {
                 return [['COLUMN_TYPE' => 'char(36)']];
             }
@@ -234,8 +266,10 @@ final class LastfmMigrationRunnerTest extends TestCase
 
     /**
      * Replay safety across repeated first-event ensures: once the first
-     * run repairs the column, the second run's probe reads VARCHAR(36)
-     * and the ALTER never fires twice.
+     * run repairs the column, the ALTER never fires twice — the second
+     * run's ensure short-circuits on the S-lastfm-012 static latch (and
+     * even with the latch unset, the probe would read VARCHAR(36) and
+     * skip).
      */
     public function testParityAlterNeverDoubleRunsAcrossRepeatedEnsure(): void
     {
@@ -246,6 +280,9 @@ final class LastfmMigrationRunnerTest extends TestCase
             $queries[] = $sql;
             if (preg_match('/SHOW\s+TABLES/i', $sql)) {
                 return [['Tables_in_phlix' => 'lastfm_sessions']];
+            }
+            if (preg_match('/GET_LOCK/i', $sql)) {
+                return [['GET_LOCK' => 1]];
             }
             if (preg_match('/information_schema/i', $sql)) {
                 return [['COLUMN_TYPE' => $repaired ? 'varchar(36)' : 'char(36)']];
@@ -258,9 +295,18 @@ final class LastfmMigrationRunnerTest extends TestCase
 
         $runner = new LastfmMigrationRunner($conn);
         $runner->run();
+        // Fresh-process simulation: the next worker starts unlatched, so
+        // this run must skip on the repaired probe, not on the latch.
+        $this->resetParityLatch();
         $runner->run();
 
-        self::assertCount(1, $this->alterOf($queries), 'the parity ALTER fires at most once per table');
+        $alters = $this->alterOf($queries);
+        self::assertCount(1, $alters, 'the parity ALTER fires at most once per table');
+        self::assertCount(
+            2,
+            array_filter($queries, static fn (string $sql): bool => (bool) preg_match('/information_schema/i', $sql)),
+            'both runs reached the probe (char(36) then varchar(36)) and exactly one ALTER followed',
+        );
     }
 
     /**
@@ -336,6 +382,9 @@ final class LastfmMigrationRunnerTest extends TestCase
             if (preg_match('/SHOW\s+TABLES/i', $sql)) {
                 return [['Tables_in_phlix' => 'anything']];
             }
+            if (preg_match('/GET_LOCK/i', $sql)) {
+                return [['GET_LOCK' => 1]];
+            }
             if (preg_match('/information_schema/i', $sql)) {
                 return [['COLUMN_TYPE' => 'varchar(36)']];
             }
@@ -368,6 +417,150 @@ final class LastfmMigrationRunnerTest extends TestCase
             ],
             $queries,
             'down() must issue only the replay-safe drops, in create order',
+        );
+    }
+
+    /**
+     * S-lastfm-012: the whole parity leg rides a once-per-process static
+     * latch. After the first completed evaluation the leg is dark for the
+     * rest of the worker's life — no lock take, no probe, no release —
+     * so repeated schema-ensures inside one worker cost zero parity
+     * queries.
+     */
+    public function testParityLegIsLatchedOncePerProcess(): void
+    {
+        $queries = [];
+        $conn = $this->createMock(\Workerman\MySQL\Connection::class);
+        $conn->method('query')->willReturnCallback(function (string $sql) use (&$queries): array {
+            $queries[] = $sql;
+            if (preg_match('/SHOW\s+TABLES/i', $sql)) {
+                return [['Tables_in_phlix' => 'lastfm_sessions']];
+            }
+            if (preg_match('/GET_LOCK/i', $sql)) {
+                return [['GET_LOCK' => 1]];
+            }
+            if (preg_match('/information_schema/i', $sql)) {
+                return [['COLUMN_TYPE' => 'varchar(36)']];
+            }
+            return [];
+        });
+
+        $parityOf = static fn (array $log): array => array_values(array_filter(
+            $log,
+            static fn (string $sql): bool => (bool) preg_match('/GET_LOCK|RELEASE_LOCK|information_schema|ALTER\s+TABLE/i', $sql),
+        ));
+
+        $runner = new LastfmMigrationRunner($conn);
+        $runner->run();
+        $firstRunParity = $parityOf($queries);
+        $runner->run();
+        $runner->run();
+
+        self::assertSame(
+            1,
+            count(array_filter($queries, static fn (string $sql): bool => (bool) preg_match('/GET_LOCK/i', $sql))),
+            'the lock is taken exactly once per process; later ensures short-circuit before it',
+        );
+        self::assertSame(
+            $firstRunParity,
+            $parityOf($queries),
+            'the second and third run() must add zero parity queries (only the SHOW probes)',
+        );
+    }
+
+    /**
+     * S-lastfm-012 acceptance: concurrent first-ensures. Two fresh worker
+     * processes (latch reset between them) both face a CHAR(36) table;
+     * the second one's GET_LOCK times out against the live holder, so it
+     * stands down WITHOUT latching and its next ensure retries the leg,
+     * finds the repaired column and settles. Across the whole
+     * interleaving the ALTER is attempted exactly once, and the winner's
+     * leg is bracketed by the named lock take and release.
+     */
+    public function testConcurrentFirstEnsuresIssueExactlyOneAlterAttempt(): void
+    {
+        $columnType = 'char(36)';
+        $lockHeld = false;
+        $alterAttempts = 0;
+
+        // One shared fake server; two connections race against it.
+        $server = static function (string $sql) use (&$columnType, &$lockHeld, &$alterAttempts): array {
+            if (preg_match('/GET_LOCK/i', $sql)) {
+                if ($lockHeld) {
+                    return [['GET_LOCK' => 0]]; // wait timed out: someone else holds it.
+                }
+                $lockHeld = true;
+
+                return [['GET_LOCK' => 1]];
+            }
+            if (preg_match('/RELEASE_LOCK/i', $sql)) {
+                $lockHeld = false;
+
+                return [['RELEASE_LOCK' => 1]];
+            }
+            if (preg_match('/SHOW\s+TABLES/i', $sql)) {
+                return [['Tables_in_phlix' => 'lastfm_sessions']];
+            }
+            if (preg_match('/information_schema/i', $sql)) {
+                return [['COLUMN_TYPE' => $columnType]];
+            }
+            if (preg_match('/ALTER\s+TABLE/i', $sql)) {
+                $alterAttempts++;
+                $columnType = 'varchar(36)';
+            }
+
+            return [];
+        };
+
+        $recorder = function (array &$log) use ($server): \Workerman\MySQL\Connection {
+            $conn = $this->createMock(\Workerman\MySQL\Connection::class);
+            $conn->method('query')->willReturnCallback(static function (string $sql) use (&$log, $server): array {
+                $log[] = $sql;
+
+                return $server($sql);
+            });
+
+            return $conn;
+        };
+
+        // Worker A: wins the lock, repairs, latches.
+        $queriesA = [];
+        (new LastfmMigrationRunner($recorder($queriesA)))->run();
+        self::assertSame(1, $alterAttempts, 'the lock winner attempts the ALTER exactly once');
+        self::assertFalse($lockHeld, 'the winner must release the named lock even on the ALTER path');
+
+        $indexOf = static fn (array $log, string $pattern): int => (int) key(array_filter($log, static fn (string $sql): bool => (bool) preg_match($pattern, $sql)));
+        $take = $indexOf($queriesA, '/GET_LOCK/i');
+        $alter = $indexOf($queriesA, '/ALTER\s+TABLE/i');
+        $release = $indexOf($queriesA, '/RELEASE_LOCK/i');
+        self::assertLessThan($alter, $take, 'the ALTER must run behind the named lock');
+        self::assertLessThan($release, $alter, 'the named lock must be released after the ALTER');
+
+        // Worker B: fresh process, but A's repair window is still live —
+        // force the contention shape (lock held) for B's first ensure.
+        $this->resetParityLatch();
+        $lockHeld = true;
+        $queriesB = [];
+        (new LastfmMigrationRunner($recorder($queriesB)))->run();
+        self::assertSame(1, $alterAttempts, 'the losing worker never touches the ALTER — exactly one attempt across both workers');
+        self::assertSame(
+            [],
+            array_values(array_filter($queriesB, static fn (string $sql): bool => (bool) preg_match('/information_schema|ALTER\s+TABLE/i', $sql))),
+            'the loser stands down at the lock take: its first ensure issues no probe and no ALTER',
+        );
+        self::assertFalse(
+            (new \ReflectionProperty(\Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable::class, 'userIdParityDone'))->getValue(null),
+            'a stand-down must leave the latch UNSET so the next ensure retries the leg',
+        );
+
+        // Worker B's next ensure: the holder finished, the column is
+        // repaired — B probes, confirms varchar(36), and settles.
+        $lockHeld = false;
+        (new LastfmMigrationRunner($recorder($queriesB)))->run();
+        self::assertSame(1, $alterAttempts, 'the retry confirms the repaired shape; still exactly one ALTER attempt');
+        self::assertTrue(
+            (new \ReflectionProperty(\Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable::class, 'userIdParityDone'))->getValue(null),
+            'the completed retry must latch the leg for the rest of the process',
         );
     }
 }

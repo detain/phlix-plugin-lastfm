@@ -59,6 +59,17 @@ use PHPUnit\Framework\TestCase;
 final class LastfmMigrationsParityTest extends TestCase
 {
     /**
+     * S-lastfm-012: the parity leg carries a once-per-process static
+     * latch, and this guard exercises it through the real runner — each
+     * test must start as a fresh worker does, with the leg unlatched.
+     */
+    protected function setUp(): void
+    {
+        (new \ReflectionProperty(CreateLastfmSessionsTable::class, 'userIdParityDone'))
+            ->setValue(null, false);
+    }
+
+    /**
      * Columns the host create carries that the plugin DDL does not.
      * Exact-set law: a new divergence fails, a stale entry fails.
      *
@@ -361,6 +372,9 @@ final class LastfmMigrationsParityTest extends TestCase
             $queries[] = $sql;
             if (preg_match('/SHOW\s+TABLES/i', $sql)) {
                 return [['Tables_in_phlix' => 'lastfm_sessions']];
+            }
+            if (preg_match('/GET_LOCK/i', $sql)) {
+                return [['GET_LOCK' => 1]]; // the parity lock is free.
             }
             if (preg_match('/information_schema/i', $sql)) {
                 return [['COLUMN_TYPE' => 'char(36)']];

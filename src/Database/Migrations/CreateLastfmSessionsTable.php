@@ -58,8 +58,17 @@ use Workerman\MySQL\Connection;
  * exactly that leg's shape (`HOST_LATE_ALTERS`) and no lag is declared:
  * the guard's own staleness law convicted the leftover SHAPE_LAG entry
  * when 145 landed, and the entry retired per its documented ritual.
- * This migration stays create-only: the host's table is host-owned and the
- * plugin issues no ALTER against it (finding phlix-lastfm-007).
+ * Ownership, stated honestly (finding phlix-lastfm-007; docblock truth per
+ * S-lastfm-012): the host's table is host-owned and the CREATE leg is
+ * create-only, but this migration is NOT ALTER-free — {@see
+ * self::ensureUserIdParity()} issues exactly one guarded `MODIFY user_id`
+ * against a present host-owned table to close the 023-era CHAR(36) gap 089
+ * cannot revise. That ALTER is latched once per process behind a static
+ * flag and serialized across racing first-ensures with a named GET_LOCK,
+ * so the table is revised at most once per process and never concurrently.
+ * The alternative — routing this repair through the host migration channel
+ * (the forward-145 precedent, which widened `session_key` server-side) —
+ * is recorded as a report for the owner, not done here.
  *
  * @package Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations
  *
@@ -70,6 +79,20 @@ final class CreateLastfmSessionsTable implements MigrationInterface
 {
     /** @var string Human-readable migration name; the runner dispatches by class and does not consult it. */
     public const NAME = 'create_lastfm_sessions';
+
+    /** @var string MySQL named-lock label for the parity repair; the lock SELECT scopes it per schema with DATABASE(). */
+    private const PARITY_LOCK_NAME = 'phlix_lastfm_user_id_parity';
+
+    /** @var int Seconds the parity leg waits for the named lock before standing down to the next ensure. */
+    private const PARITY_LOCK_TIMEOUT = 10;
+
+    /**
+     * S-lastfm-012 once-per-process latch for the parity leg: after one
+     * completed evaluation (skip-probe or ALTER), the leg issues zero
+     * queries for the rest of the worker's life. Reset by tests through
+     * reflection (the repo's static-state test seam).
+     */
+    private static bool $userIdParityDone = false;
 
     /**
      * Apply the migration using the given Workerman MySQL connection.
@@ -108,29 +131,82 @@ final class CreateLastfmSessionsTable implements MigrationInterface
      * 023-era table stays CHAR(36) on the host forever. This column-type
      * probe fills that gap from the plugin side.
      *
+     * Once-per-process (S-lastfm-012): the whole leg rides a static
+     * latch — the first completed evaluation settles it and every later
+     * ensure short-circuits at zero queries, so the ~14-worker
+     * first-event pattern stops re-probing this column inside one
+     * worker.
+     *
+     * Cross-process: the probe/ALTER window is serialized with a named
+     * `GET_LOCK` scoped to the current schema, so racing first-ensures
+     * in different workers never take concurrent metadata locks on the
+     * live table. A worker that cannot take the lock STANDS DOWN without
+     * latching — the repair is best-effort schema hygiene (reads and
+     * writes work on either spelling), and its next ensure retries the
+     * leg; the winner's ALTER is what makes that retry answer
+     * `varchar(36)` and settle. The lock is released in a `finally`, so
+     * a failed probe or ALTER can never strand it on a long-lived
+     * worker connection.
+     *
      * Replay-safe: once the column reads `varchar(36)` the probe skips
-     * the ALTER, so repeated schema-ensures (the ~14-worker first-event
-     * pattern) never double-run it. Every unreadable probe shape (empty
-     * list, non-array return, missing key) falls THROUGH to the ALTER —
-     * the same optimise-vs-guarantee doctrine as the runner's existence
+     * the ALTER. Every unreadable probe shape (empty list, non-array
+     * return, missing key) falls THROUGH to the ALTER — the same
+     * optimise-vs-guarantee doctrine as the runner's existence
      * pre-check — and `MODIFY` to the identical definition is a no-op
      * DDL, so a redundant execution is harmless.
      */
     public function ensureUserIdParity(Connection $db): void
     {
-        $rows = $db->query("
-            SELECT COLUMN_TYPE FROM information_schema.COLUMNS
-             WHERE TABLE_SCHEMA = DATABASE()
-               AND TABLE_NAME = 'lastfm_sessions'
-               AND COLUMN_NAME = 'user_id'
-        ");
-
-        $columnType = is_array($rows) && $rows !== [] && is_array($rows[0]) ? ($rows[0]['COLUMN_TYPE'] ?? null) : null;
-        if (is_string($columnType) && strtolower($columnType) === 'varchar(36)') {
+        if (self::$userIdParityDone) {
             return;
         }
 
-        $db->query("ALTER TABLE `lastfm_sessions` MODIFY `user_id` VARCHAR(36) NOT NULL COMMENT 'Phlix user UUID'");
+        if (self::lockValue($db->query('SELECT GET_LOCK(CONCAT(DATABASE(), \'.' . self::PARITY_LOCK_NAME . '\'), ' . self::PARITY_LOCK_TIMEOUT . ')')) !== 1) {
+            // Another worker holds the repair right now. Stand down
+            // un-latched: the next ensure takes the leg again, and by
+            // then the holder's ALTER has landed or the lock is free.
+            return;
+        }
+
+        try {
+            $rows = $db->query("
+                SELECT COLUMN_TYPE FROM information_schema.COLUMNS
+                 WHERE TABLE_SCHEMA = DATABASE()
+                   AND TABLE_NAME = 'lastfm_sessions'
+                   AND COLUMN_NAME = 'user_id'
+            ");
+
+            $columnType = is_array($rows) && $rows !== [] && is_array($rows[0]) ? ($rows[0]['COLUMN_TYPE'] ?? null) : null;
+            if (is_string($columnType) && strtolower($columnType) === 'varchar(36)') {
+                self::$userIdParityDone = true;
+
+                return;
+            }
+
+            $db->query("ALTER TABLE `lastfm_sessions` MODIFY `user_id` VARCHAR(36) NOT NULL COMMENT 'Phlix user UUID'");
+            self::$userIdParityDone = true;
+        } finally {
+            $db->query('SELECT RELEASE_LOCK(CONCAT(DATABASE(), \'.' . self::PARITY_LOCK_NAME . '\'))');
+        }
+    }
+
+    /**
+     * First scalar of the first row of a lock-function SELECT, in the
+     * repo's defensive read shape: every unreadable return (non-array,
+     * empty list, non-array row, non-numeric scalar) reads as `null`,
+     * which the caller treats as "lock not held".
+     *
+     * @param mixed $rows driver return for the GET_LOCK/RELEASE_LOCK SELECT.
+     */
+    private static function lockValue(mixed $rows): ?int
+    {
+        if (!is_array($rows) || $rows === [] || !is_array($rows[0])) {
+            return null;
+        }
+
+        $first = reset($rows[0]);
+
+        return is_int($first) || is_string($first) ? (int) $first : null;
     }
 
     /**
