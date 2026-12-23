@@ -681,7 +681,26 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * terminate — a network-position attacker harvests Last.fm credentials
      * at will.
      *
-     * @return array{timeout: int, connect_timeout: int, context: array{ssl: array{verify_peer: bool, verify_peer_name: bool, allow_self_signed: bool, peer_name: string}}}
+     * The `allow_redirects => false` posture (S-lastfm-005, finding
+     * lastfm-004) is parity with the stream path's explicit disable
+     * ({@see LastfmApi::defaultHttpContextOptions()}: `follow_location=0`
+     * with `max_redirects=0` as the redundant belt): Last.fm does not
+     * redirect authenticated POSTs, so any 3xx means a repointed or hostile
+     * endpoint trying to bounce the credential-bearing form onto another
+     * origin — the 3xx law (phlix-lastfm-032) rules every redirect terminal,
+     * and a client that silently FOLLOWED one would re-dispatch exactly the
+     * POST the verdict forbids re-sending. The pinned vendor follows up to 5
+     * redirects by default (Request::$options) and its follow decision
+     * (Request::redirect) reads this key from the PER-REQUEST options —
+     * constructor options reach only the ConnectionPool — so the posture is
+     * DECLARED here and {@see self::buildCooperativeRunner()} MIRRORS it
+     * onto every dispatch; both copies are pinned by tests. `false` starves
+     * the vendor's check: its max lookup indexes into the bool (evaluates
+     * null), so a redirect count of 1 already exceeds it and the 3xx
+     * surfaces verbatim to the outcome parser, where the terminal law
+     * classifies it.
+     *
+     * @return array{timeout: int, connect_timeout: int, allow_redirects: false, context: array{ssl: array{verify_peer: bool, verify_peer_name: bool, allow_self_signed: bool, peer_name: string}}}
      */
     public static function asyncClientOptions(): array
     {
@@ -689,6 +708,10 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
             // 3-second connect timeout, 10-second transfer timeout — keeps things snappy.
             'timeout'         => 10,
             'connect_timeout' => 3,
+            // Never follow 3xx — the reasoning is pinned in the docblock
+            // above and in the tests; the stream twin lives in
+            // LastfmApi::defaultHttpContextOptions().
+            'allow_redirects' => false,
             'context'         => [
                 'ssl' => [
                     'verify_peer'       => true,
@@ -891,6 +914,15 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
                     'method'  => 'POST',
                     'data'    => $body,
                     'headers' => $headers,
+                    // S-lastfm-005: mirror of asyncClientOptions()' posture
+                    // (parity with the stream path's explicit disable —
+                    // LastfmApi::defaultHttpContextOptions' follow_location=0
+                    // / max_redirects=0 belt). The vendor's follow decision
+                    // reads the PER-REQUEST options, so the disable only
+                    // bites when it rides here; a 3xx then surfaces
+                    // verbatim to the outcome parser, where the 3xx terminal
+                    // law (phlix-lastfm-032) classifies it.
+                    'allow_redirects' => false,
                     'success' => static function ($response) use (&$captured, $notify): void {
                         if ($response instanceof \Workerman\Http\Response) {
                             $captured['status']  = $response->getStatusCode();

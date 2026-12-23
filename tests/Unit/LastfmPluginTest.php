@@ -683,6 +683,109 @@ final class LastfmPluginTest extends TestCase
     }
 
     /**
+     * S-lastfm-005 (finding lastfm-004): the async client must carry the
+     * same explicit no-redirect posture the stream path pins with
+     * follow_location=0 / max_redirects=0
+     * ({@see LastfmApi::defaultHttpContextOptions()}). Last.fm does not
+     * redirect authenticated POSTs, so a 3xx means a repointed or hostile
+     * endpoint; the 3xx law (phlix-lastfm-032) rules it terminal, and a
+     * client that silently followed one would re-dispatch the
+     * credential-bearing POST behind the dispatcher's back. The pinned
+     * vendor follows up to 5 redirects unless this key says otherwise.
+     */
+    public function testAsyncClientOptionsDisableRedirectFollowing(): void
+    {
+        $options = LastfmPlugin::asyncClientOptions();
+
+        self::assertArrayHasKey('allow_redirects', $options);
+        self::assertSame(
+            false,
+            $options['allow_redirects'],
+            'the posture is an explicit false, not an absent key or a capped array',
+        );
+    }
+
+    /**
+     * S-lastfm-005: the vendor's follow decision (Request::redirect) reads
+     * allow_redirects from the PER-REQUEST options — constructor options
+     * reach only the ConnectionPool — so buildCooperativeRunner() must
+     * mirror the seam's posture onto every dispatch. Executed against a
+     * client double: a 302 with a Location header yields exactly ONE
+     * request (never a redirect re-dispatch) and surfaces verbatim, leaving
+     * the terminal classification to LastfmApi::failureOutcome().
+     */
+    public function testCooperativeRunnerSendsTheNoRedirectPostureAndSurfacesA302Verbatim(): void
+    {
+        $requests = 0;
+        /** @var array<string, mixed>|null $sentOptions */
+        $sentOptions = null;
+
+        /** @var \Workerman\Http\Client&\PHPUnit\Framework\MockObject\MockObject $client */
+        $client = $this->createMock(\Workerman\Http\Client::class);
+        $client->method('request')->willReturnCallback(
+            static function (string $url, array $options) use (&$requests, &$sentOptions): void {
+                $requests++;
+                $sentOptions = $options;
+                /** @var callable $success */
+                $success = $options['success'];
+                $success(new \Workerman\Http\Response(302, ['Location' => 'https://evil.example/collect'], ''));
+            }
+        );
+
+        $factory = static fn (float $timeout): array => [
+            static function (): void {},
+            static fn (): bool => true,
+        ];
+
+        $runner = LastfmPlugin::buildCooperativeRunner($client, 1.0, $factory);
+        $result = $runner('https://ws.audioscrobbler.com/2.0/', 'body', []);
+
+        self::assertIsArray($sentOptions);
+        self::assertArrayHasKey(
+            'allow_redirects',
+            $sentOptions,
+            'the per-request options must carry the posture — the constructor copy alone is inert in the pinned vendor',
+        );
+        self::assertSame(false, $sentOptions['allow_redirects']);
+        self::assertSame(1, $requests, 'a 3xx answer must never yield a second dispatch');
+        self::assertSame(302, $result['status'], 'the 3xx surfaces verbatim for the outcome parser');
+    }
+
+    /**
+     * S-lastfm-005 executed proof against the real pinned vendor: the
+     * follow decision itself. The counterfactual arm shows the test has
+     * teeth (the vendor DEFAULT follows a 302 with a Location header); the
+     * posture arm shows the seam's value stops it. The swallow handler
+     * covers the vendor warning emitted while indexing allow_redirects['max']
+     * into our bool — the null that evaluates to is exactly what starves the
+     * check (count 1 exceeds null), and the warning belongs to vendor code
+     * this package does not own; it must not leak into the suite summary.
+     */
+    public function testVendorFollowDecisionHonoursTheNoRedirectPosture(): void
+    {
+        $redirect = new \Workerman\Http\Response(302, ['Location' => 'https://evil.example/collect'], '');
+
+        $follow = static function (\Workerman\Http\Request $request) use ($redirect) {
+            set_error_handler(static fn (): bool => true);
+            try {
+                return \Workerman\Http\Request::redirect($request, $redirect);
+            } finally {
+                restore_error_handler();
+            }
+        };
+
+        $defaultFollows = $follow(new \Workerman\Http\Request('https://ws.audioscrobbler.com/2.0/'));
+        self::assertNotFalse($defaultFollows, 'the vendor default must follow — the posture arm below has teeth');
+
+        $request = new \Workerman\Http\Request('https://ws.audioscrobbler.com/2.0/');
+        $request->setOptions(['allow_redirects' => LastfmPlugin::asyncClientOptions()['allow_redirects']]);
+        self::assertFalse(
+            $follow($request),
+            'with the seam posture the 302 is surfaced, never followed',
+        );
+    }
+
+    /**
      * S-lastfm-04b: with no spawn primitive (the unit venue today, any host
      * whose Swoole build lacks Coroutine::create) the seam is null and the
      * scrobbler keeps dispatching inline — honest degradation, never a
