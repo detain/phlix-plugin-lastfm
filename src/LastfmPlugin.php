@@ -48,12 +48,25 @@ use Workerman\MySQL\Connection;
  * repository exactly in its cipher-less compatible mode (byte-identical
  * legacy plaintext-at-rest writes; `v1:` rows refused loudly on read), and
  * the rebind never queries, never throws, and never crashes boot — the WIRE
- * step's zero-query law holds on every path (the file tier is a local
- * config include, never DB or network). The cipher-less steady state is
- * loud, never silent: enable with the durable store active and no cipher
- * emits exactly one operator warning naming the failed arm (unset / empty /
- * missing-class; the unusable-value arm is warned once by the shared
- * {@see \Phlix\Shared\Security\SodiumTokenCipher::fromConfig()} throttle).
+ * step's zero-query law holds on every path. The file tier is the ONE
+ * sanctioned exception to this plugin's boot I/O law
+ * (`.claude/rules/plugin-lifecycle.md:20-22`: never read `config/` paths in
+ * `onBoot()`/`onEnable()`, `onEnable()` performs zero I/O): it is a local
+ * include of a host-owned config file — the same trust surface the server's
+ * own wiring reads — never DB, never network, memoized to one read per
+ * enable. S-lastfm-016 chose the file-first arm of its acceptance, which is
+ * why the law is restated here and on every docblock below that used to say
+ * "zero I/O"; the amendment that names the exception on the rule file's own
+ * face belongs to the driver as its own step (round-1 verdict, major
+ * finding) and is NOT silently rewritten here. The cipher-less steady state is loud,
+ * never silent: an enable whose durable store reaches the scrobbler with no
+ * cipher emits exactly one plugin-side operator warning naming the arm
+ * (unset / empty / unreadable / missing-class, plus connection-unbound /
+ * connection-foreign when a key resolved but no host MySQL binding could
+ * take it). On the unusable-value arm the shared
+ * {@see \Phlix\Shared\Security\SodiumTokenCipher::fromConfig()} throttle
+ * adds its own once-per-channel line, so the operator sees two there and
+ * "exactly one" is the plugin-side count the tests pin.
  *
  * @package Phlix\Plugins\Scrobbler\Lastfm
  * @since 1.1.0
@@ -67,7 +80,7 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * Env var carrying the token-encryption key material — the FALLBACK
      * tier of the resolution ladder. The primary tier is the host's file
      * config: {@see self::resolveTokenCipher()} now mirrors the server's
-     * own idiom statement for statement (phlix-server
+     * own file-first/env-fallback ladder (phlix-server
      * src/Server/Core/Application.php resolves `token_encryption_key` out
      * of TraktOperatorConfig::load(config/scrobblers/trakt.php) and falls
      * back to getenv(); the shipped file seeds the entry from
@@ -75,16 +88,21 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * byte-identical for operators who provisioned via the environment,
      * while operators who hardcoded the file literal — invisible to the
      * old getenv-only read, finding lastfm-017 — now reach this plugin
-     * too). Decision recorded here per S-lastfm-016; the README leg
-     * folds into S-lastfm-007. Sharing one key across the scrobbler token
-     * stores is the server's chosen posture; a LASTFM-specific var would
-     * be an owner decision, not a silent drift made here. Unset/empty (or
-     * an unusable value, which shared fromConfig() maps to null with one
-     * operator warning on its throttle) keeps the repository in its
-     * cipher-less compatible mode — byte-identical legacy plaintext-at-rest
-     * behavior, `v1:` envelope reads refused loudly by the repository,
-     * boot never crashes — but is no longer SILENT: enable with the
-     * durable store active and no cipher warns once, naming the arm
+     * too). One deliberate divergence from the host: a present-but-empty
+     * file entry falls through to the env tier here, where the host's
+     * `$file ?? getenv()` leaves it cipher-less — pinned by
+     * testEmptyFileEntryFallsBackToTheEnvTier; env-provisioned installs
+     * resolve identically either way. Decision recorded here per
+     * S-lastfm-016; the README leg folds into S-lastfm-007. Sharing one
+     * key across the scrobbler token stores is the server's chosen
+     * posture; a LASTFM-specific var would be an owner decision, not a
+     * silent drift made here. Unset/empty/unreadable (or an unusable
+     * value, which shared fromConfig() maps to null with one operator
+     * warning on its throttle) keeps the repository in its cipher-less
+     * compatible mode — byte-identical legacy plaintext-at-rest behavior,
+     * `v1:` envelope reads refused loudly by the repository, boot never
+     * crashes — but is no longer SILENT: an enable whose durable store
+     * reaches the scrobbler without a cipher warns once, naming the arm
      * ({@see self::warnDurableCipherless()}).
      */
     public const CIPHER_KEY_ENV = 'TRAKT_TOKEN_ENCRYPTION_KEY';
@@ -98,14 +116,20 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
 
     /**
      * How many directories above (and including) this file's directory the
-     * host-root probe walks. Covers the plugins-dir install
-     * (<srv>/var/plugins/<pkg>/src — host root 4 candidates up) and the
-     * vendored install (<srv>/vendor/detain/<pkg>/src — 5 candidates up)
-     * with the shipped trakt plugin's documented dead-path trap in mind:
-     * a fixed dirname() depth bets on one install shape, so this ladder
-     * probes every level instead.
+     * host-root probe walks. Both shipped install shapes put the host root
+     * FOUR candidates up — plugins-dir (<srv>/var/plugins/<pkg>/src) and
+     * vendored (<srv>/vendor/detain/<pkg>/src) are each four components
+     * deep — so the cap is 4: candidate 5 would be the PARENT of the
+     * server root, the same off-by-one class the trakt plugin documents as
+     * its dead path (phlix-plugin-trakt src/TraktPlugin.php, the fixed
+     * dirname() trap). The ladder still probes every level rather than
+     * betting on one depth, but it stops at the deepest shape that can
+     * actually BE the host — a nearer ancestor carrying the file always
+     * wins, and a fifth level could resolve an unrelated parent tree's
+     * config/scrobblers/trakt.php and envelope rows the host never agreed
+     * to key.
      */
-    private const HOST_CONFIG_MAX_UPLEVELS = 5;
+    private const HOST_CONFIG_MAX_UPLEVELS = 4;
 
     private ?LastfmScrobbler $scrobbler = null;
     private LoggerInterface $logger;
@@ -140,6 +164,22 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * @var array{0: ?TokenCipherInterface, 1: string}|null
      */
     private ?array $cipherResolution = null;
+
+    /**
+     * Why the durable playback-state store reached the scrobbler WITHOUT a
+     * cipher this enable, or null when it did not (keyed rebind, foreign
+     * passthrough, or no durable store at all). Set only by
+     * {@see self::wireStoreTokenCipher()} — the lastfm-017 posture warning
+     * gates on THIS (the store actually handed over carrying no cipher),
+     * not on the ladder returning null, so the keyed-but-unbindable
+     * {@see Connection} arms are loud too instead of riding a debug
+     * breadcrumb. Arms: `'resolution'` (no usable key material — the
+     * wording comes from {@see self::cipherResolution()}),
+     * `'connection-unbound'` / `'connection-foreign'` (a usable key
+     * resolved but the host's MySQL binding could not take it). Reset at
+     * the top of every {@see self::onEnable()}.
+     */
+    private ?string $durableStoreUnkeyedArm = null;
 
     /**
      * The constructor MUST stay autowirable — the host loader instantiates the
@@ -212,8 +252,10 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
 
         // S-lastfm-016: one cipher resolution per enable — the file read
         // and the shared fromConfig() call are billed once across both wire
-        // legs and the enable-time posture warning below.
+        // legs and the enable-time posture warning below. The durable
+        // store's unkeyed-arm flag rides the same per-enable reset.
         $this->cipherResolution = null;
+        $this->durableStoreUnkeyedArm = null;
 
         $sessions = $this->resolveSessions($container);
         if ($sessions === null) {
@@ -261,10 +303,12 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
         // lastfm-017: the durable queue persists the session key, so a
         // cipher-less enable on a durable host stores it plaintext at
         // rest. That steady state stays legal but is no longer silent —
-        // exactly one operator warning, naming the failed arm.
-        if ($playbackState !== null) {
-            $this->warnDurableCipherless();
-        }
+        // exactly one plugin-side operator warning, naming the failed arm.
+        // The gate is the STORE's posture (set by wireStoreTokenCipher),
+        // not the ladder's verdict, so a keyed host whose Connection
+        // binding is missing or foreign — where the store also rests
+        // plaintext — is loud too (round-1 minor finding).
+        $this->warnDurableCipherless();
 
         $this->scrobbler = new LastfmScrobbler(
             $api,
@@ -424,12 +468,20 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * Fail-closed by construction, mirroring {@see self::wireTokenCipher()}
      * statement for statement: a foreign store implementation bound at the
      * concrete class id passes through untouched (this plugin only rewrites
-     * what it owns); no key material short-circuits to the cipher-less
-     * store WITHOUT touching the container again (the boot-safety pins on
-     * container traffic hold on that path); a keyed host whose
-     * {@see Connection} binding is missing or foreign degrades back to the
-     * cipher-less store with a single debug breadcrumb. Construct-only on
-     * all paths — the WIRE step's zero-query law holds.
+     * what it owns, and its cipher posture is unverifiable — the posture
+     * warning stays silent for it); no key material short-circuits to the
+     * cipher-less store WITHOUT touching the container again (the
+     * boot-safety pins on container traffic hold on that path); a keyed
+     * host whose {@see Connection} binding is missing or foreign degrades
+     * back to the cipher-less store with a debug breadcrumb AND records the
+     * arm on {@see self::$durableStoreUnkeyedArm}, because that store then
+     * rests the session key plaintext exactly like the no-key arms do —
+     * lastfm-017's family, reached by a different road (round-1 minor
+     * finding). Construct-only on all paths — the WIRE step's zero-query
+     * law holds; the one sanctioned boot-I/O exception is the file tier of
+     * {@see self::resolveTokenCipher()} (a local include of a host-owned
+     * config file; see the class docblock and the amendment note against
+     * `.claude/rules/plugin-lifecycle.md:20-22`).
      */
     private function wireStoreTokenCipher(ContainerInterface $container, LastfmPlaybackStateStore $store): LastfmPlaybackStateStore
     {
@@ -439,12 +491,15 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
 
         $cipher = $this->resolveTokenCipher();
         if ($cipher === null) {
+            $this->durableStoreUnkeyedArm = 'resolution';
+
             return $store;
         }
 
         try {
             $db = $container->get(Connection::class);
         } catch (\Throwable $e) {
+            $this->durableStoreUnkeyedArm = 'connection-unbound';
             $this->logger->debug('Last.fm playback state cipher wiring skipped: no Connection binding for a keyed rebind — the scrobble queue stays cipher-less', [
                 'error' => LogSafety::boundedMessage($e),
             ]);
@@ -452,6 +507,7 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         if (!$db instanceof Connection) {
+            $this->durableStoreUnkeyedArm = 'connection-foreign';
             $this->logger->debug('Last.fm playback state cipher wiring skipped: Connection binding is not a Workerman MySQL Connection — the scrobble queue stays cipher-less');
 
             return $store;
@@ -469,8 +525,10 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * shared SSOT cipher so session keys are wrapped at rest; every
      * degradation path keeps the container-resolved, cipher-less
      * repository (byte-identical legacy behavior). Construct-only on all
-     * paths — the WIRE step's zero-query law holds (the file tier is a
-     * local config include, never DB or network).
+     * paths — the WIRE step's zero-query law holds; the file tier is the
+     * one sanctioned boot-I/O exception (local include of a host-owned
+     * config file, never DB or network; see the class docblock and the
+     * amendment note against `.claude/rules/plugin-lifecycle.md:20-22`).
      */
     private function resolveSessions(ContainerInterface $container): ?LastfmSessionRepository
     {
@@ -543,7 +601,12 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * never throws — an unusable key value warns once through the shared
      * throttle and returns null. Memoized per enable
      * ({@see self::$cipherResolution}) so both wire legs and the
-     * enable-time posture warning share one resolution.
+     * enable-time posture warning share one resolution. The file tier's
+     * include is the ONE sanctioned exception to this plugin's boot I/O
+     * law (`.claude/rules/plugin-lifecycle.md:20-22`): a local read of a
+     * host-owned config file — the same trust surface the server itself
+     * includes — never DB, never network; see the class docblock for the
+     * S-lastfm-016 decision record and the booked rule-file amendment.
      */
     private function resolveTokenCipher(): ?TokenCipherInterface
     {
@@ -557,6 +620,11 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      *  - `keyed-env`      — cipher built from the env fallback tier;
      *  - `unset`          — env genuinely unset and no usable file value;
      *  - `empty`          — env present but empty and no usable file value;
+     *  - `unreadable`     — the host file tier exists but this process
+     *                       cannot read it (permission problem on a file
+     *                       that may well carry a key — round-1 minor
+     *                       finding: name the real failure, not "carries
+     *                       no token_encryption_key");
      *  - `missing-class`  — the shared cipher class is not loadable here;
      *  - `unusable`       — fromConfig() rejected the configured value
      *                       (the shared class warned once on its throttle).
@@ -569,7 +637,7 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
             return $this->cipherResolution;
         }
 
-        $fileKey = $this->readHostFileKey();
+        [$fileKey, $fileUnreadable] = $this->readHostFileTier();
         $envRaw = getenv(self::CIPHER_KEY_ENV);
 
         if ($fileKey !== null) {
@@ -580,9 +648,11 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
             $keyedArm = 'keyed-env';
         } else {
             $key = null;
-            // No material anywhere: distinguish "operator never set it"
-            // from "operator set it to the empty string" for the log line.
-            $keyedArm = $envRaw === false ? 'unset' : 'empty';
+            // No material anywhere: name WHY — a found-but-unreadable
+            // file outranks the env distinction (the operator's real
+            // failure), else "never set it" vs "set it to the empty
+            // string" for the log line.
+            $keyedArm = $fileUnreadable ? 'unreadable' : ($envRaw === false ? 'unset' : 'empty');
         }
 
         if ($key === null) {
@@ -600,25 +670,40 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
 
     /**
      * Loud, once-per-enable operator notice that the durable retry queue
-     * is live with no cipher, so the session key it persists rests in
-     * plaintext. Legal steady state (the estate accepts plaintext at rest
-     * — INTEG-010), silent-partial-activation is not (finding lastfm-017).
-     * Names the resolution arm ({@see self::cipherResolution()}) so the
-     * operator learns WHICH tier failed. No-op when a cipher resolved or
-     * when no durable store is active (the caller gates on that).
+     * was handed to the scrobbler WITHOUT a cipher, so the session key it
+     * persists rests in plaintext. Legal steady state (the estate accepts
+     * plaintext at rest — INTEG-010), silent-partial-activation is not
+     * (finding lastfm-017). The gate is {@see self::$durableStoreUnkeyedArm}
+     * — the STORE's actual posture — not the ladder's verdict: a keyed
+     * host whose Connection binding is missing or foreign degrades the
+     * durable store to cipher-less too, and that arm rests plaintext just
+     * the same (round-1 minor finding). Names the failed arm so the
+     * operator learns WHAT to fix. No-op when the store carries a cipher,
+     * when no durable store is active, or when the store is a foreign
+     * implementation whose posture this plugin cannot inspect. On the
+     * unusable arm the shared cipher's own throttle adds a second
+     * once-per-channel line — "exactly one" is the plugin-side count.
      */
     private function warnDurableCipherless(): void
     {
-        [$cipher, $arm] = $this->cipherResolution();
-        if ($cipher !== null) {
+        $arm = match ($this->durableStoreUnkeyedArm) {
+            'connection-unbound' => 'connection-unbound',
+            'connection-foreign' => 'connection-foreign',
+            'resolution'         => $this->cipherResolution()[1],
+            default              => null,
+        };
+        if ($arm === null) {
             return;
         }
 
         $armReason = match ($arm) {
-            'empty'         => self::CIPHER_KEY_ENV . ' is set but empty and the host ' . self::HOST_CIPHER_CONFIG . ' tier carries no token_encryption_key',
-            'missing-class' => 'the shared cipher class ' . \Phlix\Shared\Security\SodiumTokenCipher::class . ' is not loadable in this host',
-            'unusable'      => 'the configured key was rejected by the shared cipher (it warned once on its own throttle)',
-            default         => 'no key material: ' . self::CIPHER_KEY_ENV . ' is unset and the host ' . self::HOST_CIPHER_CONFIG . ' tier carries no token_encryption_key',
+            'empty'              => self::CIPHER_KEY_ENV . ' is set but empty and the host ' . self::HOST_CIPHER_CONFIG . ' tier carries no token_encryption_key',
+            'unreadable'         => 'the host ' . self::HOST_CIPHER_CONFIG . ' file exists but is NOT READABLE by this process, so its token_encryption_key entry could not be read (fix the permissions, or set ' . self::CIPHER_KEY_ENV . ')',
+            'missing-class'      => 'the shared cipher class ' . \Phlix\Shared\Security\SodiumTokenCipher::class . ' is not loadable in this host',
+            'unusable'           => 'the configured key was rejected by the shared cipher (it warned once on its own throttle)',
+            'connection-unbound' => 'a usable key resolved but the host binds no Workerman MySQL Connection, so the durable store could not be rebound onto the cipher',
+            'connection-foreign' => 'a usable key resolved but the host Connection binding is not a Workerman MySQL Connection, so the durable store could not be rebound onto the cipher',
+            default              => 'no key material: ' . self::CIPHER_KEY_ENV . ' is unset and the host ' . self::HOST_CIPHER_CONFIG . ' tier carries no token_encryption_key',
         };
 
         $this->logger->warning(
@@ -633,45 +718,62 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
     /**
      * Read the `token_encryption_key` entry from the host's
      * config/scrobblers/trakt.php — the file tier of the ladder. Returns
-     * the non-empty string value or null (absent file, absent/empty
-     * entry, non-array return). The include is a local config read of a
-     * host-owned file — the same trust surface the server's own wiring
-     * includes — never DB or network, and a throw degrades to the env
-     * tier rather than crashing the WIRE step.
+     * [value-or-null, found-but-unreadable]: the non-empty string value,
+     * or null with false for an absent file / absent-or-empty entry /
+     * non-array return, or null with TRUE when the file exists but this
+     * process cannot read it — `is_readable` is checked BEFORE the include
+     * so a permission problem neither emits a PHP warning in the boot path
+     * nor gets misreported to the operator as "the tier carries no
+     * token_encryption_key" (round-1 minor finding). The include is a
+     * local config read of a host-owned file — the one sanctioned boot-I/O
+     * exception (see the class docblock and the amendment note against
+     * `.claude/rules/plugin-lifecycle.md:20-22`), the same trust surface
+     * the server's own wiring includes, never DB or network, and a throw
+     * degrades to the env tier rather than crashing the WIRE step.
+     *
+     * @return array{0: ?string, 1: bool}
      */
-    private function readHostFileKey(): ?string
+    private function readHostFileTier(): array
     {
         $file = $this->cipherConfigFile ?? $this->discoverHostCipherConfig();
         if ($file === null || !is_file($file)) {
-            return null;
+            return [null, false];
+        }
+
+        if (!is_readable($file)) {
+            return [null, true];
         }
 
         try {
             /** @var mixed $loaded */
             $loaded = include $file;
         } catch (\Throwable) {
-            return null;
+            return [null, false];
         }
 
         if (!is_array($loaded)) {
-            return null;
+            return [null, false];
         }
 
         $raw = $loaded['token_encryption_key'] ?? null;
 
-        return is_string($raw) && $raw !== '' ? $raw : null;
+        return [is_string($raw) && $raw !== '' ? $raw : null, false];
     }
 
     /**
      * Locate the host's trakt operator-config file by walking up from
-     * this file's directory: the plugins-dir install
-     * (<srv>/var/plugins/<pkg>/src) and the vendored install
-     * (<srv>/vendor/detain/<pkg>/src) reach the host root at different
-     * depths, and the shipped trakt plugin's documented fixed-depth
-     * dead-path trap is the reason this probes every level
-     * ({@see self::HOST_CONFIG_MAX_UPLEVELS}) instead of betting on one.
-     * In a bare estate checkout (no host root above) nothing matches and
-     * the tier is simply absent — env-only resolution, as before.
+     * this file's directory: both shipped install shapes — the plugins-dir
+     * install (<srv>/var/plugins/<pkg>/src) and the vendored install
+     * (<srv>/vendor/detain/<pkg>/src) — are four components deep, so the
+     * host root is candidate 4 for each; the walk still probes every level
+     * nearest-first, bounded by {@see self::HOST_CONFIG_MAX_UPLEVELS},
+     * because the shipped trakt plugin's documented fixed-depth dead-path
+     * trap is the reason to ladder at all rather than bet on one depth —
+     * and the reason the cap stops AT the host root instead of one level
+     * above it (an unrelated parent tree's config file must never key
+     * these rows). In a bare estate checkout (no host root above) nothing
+     * matches and the tier is simply absent — env-only resolution, as
+     * before.
      */
     private function discoverHostCipherConfig(): ?string
     {
@@ -691,8 +793,14 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * The returned closure is handed to the {@see LastfmScrobbler}, which
      * invokes it (guarded until it succeeds once) on the FIRST playback
      * event it processes — NOT at boot/enable. This is the boot-safety
-     * split: `onEnable()` must do zero I/O, so migrations can no longer
-     * run there.
+     * split: migrations can no longer run in `onEnable()` — the charter
+     * (`.claude/rules/plugin-lifecycle.md:20-22`) forbids file-based
+     * config reads and I/O there, and S-lastfm-016's file-first cipher
+     * tier is the ONE sanctioned exception to it (a local include of a
+     * host-owned config file, never DB, never network, never a query; see
+     * the class docblock). The rule-file amendment naming that exception
+     * on the charter's own face is booked as its own step, not silently
+     * rewritten here.
      *
      * When invoked, the closure resolves a {@see LastfmMigrationRunner}
      * from the container and calls {@see LastfmMigrationRunner::run()}. The

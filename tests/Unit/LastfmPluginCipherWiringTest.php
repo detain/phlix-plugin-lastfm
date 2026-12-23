@@ -23,6 +23,7 @@ use Phlix\Shared\Security\TokenCipherInterface;
 use Psr\Container\ContainerInterface;
 use Psr\Container\NotFoundExceptionInterface;
 use Psr\Log\AbstractLogger;
+use ReflectionClass;
 use ReflectionMethod;
 use ReflectionProperty;
 use Workerman\MySQL\Connection;
@@ -75,10 +76,15 @@ use Workerman\MySQL\Connection;
  *     empty-entry/dead file path still falls back to the env tier (the
  *     env-provisioned posture stays byte-identical — the shipped host
  *     file seeds that entry from the same env var at include time).
- *  7. Enable with the durable store active and NO cipher emits exactly
- *     ONE operator warning naming the failed arm (unset / empty /
- *     unusable / missing-class are distinguished); a keyed enable emits
- *     none, and a cipher-less enable without a durable store stays quiet.
+ *  7. An enable whose durable store reaches the scrobbler with NO cipher
+ *     emits exactly ONE plugin-side operator warning naming the failed arm
+ *     (unset / empty / unreadable / unusable / missing-class, plus
+ *     connection-unbound / connection-foreign when a usable key resolved
+ *     but the host MySQL binding could not take it — the store rests
+ *     plaintext by that road too, round-1 minor finding); a keyed durable
+ *     enable emits none, a cipher-less enable without a durable store
+ *     stays quiet, and a foreign store passthrough stays quiet because
+ *     this plugin cannot inspect its at-rest posture.
  *  8. The cipher verdict is resolved ONCE per enable — both wire legs and
  *     the posture warning share a single file include and a single
  *     fromConfig() billing (the shared unusable-key throttle must fire at
@@ -443,10 +449,10 @@ final class LastfmPluginCipherWiringTest extends TestCase
 
     /**
      * Law 6b: precedence — the file tier BEATS a configured env value,
-     * mirroring the host ladder (Application.php reads the file config
-     * first, getenv is the ?? fallback). Proven cryptographically: an
-     * envelope from the wired cipher must open under the FILE key, and a
-     * cipher built from the env key could not open it.
+     * mirroring the host ladder's ORDER (Application.php reads the file
+     * config first, getenv is the ?? fallback). Proven cryptographically:
+     * an envelope from the wired cipher must open under the FILE key, and
+     * a cipher built from the env key could not open it.
      */
     public function testFileTierBeatsAConfiguredEnvValue(): void
     {
@@ -482,7 +488,13 @@ final class LastfmPluginCipherWiringTest extends TestCase
      * Law 6c: an empty file entry is "no usable file material", so the
      * env tier still resolves — the shipped host file seeds the entry
      * from the same env var (empty when unset), and env-provisioned
-     * installs must keep working exactly as before.
+     * installs must keep working exactly as before. NOTE the deliberate
+     * divergence this pins: the HOST's `$file ?? getenv()` leaves it
+     * cipher-less on a present-but-empty entry (?? does not fall through
+     * an existing empty string), while the plugin falls through to the
+     * env tier — a strictly more-keyed posture on rows only this plugin
+     * reads, so the ladder is file-first/env-fallback like the host's,
+     * not literally statement for statement (round-1 info finding).
      */
     public function testEmptyFileEntryFallsBackToTheEnvTier(): void
     {
@@ -683,9 +695,12 @@ final class LastfmPluginCipherWiringTest extends TestCase
     /**
      * Law 7f: every cipher-less arm carries its own wording in the
      * operator line (acceptance: unset/empty/missing-class arms
-     * distinguished). Arms are seeded through the memo seam so the
-     * missing-class wording — unconstructible in a venue where the
-     * shared class loads — is pinned too.
+     * distinguished, plus the unreadable arm round-1 asked for). Arms are
+     * seeded through the memo seam so the missing-class wording —
+     * unconstructible in a venue where the shared class loads — is pinned
+     * too; the store-posture seam is seeded to 'resolution' because the
+     * warning now gates on the STORE actually reaching the scrobbler
+     * unkeyed, not on the ladder's verdict.
      *
      * @return array<string, array{0: string, 1: string}>
      */
@@ -695,6 +710,7 @@ final class LastfmPluginCipherWiringTest extends TestCase
         $logger = new CipherWiringRecorderLogger();
         $plugin = new LastfmPlugin(null, $logger);
         (new ReflectionProperty(LastfmPlugin::class, 'cipherResolution'))->setValue($plugin, [null, $arm]);
+        (new ReflectionProperty(LastfmPlugin::class, 'durableStoreUnkeyedArm'))->setValue($plugin, 'resolution');
 
         (new ReflectionMethod(LastfmPlugin::class, 'warnDurableCipherless'))->invoke($plugin);
 
@@ -712,9 +728,175 @@ final class LastfmPluginCipherWiringTest extends TestCase
         return [
             'unset' => ['unset', 'is unset'],
             'empty' => ['empty', 'set but empty'],
+            'unreadable' => ['unreadable', 'NOT READABLE'],
             'missing-class' => ['missing-class', 'not loadable'],
             'unusable' => ['unusable', 'rejected by the shared cipher'],
+            'connection-unbound' => ['connection-unbound', 'binds no Workerman MySQL Connection'],
+            'connection-foreign' => ['connection-foreign', 'is not a Workerman MySQL Connection'],
         ];
+    }
+
+    /**
+     * Law 7f-b: the unreadable arm must NOT be reported as "the tier
+     * carries no token_encryption_key" — that was round-1's minor finding:
+     * a permission problem on a file that does carry a key must name
+     * itself, so the operator fixes permissions instead of hunting a
+     * missing entry.
+     */
+    public function testUnreadableFileTierNamesThePermissionFailureNotAMissingEntry(): void
+    {
+        $file = $this->writeUnreadableCipherConfig(str_repeat('1', 64));
+        if ($file === null) {
+            self::markTestSkipped('this venue can read a 000-mode file (running as root); the unreadable arm is unconstructible here');
+        }
+        putenv(LastfmPlugin::CIPHER_KEY_ENV); // genuinely unset — the file tier is the only candidate
+
+        [, $logger] = $this->enableDurableHost($file);
+
+        $warnings = $this->durableCipherlessWarnings($logger);
+        self::assertCount(1, $warnings);
+        self::assertStringContainsString('NOT READABLE', $warnings[0]['message']);
+        self::assertStringNotContainsString(
+            'carries no token_encryption_key',
+            $warnings[0]['message'],
+            'an unreadable file must never be reported as a file that carries no key — that is the misdiagnosis round-1 named'
+        );
+        self::assertSame('unreadable', $warnings[0]['context']['cipher_arm'] ?? null);
+    }
+
+    /**
+     * Law 7f-c: an unreadable file tier DEGRADES, it does not fail closed —
+     * a usable env value still keys the store up (and warns nothing). The
+     * arm only surfaces when there is no other material.
+     */
+    public function testUnreadableFileTierStillFallsBackToTheEnvTier(): void
+    {
+        $file = $this->writeUnreadableCipherConfig(str_repeat('1', 64));
+        if ($file === null) {
+            self::markTestSkipped('this venue can read a 000-mode file (running as root); the unreadable arm is unconstructible here');
+        }
+        putenv(LastfmPlugin::CIPHER_KEY_ENV . '=' . str_repeat('7', 64));
+
+        [$plugin, $logger] = $this->enableDurableHost($file);
+
+        self::assertSame([], $this->durableCipherlessWarnings($logger), 'the env tier must rescue an unreadable file tier exactly as an absent one');
+        self::assertNotEmpty($plugin->subscribedEvents());
+    }
+
+    /**
+     * Law 7g (round-1 minor): the keyed-but-unbindable arm is LOUD. A
+     * usable key resolved but the host binds no Connection, so the durable
+     * store reaches the scrobbler cipher-less and rests the session key
+     * plaintext — the same silent-partial-activation shape lastfm-017
+     * names, reached by a different road. Previously a debug breadcrumb
+     * only.
+     */
+    public function testKeyedDurableEnableWithoutConnectionBindingWarnsTheUnboundArm(): void
+    {
+        putenv(LastfmPlugin::CIPHER_KEY_ENV . '=' . str_repeat('1', 64));
+
+        $connection = $this->createMock(Connection::class);
+        $container = new CipherWiringContainer([
+            LastfmSessionRepository::class => new LastfmSessionRepository($connection),
+            LastfmMysqlPlaybackStateStore::class => new LastfmMysqlPlaybackStateStore($connection),
+            // Deliberately NO Connection::class binding.
+        ]);
+        $logger = new CipherWiringRecorderLogger();
+        $plugin = new LastfmPlugin(null, $logger, $this->missingConfigPath());
+        $plugin->configure(['enabled' => true, 'api_key' => 'API_KEY', 'shared_secret' => 'SECRET']);
+
+        $plugin->onEnable($container);
+
+        $warnings = $this->durableCipherlessWarnings($logger);
+        self::assertCount(1, $warnings, 'a plaintext-resting durable store is loud on THIS arm too — exactly one plugin-side line');
+        self::assertSame('connection-unbound', $warnings[0]['context']['cipher_arm'] ?? null);
+        self::assertStringContainsString('binds no Workerman MySQL Connection', $warnings[0]['message']);
+        self::assertNotEmpty($plugin->subscribedEvents(), 'the warning is posture, not refusal — enable still wires the scrobbler');
+    }
+
+    /**
+     * Law 7h (round-1 minor): the foreign-Connection sibling of law 7g —
+     * a usable key, a Connection binding that is not a Workerman MySQL
+     * Connection, a durable store that stays cipher-less. Loud, once.
+     */
+    public function testKeyedDurableEnableWithForeignConnectionBindingWarnsTheForeignArm(): void
+    {
+        putenv(LastfmPlugin::CIPHER_KEY_ENV . '=' . str_repeat('1', 64));
+
+        $connection = $this->createMock(Connection::class);
+        $container = new CipherWiringContainer([
+            LastfmSessionRepository::class => new LastfmSessionRepository($connection),
+            LastfmMysqlPlaybackStateStore::class => new LastfmMysqlPlaybackStateStore($connection),
+            Connection::class => new \stdClass(),
+        ]);
+        $logger = new CipherWiringRecorderLogger();
+        $plugin = new LastfmPlugin(null, $logger, $this->missingConfigPath());
+        $plugin->configure(['enabled' => true, 'api_key' => 'API_KEY', 'shared_secret' => 'SECRET']);
+
+        $plugin->onEnable($container);
+
+        $warnings = $this->durableCipherlessWarnings($logger);
+        self::assertCount(1, $warnings);
+        self::assertSame('connection-foreign', $warnings[0]['context']['cipher_arm'] ?? null);
+        self::assertStringContainsString('is not a Workerman MySQL Connection', $warnings[0]['message']);
+    }
+
+    /**
+     * Law 7i: the foreign-store passthrough stays QUIET even under key
+     * material — this plugin rewrites only what it owns and cannot inspect
+     * another implementation's at-rest posture, so it must not cry
+     * plaintext about a store it never touched (the store-posture gate
+     * keeps the warning honest: it fires for what THIS plugin handed over
+     * unkeyed, nothing else).
+     */
+    public function testKeyedEnableWithForeignStorePassthroughStaysQuiet(): void
+    {
+        putenv(LastfmPlugin::CIPHER_KEY_ENV . '=' . str_repeat('1', 64));
+
+        $container = new CipherWiringContainer([
+            LastfmSessionRepository::class => new LastfmSessionRepository($this->createMock(Connection::class)),
+            LastfmMysqlPlaybackStateStore::class => new PassivePlaybackStateStore(),
+            Connection::class => $this->createMock(Connection::class),
+        ]);
+        $logger = new CipherWiringRecorderLogger();
+        $plugin = new LastfmPlugin(null, $logger, $this->missingConfigPath());
+        $plugin->configure(['enabled' => true, 'api_key' => 'API_KEY', 'shared_secret' => 'SECRET']);
+
+        $plugin->onEnable($container);
+
+        self::assertSame([], $this->durableCipherlessWarnings($logger), 'a passthrough store is not this plugin to report on');
+    }
+
+    /**
+     * Law 6f (round-1 minor): the host-root probe is bounded AT the host
+     * root. Both shipped install shapes are four components deep, so the
+     * host root is candidate 4 for each — a cap of 5 would probe the
+     * PARENT of the server root, the same off-by-one class the trakt
+     * plugin documents as its dead path, where an unrelated ancestor's
+     * config/scrobblers/trakt.php could key rows the host never agreed to
+     * key.
+     */
+    public function testHostRootProbeIsBoundedToTheHostRootItself(): void
+    {
+        $cap = (new ReflectionClass(LastfmPlugin::class))->getConstant('HOST_CONFIG_MAX_UPLEVELS');
+        self::assertSame(4, $cap, 'the ladder must stop at the deepest shape that can BE the host, not one level above it');
+
+        $shapes = [
+            'plugins-dir install' => '/srv/phlix/var/plugins/lastfm/src',
+            'vendored install' => '/srv/phlix/vendor/detain/lastfm/src',
+        ];
+        foreach ($shapes as $shape => $srcDir) {
+            self::assertSame(
+                '/srv/phlix',
+                dirname($srcDir, (int) $cap),
+                $shape . ': the host root is candidate ' . $cap . ' up'
+            );
+            self::assertNotSame(
+                '/srv/phlix',
+                dirname($srcDir, (int) $cap + 1),
+                $shape . ': one deeper is the PARENT of the host root — must never be probed'
+            );
+        }
     }
 
     /**
@@ -784,6 +966,21 @@ final class LastfmPluginCipherWiringTest extends TestCase
         $this->tempConfigFiles[] = $path;
 
         return $path;
+    }
+
+    /**
+     * Like {@see self::writeCipherConfig()} but mode 000 — a host config
+     * file that EXISTS and carries a key this process cannot read (the
+     * permission-problem arm round-1's minor finding is about). Returns
+     * null when the venue makes the file readable anyway (running as
+     * root), so the caller can skip rather than pass vacuously.
+     */
+    private function writeUnreadableCipherConfig(string $key): ?string
+    {
+        $path = $this->writeCipherConfig($key);
+        self::assertTrue(chmod($path, 0o000));
+
+        return is_readable($path) ? null : $path;
     }
 
     /**
