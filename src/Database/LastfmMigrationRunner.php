@@ -27,7 +27,11 @@ use Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmPlaybackState
  * {@see \Phlix\Plugins\Scrobbler\Lastfm\LastfmPlugin::onEnable()} does zero
  * I/O, and the migration fires on the FIRST playback event this worker
  * processes, through the deferred schema-ensure closure built by
- * `LastfmPlugin::makeSchemaEnsurer()`. `LastfmBootSafetyTest` pins that
+ * `LastfmPlugin::makeSchemaEnsurer()`. A run that throws is latched by the
+ * scrobbler as a not-ready verdict for one backoff window
+ * (`LastfmScrobbler::SCHEMA_RETRY_BACKOFF_SECONDS`, lastfm-026): under a
+ * persistent DDL denial the legs replay at most once per window, not once
+ * per event. `LastfmBootSafetyTest` pins that
  * `onEnable()` must not run migrations or touch the database.
  *
  * @package Phlix\Plugins\Scrobbler\Lastfm\Database

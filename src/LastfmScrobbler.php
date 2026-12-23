@@ -313,6 +313,16 @@ class LastfmScrobbler
     public const MAX_TRACK_CACHE = 128;
 
     /**
+     * Cooldown a FAILED deferred schema-ensure latches for (026). Under a
+     * persistent DDL denial every playback event used to re-run the whole
+     * SHOW TABLES + CREATE replay and log another warning; now the failure
+     * caches a not-ready verdict for this many monotonic seconds, announced
+     * exactly once per window. Public: the failure-posture interval is part
+     * of the documented law.
+     */
+    public const SCHEMA_RETRY_BACKOFF_SECONDS = 300.0;
+
+    /**
      * Pending scrobbles whose live attempt hit a TRANSIENT failure.
      * In-process mode only (a wired store persists queue rows durably via
      * {@see self::drainDurableClaims()}): a restart loses these (each
@@ -397,7 +407,9 @@ class LastfmScrobbler
      * This is the boot-safety split: {@see LastfmPlugin::onEnable()} does
      * zero I/O (no migrations, no queries, no network); the first playback
      * event that reaches this scrobbler triggers `CREATE TABLE IF NOT
-     * EXISTS` exactly once per instance via {@see self::ensureSchema()}.
+     * EXISTS` at most once per instance via {@see self::ensureSchema()} —
+     * a failed attempt latches a not-ready cooldown (026) so a persistent
+     * DDL denial is never replayed per event.
      *
      * @var (callable(): void)|null
      */
@@ -405,6 +417,17 @@ class LastfmScrobbler
 
     /** One-shot guard: the deferred schema-ensure runs again only until it succeeds once. */
     private bool $schemaEnsured = false;
+
+    /**
+     * Monotonic instant ({@see LastfmApi::monotonicSeconds()}) until which a
+     * FAILED schema-ensure is latched as a not-ready verdict (026); 0.0 =
+     * no failure latched. While the window is live the handlers drop events
+     * without touching the database — no DDL replay, no warning — and the
+     * first event at or after the instant retries. A successful ensure
+     * clears it. Pure-seam tests fake the clock by re-stamping this
+     * property (the pacing law, never wall time).
+     */
+    private float $schemaNotReadyUntil = 0.0;
 
     /**
      * Durable playback-state store (cross-worker starts + atomic claims),
@@ -469,7 +492,8 @@ class LastfmScrobbler
     }
 
     /**
-     * Run the deferred schema-ensure hook once, on first SUCCESS.
+     * Run the deferred schema-ensure hook once, on first SUCCESS — and
+     * latch a not-ready cooldown when it fails (026).
      *
      * Called at the top of each event handler BEFORE any DB access. The
      * one-shot guard ({@see self::$schemaEnsured}) makes repeated calls a
@@ -477,23 +501,58 @@ class LastfmScrobbler
      * the first playback event it processes — never at boot, never per
      * event.
      *
+     * TRUE means the schema is ready for this event (already ensured,
+     * ensured now, or managed elsewhere) and the handler proceeds. FALSE
+     * means a not-ready verdict is cached: the handler must drop the event
+     * without touching the database.
+     *
      * The guard is set only after the hook returns: a hook that throws
-     * (e.g. the migration runner hitting a dead connection) leaves the
-     * flag false, so the NEXT event retries the ensure instead of
-     * permanently pinning an un-migrated schema. The throw itself is
-     * contained by the handler boundary ({@see self::onPlaybackStarted()}
-     * / {@see self::onPlaybackStopped()}) — one failed event is dropped
-     * with a warning, never a crash, and never a silent "ensured" lie.
+     * (e.g. the migration runner hitting a persistent DDL denial) leaves
+     * the flag false instead of permanently pinning an un-migrated schema.
+     * The failure is NOT retried per event, though — under a persistent
+     * denial every start/stop used to replay the whole SHOW TABLES + CREATE
+     * leg and log another warning. Now the throw also latches
+     * {@see self::$schemaNotReadyUntil} one backoff window ahead: events
+     * inside the window take the FALSE path (no DDL, no log line), and the
+     * first event at or after the instant attempts again — the warning
+     * announces once per window and recovery needs no restart. The throw
+     * itself is contained by the handler boundary
+     * ({@see self::onPlaybackStarted()} / {@see self::onPlaybackStopped()})
+     * — the failed event is dropped with its warning, never a crash, never
+     * a silent "ensured" lie.
      */
-    private function ensureSchema(): void
+    private function ensureSchema(): bool
     {
         if ($this->schemaEnsured) {
-            return;
+            return true;
         }
-        if ($this->ensureSchema !== null) {
-            ($this->ensureSchema)();
+        $now = LastfmApi::monotonicSeconds();
+        if (self::schemaEnsureBlocked($this->schemaNotReadyUntil, $now)) {
+            return false;
         }
+        try {
+            if ($this->ensureSchema !== null) {
+                ($this->ensureSchema)();
+            }
+        } catch (\Throwable $t) {
+            $this->schemaNotReadyUntil = $now + self::SCHEMA_RETRY_BACKOFF_SECONDS;
+            throw $t;
+        }
+        $this->schemaNotReadyUntil = 0.0;
         $this->schemaEnsured = true;
+        return true;
+    }
+
+    /**
+     * Pure cooldown-window seam (026), twin of {@see self::breakerBlocks()}
+     * and {@see self::negativeSessionCached()}: the latched not-ready
+     * verdict blocks a re-attempt while $now lies strictly BEFORE
+     * $notReadyUntil; at the instant itself the next event retries. 0.0 is
+     * the no-failure sentinel and never blocks.
+     */
+    private static function schemaEnsureBlocked(float $notReadyUntil, float $now): bool
+    {
+        return $notReadyUntil > 0.0 && $now < $notReadyUntil;
     }
 
     /**
@@ -595,7 +654,12 @@ class LastfmScrobbler
         // Recorded BEFORE any gate: the offset matters at stop time even for
         // a user who connects Last.fm (or resolves metadata) only later.
         $this->recordStartOffset($event);
-        $this->ensureSchema();
+        if (!$this->ensureSchema()) {
+            // Cached not-ready verdict (026): the offset above stays
+            // recorded for a later stop to measure, but the durable row and
+            // the session read would only replay the known failure.
+            return;
+        }
         // Durable start row after the ensure (the table must exist to be
         // written). A store miss degrades THIS event to in-process state —
         // a stop that cannot find the start either way hits the
@@ -820,7 +884,12 @@ class LastfmScrobbler
             ]);
             return;
         }
-        $this->ensureSchema();
+        if (!$this->ensureSchema()) {
+            // Cached not-ready verdict (026): dispatching against a known-
+            // missing schema replays the failure; queued work simply waits
+            // for the window, exactly as under the breaker.
+            return;
+        }
 
         // Hoisted verdict (033): the pair dedupe rides ONLY on the state
         // this check itself needs — the durable claim row or the in-process

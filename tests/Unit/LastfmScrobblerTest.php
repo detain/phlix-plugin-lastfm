@@ -1215,12 +1215,15 @@ final class LastfmScrobblerTest extends TestCase
     }
 
     /**
-     * LFM-13: the one-shot guard is set only after the ensure hook SUCCEEDS.
-     * A runner that throws must leave the flag false so the next playback
-     * event retries — and once a retry succeeds, the guard pins and later
-     * events stop calling the hook.
+     * LFM-13 + 026: the one-shot guard is set only after the ensure hook
+     * SUCCEEDS, and a hook that throws additionally latches a not-ready
+     * cooldown — the failure announces once (the throwing event's warning
+     * line) and every later event inside the window drops WITHOUT
+     * replaying the ensure or logging again. After the window lapses the
+     * next event retries; once a retry succeeds, normal operation resumes
+     * and the guard pins so later events stop calling the hook.
      */
-    public function testThrowingSchemaEnsurerKeepsFlagPendingAndRetriesOnNextEvent(): void
+    public function testThrowingSchemaEnsurerLatchesCooldownAndRetriesAfterWindow(): void
     {
         $this->sessions->method('findByUserId')->willReturn(null);
 
@@ -1234,34 +1237,80 @@ final class LastfmScrobblerTest extends TestCase
 
         /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
         $warnings = [];
+        $store = new InMemoryPlaybackStateStore();
         $scrobbler = $this->buildScrobbler(
             static fn (string $_id) => null,
             $this->warningCollector($warnings),
             $ensurer,
+            $store,
         );
 
         $flag = new \ReflectionProperty(LastfmScrobbler::class, 'schemaEnsured');
+        $latch = new \ReflectionProperty(LastfmScrobbler::class, 'schemaNotReadyUntil');
 
         // Event 1: the hook throws; the handler boundary contains it into
-        // one warning line, and the guard must STILL be false.
+        // one warning line, the guard must STILL be false, and the failure
+        // latches the documented not-ready window [026].
         $scrobbler->onPlaybackStarted(new PlaybackStarted('sess', 'u1', 'media-1', 'device', 0));
         self::assertSame(1, $calls, 'first event triggers the deferred ensure');
         self::assertFalse($flag->getValue($scrobbler), 'a failed ensure must not mark the schema ensured');
         self::assertCount(1, $warnings);
         self::assertSame('Last.fm playback hook failed', $warnings[0]['message']);
         self::assertStringContainsString('gone away', (string) $warnings[0]['context']['error']);
+        self::assertGreaterThan(
+            LastfmApi::monotonicSeconds(),
+            (float) $latch->getValue($scrobbler),
+            'the failure latches a not-ready verdict ahead of now [026]',
+        );
+        self::assertLessThanOrEqual(
+            LastfmApi::monotonicSeconds() + LastfmScrobbler::SCHEMA_RETRY_BACKOFF_SECONDS,
+            (float) $latch->getValue($scrobbler),
+            'the latch is exactly one documented backoff window [026]',
+        );
 
-        // Event 2: the retry succeeds (closure no longer throws) → the
-        // guard pins, and the rest of the handler runs normally.
+        // Events inside the window: no ensure replay, no durable row, no
+        // second warning — the per-event DDL replay + log spam this step
+        // exists to stop.
         $scrobbler->onPlaybackStarted(new PlaybackStarted('sess', 'u1', 'media-1', 'device', 0));
-        self::assertSame(2, $calls, 'a later event retries the ensure after a failure');
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('sess', 'u1', 'media-1', 'd', PlaybackTicks::fromSeconds(101), true));
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('sess', 'u1', 'media-2', 'device', 0));
+        self::assertSame(1, $calls, 'events inside the cooldown window never replay the failed ensure');
+        self::assertCount(1, $warnings, 'the failure announces once per latch window');
+        self::assertSame([], $store->starts, 'a not-ready event drops before the durable leg');
+
+        // Fake the window's lapse (pacing-test law: re-stamp the monotonic
+        // property, never wall-sleep).
+        $latch->setValue($scrobbler, LastfmApi::monotonicSeconds() - 1.0);
+
+        // Event after the backoff: the retry succeeds, the guard pins, the
+        // latch clears, and normal operation resumes — the durable start
+        // row is written again [026 recovery pin].
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('sess', 'u1', 'media-3', 'device', 0));
+        self::assertSame(2, $calls, 'the first event after the window retries the ensure');
         self::assertTrue($flag->getValue($scrobbler), 'a successful ensure marks the guard');
+        self::assertSame(0.0, $latch->getValue($scrobbler), 'a successful ensure clears the not-ready latch');
+        self::assertArrayHasKey('sess|media-3', $store->starts, 'recovered: the durable leg runs normally');
 
-        // Event 3+: the guard holds — the hook is never called again.
-        $scrobbler->onPlaybackStarted(new PlaybackStarted('sess', 'u1', 'media-1', 'device', 0));
+        // Later events: the guard holds — the hook is never called again.
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('sess', 'u1', 'media-4', 'device', 0));
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
         self::assertSame(2, $calls, 'after success the hook runs at most once per instance');
         self::assertCount(1, $warnings, 'the retried event must not add another warning');
+    }
+
+    /**
+     * 026 pacing-law seam: the latched not-ready verdict blocks a
+     * re-attempt while now lies strictly BEFORE the latched instant; at
+     * the instant itself the next event retries; the 0.0 no-failure
+     * sentinel never blocks (never wall time).
+     */
+    public function testSchemaEnsureBlockedLawIsStrictlyBeforeTheLatchedInstant(): void
+    {
+        $law = new \ReflectionMethod(LastfmScrobbler::class, 'schemaEnsureBlocked');
+        $this->assertTrue($law->invoke(null, 1002.0, 1001.9), 'a sub-second remainder still blocks the retry');
+        $this->assertFalse($law->invoke(null, 1002.0, 1002.0), 'the latched instant itself admits the retry');
+        $this->assertFalse($law->invoke(null, 1002.0, 1002.5), 'a past-due now admits the retry');
+        $this->assertFalse($law->invoke(null, 0.0, 1002.0), 'the no-failure sentinel never blocks');
     }
 
     /**

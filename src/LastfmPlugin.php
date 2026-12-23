@@ -815,9 +815,11 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * context and RE-THROWN. Swallowing it here would let the scrobbler
      * mark the schema ensured after a failed run — every later DB access
      * would then hit the missing table with the one-shot guard already
-     * pinned. Re-throwing keeps the guard unset so the next playback event
-     * retries; the throw is contained by the scrobbler's handler boundary,
-     * so the worst case is one dropped event plus its warning line.
+     * pinned. Re-throwing keeps the guard unset and lets the scrobbler
+     * latch its not-ready cooldown (lastfm-026), so the retry waits out the
+     * backoff window instead of replaying per event; the throw is contained
+     * by the scrobbler's handler boundary, so the worst case is one dropped
+     * event plus its warning line.
      *
      * @return callable(): void
      */
