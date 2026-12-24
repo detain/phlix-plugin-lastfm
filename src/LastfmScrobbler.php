@@ -449,8 +449,12 @@ class LastfmScrobbler
      * track: string, artist: string, album: ?string, timestamp: ?int}`.
      * TRUE means the seam took ownership: `$complete` will fire exactly
      * once — with the transport error and a null outcome when the request
-     * itself failed, or with (null, outcome) when Last.fm answered (the
-     * outcome table is the single verdict path either way). FALSE (or a
+     * itself failed, with (null, outcome) when Last.fm answered (the
+     * outcome table is the single verdict path either way), or with an
+     * {@see AsyncTaskDropped} and a null outcome when a generation token
+     * cancelled the submission before it fired (S-lastfm-017: nothing was
+     * dispatched, so no handler may treat that as a transport failure).
+     * FALSE (or a
      * throw) means nothing was scheduled and the handler falls through to
      * the inline submission. Null seam (host without async transport,
      * tests) keeps every dispatch inline — the pre-04b behavior.
@@ -458,6 +462,19 @@ class LastfmScrobbler
      * @var (callable(array{method: string, session_key: string, track: string, artist: string, album: ?string, timestamp: ?int}, callable(?\Throwable, ?LastfmOutcome): void): bool)|null
      */
     private $deferredDispatch;
+
+    /**
+     * S-lastfm-017 (lastfm-036's supersession leg): the shared generation
+     * bookkeeping the dispatch seam stamps its tokens against. This class
+     * owns exactly one stream of it — {@see AsyncGeneration::NOW_PLAYING},
+     * bumped at every now-playing submission so an enqueued-but-unfired
+     * status of an older start can never overwrite the newer one. The
+     * lifecycle stream belongs to the plugin (its teardown drops everything),
+     * and the seam — not this class — does the comparing; here the object is
+     * only a counter to advance. Null on hosts/tests without the async arm,
+     * where the bump is a no-op because nothing is ever enqueued.
+     */
+    private ?AsyncGeneration $asyncGeneration;
 
     /**
      * @param LastfmApi               $api          Last.fm HTTP client.
@@ -474,6 +491,9 @@ class LastfmScrobbler
      * @param (callable(array{method: string, session_key: string, track: string, artist: string, album: ?string, timestamp: ?int}, callable(?\Throwable, ?LastfmOutcome): void): bool)|null $deferredDispatch
      *        Fire-and-forget dispatch seam (004); null keeps every
      *        submission inline on the request path.
+     * @param AsyncGeneration|null $asyncGeneration S-lastfm-017 generation
+     *        bookkeeping shared with the dispatch seam; null (tests, hosts
+     *        without the async arm) makes the supersession bump a no-op.
      */
     public function __construct(
         private readonly LastfmApi $api,
@@ -483,12 +503,14 @@ class LastfmScrobbler
         ?callable $ensureSchema = null,
         ?LastfmPlaybackStateStore $state = null,
         ?callable $deferredDispatch = null,
+        ?AsyncGeneration $asyncGeneration = null,
     ) {
         $this->resolveTrack = $resolveTrack;
         $this->logger = $logger ?? new NullLogger();
         $this->ensureSchema = $ensureSchema;
         $this->state = $state;
         $this->deferredDispatch = $deferredDispatch;
+        $this->asyncGeneration = $asyncGeneration;
     }
 
     /**
@@ -696,6 +718,15 @@ class LastfmScrobbler
             return;
         }
         $album = is_string($track['album'] ?? null) ? $track['album'] : null;
+        // S-lastfm-017 (lastfm-036's supersession leg): advance the
+        // now-playing generation BEFORE handing this status off, so the token
+        // the seam captures at hand-off is the fresh one and any older
+        // enqueued-but-unfired status of this user is stale against it. A
+        // stale now-playing can therefore never land after the newer one and
+        // overwrite it on Last.fm. Bumping on the inline arm too costs
+        // nothing and keeps the law one-line: the newest start always owns
+        // the status.
+        $this->asyncGeneration?->bump(AsyncGeneration::NOW_PLAYING);
         // Fire-and-forget leg (004): when a seam is wired it takes the
         // submission and completes off-path; otherwise the inline call
         // below runs exactly as it always did.
@@ -707,6 +738,20 @@ class LastfmScrobbler
             'album'       => $album,
             'timestamp'   => null,
         ], function (?\Throwable $t, ?LastfmOutcome $outcome) use ($event, $session): void {
+            if ($t instanceof AsyncTaskDropped) {
+                // Dropped by its generation token before the request was
+                // made (a disable, or a newer start superseded it): nothing
+                // reached Last.fm, so this is not a failed update. One debug
+                // line — no warning, no invalid-signature config nag, and
+                // above all no session purge, which a null-outcome transport
+                // arm must never trigger either.
+                $this->logger->debug('Last.fm now-playing deferred submission dropped by generation', [
+                    'user_id' => $event->userId,
+                    'reason'  => LogSafety::boundedMessage($t),
+                ]);
+
+                return;
+            }
             if ($outcome === null) {
                 // Deferred transport failure: one log line, ephemeral
                 // state abandoned — the same not-retried law as any
@@ -1185,6 +1230,11 @@ class LastfmScrobbler
      * already returned, there is no catcher on this path — so it mirrors
      * what the inline catch did in order: breaker credit, claim release,
      * loud warning.
+     *
+     * A {@see AsyncTaskDropped} throwable with a null outcome is the third
+     * arm (S-lastfm-017): the generation token cancelled the submission
+     * before it fired, so it settles like a declined spawn — marker cleared,
+     * claim released, no breaker credit, debug not warning.
      */
     private function completeDeferredScrobble(
         ?\Throwable $t,
@@ -1207,6 +1257,31 @@ class LastfmScrobbler
         }
         if ($token !== 0) {
             unset($this->inFlightDeferred[$pairKey]);
+        }
+        if ($t instanceof AsyncTaskDropped) {
+            // S-lastfm-017: the submission was dropped by its generation
+            // token BEFORE the request was made — nothing reached Last.fm, so
+            // this is not a failed scrobble. It takes the same shape as a
+            // declined spawn (the law buildDeferredDispatch() states): no
+            // breaker credit, no warning line, and the pair re-admits — the
+            // marker the token guard above just cleared, plus a claim release
+            // in durable mode so the row returns to `queued` for any worker's
+            // next drain instead of idling out under the store TTL. That is
+            // the documented lifecycle of durable state across a disable (see
+            // LastfmPlugin::onDisable()), and the listen is not lost.
+            if ($store !== null) {
+                try {
+                    $store->releaseClaim($event->sessionId, $event->mediaItemId);
+                } catch (\Throwable) {
+                }
+            }
+            $this->logger->debug('Last.fm deferred scrobble dropped by generation before dispatch', [
+                'user_id'       => $event->userId,
+                'media_item_id' => $event->mediaItemId,
+                'reason'        => LogSafety::boundedMessage($t),
+            ]);
+
+            return;
         }
         if ($outcome === null) {
             $this->noteTransientScrobbleFailure();

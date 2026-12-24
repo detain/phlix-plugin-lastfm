@@ -154,6 +154,27 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
     private bool $asyncTransportLive = false;
 
     /**
+     * S-lastfm-017 (findings lastfm-018 / lastfm-036): the generation-token
+     * bookkeeping every async leg of this enable is stamped against. Lives
+     * for the plugin object (NOT per-enable) so a token captured before a
+     * teardown stays comparable after it — the whole mechanism is that the
+     * counter outlives the enable that raised it. See
+     * {@see AsyncGeneration} for the two-stream law.
+     */
+    private AsyncGeneration $asyncGeneration;
+
+    /**
+     * The {@see \Workerman\Http\Client} this enable constructed, kept as a
+     * field so {@see self::onDisable()} can actually close it. Before
+     * S-lastfm-017 the client was reachable only from the runner closure, so
+     * a disable→enable cycle orphaned the previous client, its connection
+     * pool and the pool's 1-second connection-check timer (lastfm-018).
+     * Null whenever no async transport was built (fallback arm, or no
+     * enable at all).
+     */
+    private ?\Workerman\Http\Client $asyncClient = null;
+
+    /**
      * Forces the host config file path for the file tier of
      * {@see self::resolveTokenCipher()}; null (the production default,
      * also what PSR-11 autowiring passes) keeps discovery to the upward
@@ -211,6 +232,10 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
         $this->config = $config ?? LastfmConfig::fromArray([]);
         $this->logger = $logger ?? new NullLogger();
         $this->cipherConfigFile = $cipherConfigFile;
+        // S-lastfm-017: constructed once for the object's life, never
+        // re-created per enable — a token captured before a teardown must
+        // stay comparable against it afterwards (see $asyncGeneration).
+        $this->asyncGeneration = new AsyncGeneration();
     }
 
     /**
@@ -290,7 +315,8 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
         // async arm — not the inline one — is the production default.
         $deferredDispatch = self::buildDeferredDispatch(
             $api,
-            $this->asyncTransportLive ? self::coroutineSpawn() : null
+            $this->asyncTransportLive ? self::coroutineSpawn() : null,
+            $this->asyncGeneration,
         );
         // Boot-safe split: hand the scrobbler a DEFERRED, idempotent
         // schema-ensure hook instead of running migrations here. The
@@ -328,6 +354,7 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
             $this->makeSchemaEnsurer($container, $playbackState),
             $playbackState,
             $deferredDispatch,
+            $this->asyncGeneration,
         );
 
         $this->logger->info('Last.fm plugin enabled');
@@ -358,9 +385,49 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * survive for any worker's next drain; in-process queue entries die
      * with the object — the count is logged so the loss is loud, never
      * silent.
+     *
+     * Teardown (S-lastfm-017, lastfm-018) does three more things, in this
+     * order, BEFORE the disposition log so a throwing leg cannot strand the
+     * others:
+     *  1. bumps the LIFECYCLE generation, which drops every enqueued-but-
+     *     unfired deferred submission (now-playing AND scrobble) at its fire
+     *     time — a stopped session never posts after this point;
+     *  2. closes the async HTTP client and clears the field, releasing the
+     *     pool and its 1-second check timer so a disable→enable cycle cannot
+     *     leak a client per enable (clause 4 of the seat's acceptance);
+     *  3. resets {@see self::$asyncTransportLive} to false, so the flag
+     *     again means what its docblock says — "the transport THIS enable
+     *     built" — and a later enable without an async arm wires a purely
+     *     inline scrobbler instead of a stale-truthy seam.
+     *
+     * The client close is best-effort and contained: a pool whose
+     * connections are mid-teardown must not abort the rest of onDisable, and
+     * nothing a disable does is allowed to throw across the host's lifecycle
+     * boundary.
      */
     public function onDisable(): void
     {
+        // 1. Invalidate every enqueued-but-unfired deferred submission of
+        //    this enable before anything else reads the transport state.
+        $this->asyncGeneration->bump(AsyncGeneration::LIFECYCLE);
+
+        // 2. Tear the client down — capture-then-null so a re-entrant or
+        //    double disable can never close the same client twice.
+        $client = $this->asyncClient;
+        $this->asyncClient = null;
+        if ($client !== null) {
+            try {
+                self::closeAsyncClient($client);
+            } catch (\Throwable $t) {
+                $this->logger->debug('Last.fm async HTTP client close failed', [
+                    'error' => LogSafety::boundedMessage($t),
+                ]);
+            }
+        }
+
+        // 3. The transport died with the client it rode.
+        $this->asyncTransportLive = false;
+
         $scrobbler = $this->scrobbler;
         $this->scrobbler = null;
         if ($scrobbler === null) {
@@ -376,6 +443,112 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
             $this->logger->debug('Last.fm pending-scrobble disposition log failed', [
                 'error' => LogSafety::boundedMessage($t),
             ]);
+        }
+    }
+
+    /**
+     * Close a {@see \Workerman\Http\Client} and every pooled connection it
+     * holds — the teardown the vendor package never exposes as one call.
+     *
+     * Three resources outlive the object if this is skipped, and one of them
+     * is worse than a leak:
+     *
+     *  - the pool's 1-second `Timer::add` connection-check timer (started on
+     *    the first fetch, keyed by the pool). It is deleted FIRST of the
+     *    connection legs, so it can never tick against half-dead state;
+     *  - the idle + using connection maps, whose sockets stay open against
+     *    api.audioscrobbler.com for the keepalive window;
+     *  - the client's per-address REQUEST QUEUE — the re-dispatch edge. The
+     *    client registers `process()` as the pool's `idle` listener, and
+     *    `recycle()` emits `idle`; an unexpected close routes through
+     *    Request::onUnexpectClose → the request's error arm →
+     *    recycleConnectionFromRequest → recycle(). So naively closing a
+     *    connection can make the vendor dispatch the NEXT queued POST — a
+     *    credential-bearing request fired after disable, exactly what
+     *    lastfm-018 is about. Teardown therefore (a) removes every listener on
+     *    the pool, cutting the recycle→process edge outright, then (b) settles
+     *    every queued task's own error callback and empties the queue, so a
+     *    task that never got a socket reports its failure instead of
+     *    silently waiting out the caller's rendezvous ceiling.
+     *
+     * Settling through the error callback is the vendor's own coroutine-mode
+     * shape (`Client::deferError` calls it directly when `is_coroutine` is
+     * set, deferring a Timer add otherwise — and this teardown is deleting
+     * timers, not adding them). The awaiting runner sees its zero-status
+     * transport arm, which is the truth: the POST did not go out. In durable
+     * mode that releases the claim, so the listen re-admits on the next
+     * event; the pair is never marked scrobbled by a request that was never
+     * made.
+     *
+     * Static analysis cannot see the vendor's protected shape (this package
+     * must load without it changing), so every hop is type-guarded and the
+     * whole leg degrades to a debug line rather than throwing out of a
+     * disable.
+     *
+     * @internal Exposed for the S-lastfm-017 teardown pins; not a public API.
+     */
+    public static function closeAsyncClient(\Workerman\Http\Client $client): void
+    {
+        $poolProp = new \ReflectionProperty(\Workerman\Http\Client::class, '_connectionPool');
+        $pool = $poolProp->getValue($client);
+        if (!$pool instanceof \Workerman\Http\ConnectionPool) {
+            // A vendor build whose pool is absent or of another shape has
+            // nothing this routine can close; the client object itself dies
+            // with the field reset in onDisable().
+            return;
+        }
+
+        // (a) Cut the recycle -> process re-dispatch edge before touching a
+        // single socket. Every listener goes, not just `idle`: this client is
+        // being discarded, so no pool event of any kind may reach it again —
+        // and the vendor's own signature types the name parameter as null,
+        // which is the all-listeners form.
+        $pool->removeAllListeners();
+
+        // (b) Settle and drop everything still queued behind a socket.
+        $queueProp = new \ReflectionProperty(\Workerman\Http\Client::class, 'queue');
+        /** @var array<string, list<array{url: string, address: string, options: array<string, mixed>}>> $queue */
+        $queue = $queueProp->getValue($client);
+        $queueProp->setValue($client, []);
+        $abandoned = new \RuntimeException('Last.fm async HTTP client closed by plugin disable before dispatch');
+        foreach ($queue as $tasks) {
+            foreach ($tasks as $task) {
+                $error = $task['options']['error'] ?? null;
+                if (is_callable($error)) {
+                    try {
+                        $error($abandoned);
+                    } catch (\Throwable) {
+                        // A completion hook's own defect must not strand the
+                        // rest of the teardown; the task is dropped either way.
+                    }
+                }
+            }
+        }
+
+        $timerProp = new \ReflectionProperty($pool, 'timer');
+        $timerId = $timerProp->getValue($pool);
+        if (is_int($timerId) && $timerId !== 0) {
+            \Workerman\Timer::del($timerId);
+            $timerProp->setValue($pool, 0);
+        }
+
+        foreach (['idle', 'using'] as $bucketName) {
+            $bucketProp = new \ReflectionProperty($pool, $bucketName);
+            /** @var array<string, array<int, \Workerman\Connection\AsyncTcpConnection>> $bucket */
+            $bucket = $bucketProp->getValue($pool);
+            foreach ($bucket as $address => $connections) {
+                foreach ($connections as $connection) {
+                    try {
+                        $connection->close();
+                    } catch (\Throwable) {
+                        // A socket already dead is exactly what a teardown
+                        // expects; the address is dropped from the bucket
+                        // either way, so nothing leaks onward.
+                    }
+                }
+                unset($bucket[$address]);
+            }
+            $bucketProp->setValue($pool, $bucket);
         }
     }
 
@@ -1192,6 +1365,11 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
         /** @var \Workerman\Http\Client $client */
         $client = new \Workerman\Http\Client(self::asyncClientOptions());
 
+        // S-lastfm-017: keep the client as a field, not only as a capture of
+        // the runner closure — onDisable() has to reach it to close the pool
+        // and delete the pool's check timer (lastfm-018's leak leg).
+        $this->asyncClient = $client;
+
         // The cooperative rendezvous only parks safely inside a coroutine:
         // outside one, the channel pop blocks the whole worker instead of
         // yielding. Outside a coroutine the blocking stream runner is the
@@ -1199,6 +1377,14 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
         // Record that a scheduler-backed transport exists — the fire-and-
         // forget seam (phlix-lastfm-004) is wired only on such hosts.
         $this->asyncTransportLive = true;
+
+        // S-lastfm-017 belt: an enable invalidates anything an earlier enable
+        // still has queued. onDisable() already bumps this, but a host that
+        // re-enables without a disable (a failed enable, a reload path) must
+        // not inherit the previous generation's pending posts either — the
+        // tokens the new scrobbler stamps are taken AFTER this bump, so this
+        // enable's own submissions are never stale against it.
+        $this->asyncGeneration->bump(AsyncGeneration::LIFECYCLE);
 
         return self::contextGatedRunner(
             self::buildCooperativeRunner($client, self::HTTP_MAX_WAIT_SECONDS, null, $this->logger),
@@ -1617,21 +1803,65 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * fallback — declining to schedule is not a transport failure and
      * earns no breaker credit.
      *
+     * S-lastfm-017 adds a third arm INSIDE the accepted task: when the
+     * generation token the seam captured at hand-off is stale by the time the
+     * coroutine runs (the plugin was disabled, or a newer start superseded
+     * this now-playing), nothing is dispatched and the hook settles with
+     * {@see AsyncTaskDropped} and a null outcome. That type is how the
+     * handlers tell a deliberate drop apart from a real transport failure —
+     * the same "declining is not a failure" law, applied one step later in
+     * time. A submission already in flight when the generation moved is NOT
+     * recalled: its verdict lands exactly as before (the law
+     * {@see LastfmScrobbler::completeDeferredScrobble()} documents), which is
+     * why the gate sits at the request call and not around the rendezvous.
+     *
      * @param (callable(callable): bool)|null $spawn
+     * @param AsyncGeneration|null $generation S-lastfm-017 token bookkeeping;
+     *        null (the bare test venue) disables the staleness gate entirely.
      *
      * @return (callable(
      *     array{method: string, session_key: string, track: string, artist: string, album: ?string, timestamp: ?int},
      *     callable(?\Throwable, ?LastfmOutcome): void
      * ): bool)|null
      */
-    public static function buildDeferredDispatch(LastfmApi $api, ?callable $spawn): ?callable
+    public static function buildDeferredDispatch(LastfmApi $api, ?callable $spawn, ?AsyncGeneration $generation = null): ?callable
     {
         if ($spawn === null) {
             return null;
         }
 
-        return static function (array $submission, callable $complete) use ($api, $spawn): bool {
-            $task = static function () use ($api, $submission, $complete): void {
+        return static function (array $submission, callable $complete) use ($api, $spawn, $generation): bool {
+            $method = (string) ($submission['method'] ?? '');
+
+            // Tokens are captured HERE — at hand-off, after the caller's own
+            // supersession bump — never at task-build time. A now-playing
+            // therefore carries both streams (its own supersession law and
+            // the plugin's lifecycle law) while a scrobble carries only the
+            // lifecycle one: a start must not cancel the queued scrobble of
+            // the listen that ended before it.
+            $tokens = $generation === null ? [] : [
+                AsyncGeneration::LIFECYCLE => $generation->capture(AsyncGeneration::LIFECYCLE),
+            ];
+            if ($generation !== null && $method === 'now-playing') {
+                $tokens[AsyncGeneration::NOW_PLAYING] = $generation->capture(AsyncGeneration::NOW_PLAYING);
+            }
+
+            $task = static function () use ($api, $submission, $complete, $generation, $method, $tokens): void {
+                // Generation gate (S-lastfm-017): the plugin was disabled, or
+                // a newer start superseded this status, between hand-off and
+                // the coroutine actually running. Drop it WITHOUT dispatching
+                // and settle the verdict through the drop type — the handlers
+                // treat it as "never happened", not as a transport failure.
+                if ($generation !== null) {
+                    foreach ($tokens as $stream => $token) {
+                        if ($generation->isStale($stream, $token)) {
+                            self::completeQuietly($complete, new AsyncTaskDropped($method, $stream), null);
+
+                            return;
+                        }
+                    }
+                }
+
                 try {
                     $outcome = $submission['method'] === 'scrobble'
                         ? $api->scrobble(

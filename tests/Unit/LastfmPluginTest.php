@@ -14,6 +14,8 @@ namespace Phlix\Tests\Unit\Plugins\Scrobbler\Lastfm;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use Phlix\Media\Library\ItemRepository;
+use Phlix\Plugins\Scrobbler\Lastfm\AsyncGeneration;
+use Phlix\Plugins\Scrobbler\Lastfm\AsyncTaskDropped;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmApi;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmConfig;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmPlugin;
@@ -958,6 +960,473 @@ final class LastfmPluginTest extends TestCase
         ));
 
         $this->assertFalse($ran);
+    }
+
+    // ------------------------------------------------------------------
+    // S-lastfm-017 — async client teardown + generation-token drops
+    // (findings lastfm-018 / lastfm-036)
+    // ------------------------------------------------------------------
+
+    /**
+     * Acceptance clause 1: onDisable resets asyncTransportLive. Before this
+     * step the flag was written true by createAsyncHttpRunner() and never
+     * written false anywhere, so a re-enable on a stripped host kept wiring a
+     * fire-and-forget seam against a transport that no longer existed.
+     */
+    public function testOnDisableResetsAsyncTransportLive(): void
+    {
+        $plugin = $this->enableWithSessions();
+        $flag = new \ReflectionProperty(LastfmPlugin::class, 'asyncTransportLive');
+
+        self::assertTrue($flag->getValue($plugin), 'the pinned vendor makes the async arm live on this venue');
+
+        $plugin->onDisable();
+
+        self::assertFalse($flag->getValue($plugin), 'a disable must retire the transport flag with the transport');
+    }
+
+    /**
+     * Acceptance clauses 1 + 4: onDisable closes the client THIS enable built
+     * (every pooled connection) and clears the field, so the runner closure is
+     * no longer the only thing holding it alive.
+     */
+    public function testOnDisableClosesTheClientOfThisEnableAndClearsTheField(): void
+    {
+        $plugin = $this->enableWithSessions();
+        $field = new \ReflectionProperty(LastfmPlugin::class, 'asyncClient');
+        self::assertInstanceOf(\Workerman\Http\Client::class, $field->getValue($plugin));
+
+        // Park a recording connection in the enable's own pool: closing the
+        // client means closing what the pool holds.
+        $counter = new \stdClass();
+        $counter->closed = 0;
+        $stub = new class ($counter) {
+            public function __construct(private \stdClass $counter)
+            {
+            }
+
+            public function close(): void
+            {
+                $this->counter->closed++;
+            }
+        };
+        $pool = (new \ReflectionProperty(\Workerman\Http\Client::class, '_connectionPool'))
+            ->getValue($field->getValue($plugin));
+        (new \ReflectionProperty($pool, 'idle'))->setValue($pool, ['https://ws.audioscrobbler.com:443' => [1 => $stub]]);
+
+        $plugin->onDisable();
+
+        self::assertSame(1, $counter->closed, 'the pooled connection must be closed by the disable');
+        self::assertNull($field->getValue($plugin), 'the client field must be released, not left holding a closed client');
+    }
+
+    /**
+     * A double disable must not close the same client twice (the capture-then-
+     * null order in onDisable is the guard), and a disable that never enabled
+     * must be a clean no-op.
+     */
+    public function testDisableIsIdempotentAndSafeWithoutEnable(): void
+    {
+        (new LastfmPlugin())->onDisable();
+
+        $plugin = $this->enableWithSessions();
+        $field = new \ReflectionProperty(LastfmPlugin::class, 'asyncClient');
+        $pool = (new \ReflectionProperty(\Workerman\Http\Client::class, '_connectionPool'))
+            ->getValue($field->getValue($plugin));
+
+        $counter = new \stdClass();
+        $counter->closed = 0;
+        $stub = new class ($counter) {
+            public function __construct(private \stdClass $counter)
+            {
+            }
+
+            public function close(): void
+            {
+                $this->counter->closed++;
+            }
+        };
+        (new \ReflectionProperty($pool, 'idle'))->setValue($pool, ['addr' => [1 => $stub]]);
+
+        $plugin->onDisable();
+        $plugin->onDisable();
+
+        self::assertSame(1, $counter->closed, 'the second disable has no client left to close');
+    }
+
+    /**
+     * Acceptance clause 4 (the leak cycle): disable→enable x3 leaves no client
+     * referenced by the plugin, and every generation token an earlier cycle
+     * queued is stale by the end — the two halves of "leaks no client/pool".
+     */
+    public function testThreeDisableEnableCyclesLeakNoClientAndNoLiveGeneration(): void
+    {
+        $plugin = $this->enableWithSessions();
+        $clientField = new \ReflectionProperty(LastfmPlugin::class, 'asyncClient');
+        $genField = new \ReflectionProperty(LastfmPlugin::class, 'asyncGeneration');
+
+        $staleTokens = [];
+        for ($cycle = 0; $cycle < 3; $cycle++) {
+            $staleTokens[] = $genField->getValue($plugin)->capture(AsyncGeneration::LIFECYCLE);
+            $plugin->onDisable();
+            self::assertNull($clientField->getValue($plugin), 'cycle ' . $cycle . ' must release its client');
+            $plugin->onEnable($this->sessionsContainer());
+        }
+
+        $gen = $genField->getValue($plugin);
+        foreach ($staleTokens as $i => $token) {
+            self::assertTrue(
+                $gen->isStale(AsyncGeneration::LIFECYCLE, $token),
+                'a token queued in cycle ' . $i . ' must be dead after three teardowns',
+            );
+        }
+
+        // The generation object itself survives the cycles — that is what makes
+        // an old token comparable at all.
+        self::assertInstanceOf(AsyncGeneration::class, $gen);
+        $plugin->onDisable();
+    }
+
+    /**
+     * Clause 2, end to end through the seam: a submission enqueued and NOT yet
+     * fired is dropped by the disable's lifecycle bump — the API is never
+     * touched, and the completion settles with AsyncTaskDropped so no handler
+     * can read it as a transport failure.
+     */
+    public function testDisableDropsAnEnqueuedButUnfiredCallback(): void
+    {
+        $api = $this->createMock(LastfmApi::class);
+        $api->expects(self::never())->method('scrobble');
+        $api->expects(self::never())->method('updateNowPlaying');
+
+        $gen = new AsyncGeneration();
+        $task = null;
+        $seam = LastfmPlugin::buildDeferredDispatch($api, static function (callable $t) use (&$task): bool {
+            $task = $t;
+
+            return true;
+        }, $gen);
+        self::assertNotNull($seam);
+
+        $settled = [];
+        $complete = static function (?\Throwable $t, ?\Phlix\Plugins\Scrobbler\Lastfm\LastfmOutcome $o) use (&$settled): void {
+            $settled = [$t, $o];
+        };
+
+        self::assertTrue($seam(
+            ['method' => 'scrobble', 'session_key' => 'SK', 'track' => 'S', 'artist' => 'A', 'album' => null, 'timestamp' => 1],
+            $complete,
+        ));
+        self::assertNotNull($task, 'the spawn must have taken the task');
+
+        // The disable leg's bump, exactly as onDisable() performs it.
+        $gen->bump(AsyncGeneration::LIFECYCLE);
+
+        $task();
+
+        self::assertInstanceOf(AsyncTaskDropped::class, $settled[0], 'the drop rides its own type, not a generic failure');
+        self::assertNull($settled[1], 'a dropped submission reports no outcome');
+    }
+
+    /**
+     * Clause 2, the supersession half: a newer now-playing stales the older
+     * queued one, while the queued scrobble of the listen BEFORE that newer
+     * start survives it — the two-stream law of {@see AsyncGeneration}.
+     */
+    public function testSupersedingNowPlayingDropsTheOlderStatusButNotAQueuedScrobble(): void
+    {
+        $outcome = \Phlix\Plugins\Scrobbler\Lastfm\LastfmOutcome::success();
+        $api = $this->createMock(LastfmApi::class);
+        $api->method('updateNowPlaying')->willReturn($outcome);
+        $api->method('scrobble')->willReturn($outcome);
+
+        $gen = new AsyncGeneration();
+        /** @var array<int, callable> $tasks */
+        $tasks = [];
+        $seam = LastfmPlugin::buildDeferredDispatch($api, static function (callable $t) use (&$tasks): bool {
+            $tasks[] = $t;
+
+            return true;
+        }, $gen);
+        self::assertNotNull($seam);
+
+        /** @var array<int, string> $posted */
+        $posted = [];
+        /** @var array<int, string> $dropped */
+        $dropped = [];
+        $recorder = static function (string $label) use (&$posted, &$dropped): callable {
+            return static function (?\Throwable $t, $o) use ($label, &$posted, &$dropped): void {
+                if ($t instanceof AsyncTaskDropped) {
+                    $dropped[] = $label;
+
+                    return;
+                }
+                $posted[] = $label;
+            };
+        };
+
+        $fields = ['session_key' => 'SK', 'track' => 'S', 'artist' => 'A', 'album' => null];
+
+        // The old status queues, then the scrobble of the listen that ended,
+        // then a NEW start bumps the now-playing stream before its own status.
+        $seam(['method' => 'now-playing', 'timestamp' => null] + $fields, $recorder('old-status'));
+        $seam(['method' => 'scrobble', 'timestamp' => 5] + $fields, $recorder('scrobble'));
+        $gen->bump(AsyncGeneration::NOW_PLAYING);
+        $seam(['method' => 'now-playing', 'timestamp' => null] + $fields, $recorder('new-status'));
+
+        self::assertCount(3, $tasks);
+        foreach ($tasks as $task) {
+            $task();
+        }
+
+        self::assertSame(['scrobble', 'new-status'], $posted, 'the newer listen and the newest status post');
+        self::assertSame(['old-status'], $dropped, 'only the superseded status is dropped');
+    }
+
+    /**
+     * Back-compat: a seam built WITHOUT a generation (the bare test venue, and
+     * every existing S-lastfm-04b pin) never drops — the gate is additive.
+     */
+    public function testSeamWithoutGenerationNeverDrops(): void
+    {
+        $outcome = \Phlix\Plugins\Scrobbler\Lastfm\LastfmOutcome::success();
+        $api = $this->createMock(LastfmApi::class);
+        $api->expects(self::once())->method('scrobble')->willReturn($outcome);
+
+        $task = null;
+        $seam = LastfmPlugin::buildDeferredDispatch($api, static function (callable $t) use (&$task): bool {
+            $task = $t;
+
+            return true;
+        });
+        self::assertNotNull($seam);
+
+        $settled = [];
+        self::assertTrue($seam(
+            ['method' => 'scrobble', 'session_key' => 'SK', 'track' => 'S', 'artist' => 'A', 'album' => null, 'timestamp' => 1],
+            static function (?\Throwable $t, $o) use (&$settled): void {
+                $settled = [$t, $o];
+            },
+        ));
+        self::assertNotNull($task);
+        $task();
+
+        self::assertSame([null, $outcome], $settled);
+    }
+
+    /**
+     * The drop type carries its own message shape: the leg and the reason, and
+     * never a session key (it rides into a log line through LogSafety).
+     */
+    public function testAsyncTaskDroppedMessageNamesTheLegAndReasonOnly(): void
+    {
+        $t = new AsyncTaskDropped('now-playing', 'lifecycle');
+
+        self::assertStringContainsString('now-playing', $t->getMessage());
+        self::assertStringContainsString('lifecycle', $t->getMessage());
+        self::assertStringNotContainsString('session_key', $t->getMessage());
+        self::assertInstanceOf(\RuntimeException::class, $t);
+    }
+
+    /**
+     * closeAsyncClient() deletes the pool's 1-second connection-check timer
+     * before closing connections — the timer is the resource that outlives the
+     * object otherwise, and it is keyed by the pool itself.
+     */
+    public function testCloseAsyncClientDeletesThePoolCheckTimer(): void
+    {
+        $client = new \Workerman\Http\Client(LastfmPlugin::asyncClientOptions());
+        $pool = (new \ReflectionProperty(\Workerman\Http\Client::class, '_connectionPool'))->getValue($client);
+        self::assertInstanceOf(\Workerman\Http\ConnectionPool::class, $pool);
+
+        $timerProp = new \ReflectionProperty($pool, 'timer');
+        $timerProp->setValue($pool, 4242);
+
+        LastfmPlugin::closeAsyncClient($client);
+
+        self::assertSame(0, $timerProp->getValue($pool), 'the check timer id must be retired with the client');
+    }
+
+    /**
+     * A client whose pool was never built (or is of an unexpected shape) is a
+     * clean no-op, never a throw out of a disable.
+     */
+    public function testCloseAsyncClientToleratesAnAbsentPool(): void
+    {
+        /** @var \Workerman\Http\Client $client */
+        $client = $this->createMock(\Workerman\Http\Client::class);
+
+        LastfmPlugin::closeAsyncClient($client);
+
+        $this->assertTrue(true, 'no pool means nothing to close');
+    }
+
+    /**
+     * Code-shape pin (the family idiom this file already uses for the client
+     * construction): onDisable must perform the lifecycle bump, the client
+     * close and the transport reset — the three legs of clause 1 — rather than
+     * only nulling the scrobbler as before.
+     */
+    public function testOnDisableCarriesAllThreeTeardownLegs(): void
+    {
+        $method = new \ReflectionMethod(LastfmPlugin::class, 'onDisable');
+        $lines = file((string) $method->getFileName());
+        self::assertIsArray($lines);
+
+        $body = implode('', array_slice(
+            $lines,
+            $method->getStartLine() - 1,
+            $method->getEndLine() - $method->getStartLine() + 1,
+        ));
+
+        self::assertMatchesRegularExpression('/asyncGeneration->bump\(AsyncGeneration::LIFECYCLE\)/', $body);
+        self::assertMatchesRegularExpression('/self::closeAsyncClient\(\$client\)/', $body);
+        self::assertMatchesRegularExpression('/asyncTransportLive = false/', $body);
+    }
+
+    /**
+     * Code-shape pin: the seam must capture its tokens at hand-off (before the
+     * task is built) and re-check them at fire time (inside the task) —
+     * capturing at task-build time would make the gate a no-op.
+     */
+    public function testTheGenerationGateComparesAtHandoffAndAtFireTime(): void
+    {
+        $method = new \ReflectionMethod(LastfmPlugin::class, 'buildDeferredDispatch');
+        $lines = file((string) $method->getFileName());
+        self::assertIsArray($lines);
+
+        $body = implode('', array_slice(
+            $lines,
+            $method->getStartLine() - 1,
+            $method->getEndLine() - $method->getStartLine() + 1,
+        ));
+
+        $handoff = strpos($body, '$task = static function');
+        $captureAt = strpos($body, '$generation->capture(');
+        $checkAt = strpos($body, '$generation->isStale(');
+        self::assertIsInt($handoff);
+        self::assertIsInt($captureAt);
+        self::assertIsInt($checkAt);
+        self::assertLessThan($handoff, $captureAt, 'tokens must be captured BEFORE the task is built');
+        self::assertGreaterThan($handoff, $checkAt, 'staleness must be re-checked INSIDE the task');
+    }
+
+    /**
+     * The re-dispatch edge: the client registers process() as the pool's
+     * `idle` listener and recycle() emits `idle`, so closing a pooled
+     * connection naively can make the vendor dispatch the NEXT queued POST —
+     * a credential-bearing request fired after disable. Teardown must remove
+     * that listener before it touches a socket.
+     */
+    public function testCloseAsyncClientCutsTheRecycleRedispatchEdge(): void
+    {
+        $client = new \Workerman\Http\Client(LastfmPlugin::asyncClientOptions());
+        $pool = (new \ReflectionProperty(\Workerman\Http\Client::class, '_connectionPool'))->getValue($client);
+        self::assertInstanceOf(\Workerman\Http\ConnectionPool::class, $pool);
+
+        self::assertNotEmpty($pool->listeners('idle'), 'the vendor wires process() as the idle listener at construction');
+
+        LastfmPlugin::closeAsyncClient($client);
+
+        self::assertSame([], $pool->listeners('idle'), 'a closed client must never re-dispatch from a recycle event');
+        // The whole map, not just `idle`: the client is discarded, so no pool
+        // event of any shape may reach it again.
+        self::assertSame(
+            [],
+            (new \ReflectionProperty(\Workerman\Http\Emitter::class, 'eventListenerMap'))->getValue($pool),
+        );
+    }
+
+    /**
+     * Queued tasks that never got a socket are SETTLED, not silently dropped:
+     * each one's error callback fires, so the awaiting cooperative runner
+     * reaches its zero-status transport arm immediately instead of parking on
+     * its rendezvous until the wait ceiling. In durable mode that is what
+     * releases the claim, so the listen re-admits rather than idling out
+     * under the store TTL.
+     */
+    public function testCloseAsyncClientSettlesQueuedTasksAndEmptiesTheQueue(): void
+    {
+        $client = new \Workerman\Http\Client(LastfmPlugin::asyncClientOptions());
+        $queueProp = new \ReflectionProperty(\Workerman\Http\Client::class, 'queue');
+
+        $settled = [];
+        $task = static function (string $label) use (&$settled): array {
+            return [
+                'url'      => 'https://ws.audioscrobbler.com/2.0/',
+                'address'  => 'https://ws.audioscrobbler.com:443',
+                'options'  => [
+                    'is_coroutine' => true,
+                    'error'        => static function (\Throwable $t) use ($label, &$settled): void {
+                        $settled[] = $label . ':' . $t->getMessage();
+                    },
+                ],
+            ];
+        };
+        $queueProp->setValue($client, [
+            'https://ws.audioscrobbler.com:443' => [$task('first'), $task('second')],
+        ]);
+
+        LastfmPlugin::closeAsyncClient($client);
+
+        self::assertCount(2, $settled, 'every queued task reports its own failure');
+        self::assertStringContainsString('closed by plugin disable before dispatch', $settled[0]);
+        self::assertStringContainsString('closed by plugin disable before dispatch', $settled[1]);
+        self::assertSame([], $queueProp->getValue($client), 'the queue itself must not survive the client');
+    }
+
+    /**
+     * A throwing completion callback is contained: it must not strand the
+     * remaining queued tasks or the connection legs after them.
+     */
+    public function testCloseAsyncClientContainsAThrowingErrorCallback(): void
+    {
+        $client = new \Workerman\Http\Client(LastfmPlugin::asyncClientOptions());
+        $queueProp = new \ReflectionProperty(\Workerman\Http\Client::class, 'queue');
+
+        $second = null;
+        $queueProp->setValue($client, [
+            'addr' => [
+                [
+                    'url'      => 'https://ws.audioscrobbler.com/2.0/',
+                    'address'  => 'addr',
+                    'options'  => ['error' => static function (): void {
+                        throw new \LogicException('completion hook defect');
+                    }],
+                ],
+                [
+                    'url'      => 'https://ws.audioscrobbler.com/2.0/',
+                    'address'  => 'addr',
+                    'options'  => ['error' => static function (\Throwable $t) use (&$second): void {
+                        $second = $t->getMessage();
+                    }],
+                ],
+            ],
+        ]);
+
+        LastfmPlugin::closeAsyncClient($client);
+
+        self::assertStringContainsString('closed by plugin disable before dispatch', (string) $second);
+    }
+
+    private function sessionsContainer(): ContainerInterface
+    {
+        $conn = $this->createMock(\Workerman\MySQL\Connection::class);
+
+        return new SimpleTestContainer([LastfmSessionRepository::class => new LastfmSessionRepository($conn)]);
+    }
+
+    private function enableWithSessions(): LastfmPlugin
+    {
+        $plugin = new LastfmPlugin();
+        $plugin->configure([
+            'enabled'       => true,
+            'api_key'       => 'API_KEY',
+            'shared_secret' => 'SECRET',
+        ]);
+        $plugin->onEnable($this->sessionsContainer());
+
+        return $plugin;
     }
 }
 

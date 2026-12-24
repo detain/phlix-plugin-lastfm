@@ -1244,6 +1244,7 @@ final class LastfmScrobblerTest extends TestCase
      * @param callable(string): ?array{title: string, artist: string, album: ?string, duration_seconds: ?int} $resolveTrack
      * @param (callable(): void)|null $ensurer Deferred schema-ensure hook (LFM-13 tests).
      * @param (callable(array, callable): bool)|null $deferred Deferred dispatch seam (S-lastfm-04b tests).
+     * @param ?\Phlix\Plugins\Scrobbler\Lastfm\AsyncGeneration $generation S-lastfm-017 token bookkeeping.
      */
     private function buildScrobbler(
         callable $resolveTrack,
@@ -1251,8 +1252,9 @@ final class LastfmScrobblerTest extends TestCase
         ?callable $ensurer = null,
         ?LastfmPlaybackStateStore $store = null,
         ?callable $deferred = null,
+        ?\Phlix\Plugins\Scrobbler\Lastfm\AsyncGeneration $generation = null,
     ): LastfmScrobbler {
-        return new LastfmScrobbler($this->api, $this->sessions, $resolveTrack, $logger, $ensurer, $store, $deferred);
+        return new LastfmScrobbler($this->api, $this->sessions, $resolveTrack, $logger, $ensurer, $store, $deferred, $generation);
     }
 
     /**
@@ -2923,6 +2925,175 @@ final class LastfmScrobblerTest extends TestCase
         ($completes[1])(null, LastfmOutcome::success());
         $scrobbler->onPlaybackStopped($stop);
         $this->assertCount(2, $this->scrobbleOnly($submissions));
+    }
+
+    /**
+     * S-lastfm-017 (lastfm-036 supersession leg): every now-playing
+     * submission advances the NOW_PLAYING generation BEFORE the hand-off, so
+     * the token the seam captures for the newer status is the fresh one and an
+     * older enqueued status is stale against it. The lifecycle stream must NOT
+     * move here — a start is not a teardown.
+     */
+    public function testNowPlayingSubmissionBumpsTheSupersessionGeneration(): void
+    {
+        $this->stubConnectedSession();
+
+        $gen = new \Phlix\Plugins\Scrobbler\Lastfm\AsyncGeneration();
+        $before = $gen->capture(\Phlix\Plugins\Scrobbler\Lastfm\AsyncGeneration::NOW_PLAYING);
+        $lifecycleBefore = $gen->capture(\Phlix\Plugins\Scrobbler\Lastfm\AsyncGeneration::LIFECYCLE);
+
+        /** @var array<int, array<string, mixed>> $submissions */
+        $submissions = [];
+        /** @var array<int, callable(?\Throwable, ?LastfmOutcome): void> $completes */
+        $completes = [];
+        $scrobbler = $this->buildScrobbler(
+            $this->track(200),
+            null,
+            null,
+            null,
+            $this->deferredSeam($submissions, $completes, 'now-playing'),
+            $gen,
+        );
+
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+
+        self::assertCount(1, $submissions);
+        self::assertTrue(
+            $gen->isStale(\Phlix\Plugins\Scrobbler\Lastfm\AsyncGeneration::NOW_PLAYING, $before),
+            'the status queued before this start must be superseded',
+        );
+        self::assertFalse(
+            $gen->isStale(\Phlix\Plugins\Scrobbler\Lastfm\AsyncGeneration::LIFECYCLE, $lifecycleBefore),
+            'a start is not a teardown — the lifecycle stream rides untouched',
+        );
+
+        // The token the seam captured at hand-off (after the bump) is current,
+        // so the newest status can never be dropped by its own submission.
+        $current = $gen->capture(\Phlix\Plugins\Scrobbler\Lastfm\AsyncGeneration::NOW_PLAYING);
+        self::assertFalse($gen->isStale(\Phlix\Plugins\Scrobbler\Lastfm\AsyncGeneration::NOW_PLAYING, $current));
+    }
+
+    /**
+     * S-lastfm-017: a deferred scrobble whose generation token dropped it
+     * BEFORE dispatch settles like a declined spawn, never like a transport
+     * failure — claim released (the pair re-admits), NO breaker credit, and a
+     * debug line rather than a warning.
+     */
+    public function testDroppedDeferredScrobbleReleasesClaimWithoutBreakerCredit(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $this->stubConnectedSession();
+        $this->api->expects(self::never())->method('scrobble');
+
+        /** @var array<int, array<string, mixed>> $submissions */
+        $submissions = [];
+        /** @var array<int, callable(?\Throwable, ?LastfmOutcome): void> $completes */
+        $completes = [];
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $debugs */
+        $debugs = [];
+        $scrobbler = $this->buildScrobbler(
+            $this->track(200),
+            $this->dualCollector($warnings, $debugs),
+            null,
+            $store,
+            $this->deferredSeam($submissions, $completes, 'scrobble'),
+        );
+
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+
+        self::assertSame('submitting', $store->readClaimState('s', 'm'), 'the accepted hand-off leaves the row claimed');
+
+        ($completes[0])(new \Phlix\Plugins\Scrobbler\Lastfm\AsyncTaskDropped('scrobble', 'lifecycle'), null);
+
+        self::assertNull($store->readClaimState('s', 'm'), 'a drop returns the row to the queue, not to a dead claim');
+        self::assertSame([], $warnings, 'a deliberate drop is not a transport failure — no warning arm');
+        self::assertContains(
+            'Last.fm deferred scrobble dropped by generation before dispatch',
+            array_column($debugs, 'message'),
+        );
+        self::assertSame(
+            0,
+            (new \ReflectionProperty(LastfmScrobbler::class, 'consecutiveTransientFailures'))->getValue($scrobbler),
+            'a drop earns no breaker credit',
+        );
+    }
+
+    /**
+     * S-lastfm-017, in-process arm: the drop clears the in-flight marker, so
+     * the very next stop re-admits the pair — a dropped listen is not lost the
+     * way a false "already scrobbled" verdict would lose it.
+     */
+    public function testDroppedDeferredScrobbleClearsTheInFlightMarker(): void
+    {
+        $this->stubConnectedSession();
+
+        /** @var array<int, array<string, mixed>> $submissions */
+        $submissions = [];
+        /** @var array<int, callable(?\Throwable, ?LastfmOutcome): void> $completes */
+        $completes = [];
+        $scrobbler = $this->buildScrobbler(
+            $this->track(200),
+            null,
+            null,
+            null,
+            $this->deferredSeam($submissions, $completes, 'scrobble'),
+        );
+
+        $stop = new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true);
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        $scrobbler->onPlaybackStopped($stop);
+        self::assertCount(1, $this->scrobbleOnly($submissions));
+
+        // A repeat stop while in flight rides the marker.
+        $scrobbler->onPlaybackStopped($stop);
+        self::assertCount(1, $this->scrobbleOnly($submissions));
+
+        ($completes[0])(new \Phlix\Plugins\Scrobbler\Lastfm\AsyncTaskDropped('scrobble', 'lifecycle'), null);
+
+        // After the drop the pair re-admits: nothing was posted, so the listen
+        // is still owed.
+        $scrobbler->onPlaybackStopped($stop);
+        self::assertCount(2, $this->scrobbleOnly($submissions));
+    }
+
+    /**
+     * S-lastfm-017, now-playing arm: a dropped status is not a failed update —
+     * no warning line, and above all no session purge (nothing reached
+     * Last.fm, so nothing could have answered invalid-session).
+     */
+    public function testDroppedDeferredNowPlayingWarnsNothingAndPurgesNothing(): void
+    {
+        $this->stubConnectedSession();
+        $this->sessions->expects(self::never())->method('delete');
+
+        /** @var array<int, array<string, mixed>> $submissions */
+        $submissions = [];
+        /** @var array<int, callable(?\Throwable, ?LastfmOutcome): void> $completes */
+        $completes = [];
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $debugs */
+        $debugs = [];
+        $scrobbler = $this->buildScrobbler(
+            $this->track(200),
+            $this->dualCollector($warnings, $debugs),
+            null,
+            null,
+            $this->deferredSeam($submissions, $completes, 'now-playing'),
+        );
+
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+
+        ($completes[0])(new \Phlix\Plugins\Scrobbler\Lastfm\AsyncTaskDropped('now-playing', 'now-playing'), null);
+
+        self::assertSame([], $warnings);
+        self::assertContains(
+            'Last.fm now-playing deferred submission dropped by generation',
+            array_column($debugs, 'message'),
+        );
     }
 
     /** Seam decline is a scheduling fact, not a failure: silent fallback to inline dispatch. */
