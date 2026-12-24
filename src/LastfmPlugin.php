@@ -1365,7 +1365,7 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * honoured at the row delete instead of scrobling against a dead
      * session.
      *
-     * @return callable(string $url, string $body, array<string, string> $headers): array{status: int, body: string, headers: array<array-key, mixed>}
+     * @return callable(string $url, string $body, array<string, string> $headers, ?float $deadlineAt): array{status: int, body: string, headers: array<array-key, mixed>}
      */
     private function createAsyncHttpRunner(): callable
     {
