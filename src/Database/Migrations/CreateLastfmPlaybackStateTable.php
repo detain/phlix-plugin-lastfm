@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations;
 
+use Phlix\Plugins\Scrobbler\Lastfm\Database\ParityLock;
 use Workerman\MySQL\Connection;
 
 /**
@@ -254,7 +255,7 @@ final class CreateLastfmPlaybackStateTable implements MigrationInterface
             return;
         }
 
-        if (self::lockValue($db->query('SELECT GET_LOCK(CONCAT(DATABASE(), \'.' . self::PARITY_LOCK_NAME . '\'), ' . self::PARITY_LOCK_TIMEOUT . ')')) !== 1) {
+        if (self::lockValue($db->query(ParityLock::acquireSql(self::PARITY_LOCK_NAME, self::PARITY_LOCK_TIMEOUT))) !== 1) {
             // Another worker holds the repair right now. Stand down
             // un-latched: the next ensure takes the leg again, and by
             // then the holder's ALTER has landed or the lock is free.
@@ -282,7 +283,7 @@ final class CreateLastfmPlaybackStateTable implements MigrationInterface
             $db->query('ALTER TABLE `' . self::NAME_CLAIM . '` ADD KEY `' . self::CLAIM_UPDATED_AT_INDEX . '` (`updated_at`)');
             self::$claimUpdatedAtParityDone = true;
         } finally {
-            $db->query('SELECT RELEASE_LOCK(CONCAT(DATABASE(), \'.' . self::PARITY_LOCK_NAME . '\'))');
+            $db->query(ParityLock::releaseSql(self::PARITY_LOCK_NAME));
         }
     }
 
@@ -333,7 +334,7 @@ final class CreateLastfmPlaybackStateTable implements MigrationInterface
             return;
         }
 
-        if (self::lockValue($db->query('SELECT GET_LOCK(CONCAT(DATABASE(), \'.' . self::SHAPE_LOCK_NAME . '\'), ' . self::PARITY_LOCK_TIMEOUT . ')')) !== 1) {
+        if (self::lockValue($db->query(ParityLock::acquireSql(self::SHAPE_LOCK_NAME, self::PARITY_LOCK_TIMEOUT))) !== 1) {
             // Another worker holds the repair right now. Stand down
             // un-latched: the next ensure takes the leg again, and by
             // then the holder's ALTER has landed or the lock is free.
@@ -373,7 +374,7 @@ final class CreateLastfmPlaybackStateTable implements MigrationInterface
 
             self::$columnShapeParityDone = true;
         } finally {
-            $db->query('SELECT RELEASE_LOCK(CONCAT(DATABASE(), \'.' . self::SHAPE_LOCK_NAME . '\'))');
+            $db->query(ParityLock::releaseSql(self::SHAPE_LOCK_NAME));
         }
     }
 

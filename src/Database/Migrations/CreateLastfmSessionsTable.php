@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations;
 
+use Phlix\Plugins\Scrobbler\Lastfm\Database\ParityLock;
 use Workerman\MySQL\Connection;
 
 /**
@@ -177,7 +178,7 @@ final class CreateLastfmSessionsTable implements MigrationInterface
             return;
         }
 
-        if (self::lockValue($db->query('SELECT GET_LOCK(CONCAT(DATABASE(), \'.' . self::PARITY_LOCK_NAME . '\'), ' . self::PARITY_LOCK_TIMEOUT . ')')) !== 1) {
+        if (self::lockValue($db->query(ParityLock::acquireSql(self::PARITY_LOCK_NAME, self::PARITY_LOCK_TIMEOUT))) !== 1) {
             // Another worker holds the repair right now. Stand down
             // un-latched: the next ensure takes the leg again, and by
             // then the holder's ALTER has landed or the lock is free.
@@ -202,7 +203,7 @@ final class CreateLastfmSessionsTable implements MigrationInterface
             $db->query("ALTER TABLE `lastfm_sessions` MODIFY `user_id` VARCHAR(36) NOT NULL COMMENT 'Phlix user UUID'");
             self::$userIdParityDone = true;
         } finally {
-            $db->query('SELECT RELEASE_LOCK(CONCAT(DATABASE(), \'.' . self::PARITY_LOCK_NAME . '\'))');
+            $db->query(ParityLock::releaseSql(self::PARITY_LOCK_NAME));
         }
     }
 

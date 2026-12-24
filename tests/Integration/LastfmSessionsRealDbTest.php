@@ -128,9 +128,19 @@ final class LastfmSessionsRealDbTest extends TestCase
 
         $rows = self::$adminConnection->query('SELECT VERSION()');
         $version = is_array($rows) && $rows !== [] ? (string) reset($rows[0]) : '';
-        if (!str_starts_with($version, '8.')) {
+        // S-lastfm-017 (verdict d23kc r1, info): the premise this gate protects
+        // is "the server accepts the row-alias spelling", NOT "the server is
+        // 8.x" — the estate already ships the tested predicate for the real
+        // premise (UpsertSyntax::supportsAlias: >= 8.0.19, MariaDB excluded,
+        // an unknown format assumed modern). The literal '8.' prefix test was a
+        // stricter proxy that reddened a venue which provably supports the
+        // syntax (measured on the live 9.7.4: the alias-form upsert executes
+        // and re-executes). The loud-red law is unchanged for a family that
+        // genuinely rejects the spelling — MariaDB and pre-8.0.19 MySQL still
+        // fail here, never skip.
+        if (!\Phlix\Shared\Database\UpsertSyntax::supportsAlias($version)) {
             self::fail(sprintf(
-                'The row-alias upsert (INSERT ... AS new, MySQL 8.0.19+) requires a MySQL 8.x server; the configured server reports VERSION()=%s — provision the estate MySQL 8.x venue instead of running this suite on a family that rejects the load-bearing spelling.',
+                'The row-alias upsert (INSERT ... AS new, MySQL 8.0.19+) requires a server that supports it; the configured server reports VERSION()=%s — provision a supporting MySQL venue instead of running this suite on a family that rejects the load-bearing spelling.',
                 $version !== '' ? $version : '<unreadable>'
             ));
         }
@@ -504,7 +514,18 @@ final class LastfmSessionsRealDbTest extends TestCase
 
         $this->ensureSchema();
         self::assertSame(self::sortedTables(), $this->showTables(), 'the runner must recreate the full schema after uninstall legs');
-        self::assertSame(1, $this->countSessions(), 'the session row outlives the playback-table drop — the host-owned data was never touched');
+        // S-lastfm-017: the claim is about THIS test's row, so THIS test's row
+        // is what gets counted. The pre-fix assertion counted the whole table
+        // and expected exactly 1, which only held while the class never ran
+        // (its setUpBeforeClass was the version-guard red); an earlier test in
+        // the same scratch database legitimately leaves its own session row
+        // behind, and the scratch DB is dropped per-class, not per-test. A
+        // whole-table count here measures the suite's order, not the law.
+        self::assertSame(
+            1,
+            $this->countSessionsFor($uid),
+            'the session row outlives the playback-table drop — the host-owned data was never touched',
+        );
     }
 
     /**
@@ -1438,9 +1459,18 @@ final class LastfmSessionsRealDbTest extends TestCase
         );
     }
 
-    private function countSessions(): int
+    /**
+     * Rows this test's own user has in the host-owned table. Scoped by uid on
+     * purpose (S-lastfm-017): the scratch database is per-class, so a
+     * whole-table count measures how many tests ran before this one, never
+     * whether the uninstall legs touched the row under test.
+     */
+    private function countSessionsFor(string $userId): int
     {
-        $rows = self::db()->query('SELECT COUNT(*) AS row_count FROM lastfm_sessions');
+        $rows = self::db()->query(
+            'SELECT COUNT(*) AS row_count FROM lastfm_sessions WHERE user_id = :uid',
+            ['uid' => $userId]
+        );
         self::assertIsArray($rows);
         self::assertNotEmpty($rows);
 

@@ -287,7 +287,14 @@ namespace Phlix\Tests\Integration\Plugins\Scrobbler\Lastfm {
             }
 
             $sql = (string) file_get_contents($serverMigrations);
-            foreach (['media_items', 'libraries'] as $table) {
+            // S-lastfm-017 (verdict d23kc r1, info): PARENT FIRST. The host's
+            // media_items DDL carries FOREIGN KEY (library_id) REFERENCES
+            // libraries(id), so creating the child before the parent errors
+            // 1824 "Failed to open the referenced table 'libraries'" on any
+            // venue with foreign_key_checks ON — which is the estate default
+            // (measured: the live venue enforces FK checks). The order only
+            // ever passed where FK checks were globally off.
+            foreach (['libraries', 'media_items'] as $table) {
                 if (preg_match('/CREATE TABLE IF NOT EXISTS ' . $table . ' \((.*?)\) ENGINE[^;]*;/s', $sql, $m) !== 1) {
                     self::fail("could not extract the $table DDL from 001_initial_schema.sql — the host schema file changed shape; update this extraction, do not retype the table");
                 }
