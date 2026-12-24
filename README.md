@@ -471,7 +471,13 @@ ages out on the same TTL.
   warning. Durable queue claims wait in the state store across workers and
   drain with a bounded budget per playback event (at most
   `MAX_DRAIN_PER_EVENT = 1` claim, capped by `MAX_DRAIN_SECONDS = 2.0` of wall
-  time) so backlog can never stall the event loop. Durable rows live under
+  time) so backlog can never stall the event loop. Since S-lastfm-018 that
+  window is enforced as a WALL CLOCK over the replay's own await — the
+  transport clamps its timeout to the remaining budget and a dispatch that
+  finds it spent is declined — while the event as a whole runs under
+  `EVENT_WALL_CLOCK_SECONDS` (the window plus one full request budget plus
+  margin), which is wide enough that the clamp never truncates an honest
+  scrobble. Durable rows live under
   the 24 h claim TTL (`CLAIM_TTL_SECONDS = 86400`) — see "Durable retry
   queue and playback state" above (unreleased post-`1.2.0` master).
 - **Circuit breaker** — `BREAKER_FAILURE_THRESHOLD` (5) consecutive transient

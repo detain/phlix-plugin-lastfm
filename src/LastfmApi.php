@@ -81,6 +81,32 @@ class LastfmApi
     public const MAX_RESPONSE_BYTES = 1_048_576;
 
     /**
+     * Per-request CONNECT timeout (seconds) — the single source of truth
+     * for both transports' connect leg (the async client's
+     * `connect_timeout` and, transitively, the wait-ceiling derivation
+     * below). S-lastfm-018 (phlix-lastfm-037): the cooperative wait
+     * ceiling must be composed from these numbers, not from a magic
+     * constant that silently drifts when they change.
+     */
+    public const HTTP_CONNECT_TIMEOUT_SECONDS = 3;
+
+    /**
+     * Per-request TRANSFER timeout (seconds) — the async client's
+     * `timeout` and the stream runner's context `timeout` both dial with
+     * this value.
+     */
+    public const HTTP_TRANSFER_TIMEOUT_SECONDS = 10;
+
+    /**
+     * Worst-case wall time of ONE full request: connect + transfer. The
+     * plugin's cooperative wait ceiling is this budget plus a margin
+     * (phlix-lastfm-037), and the stop-event drain clamp
+     * ({@see LastfmScrobbler::remainingRequestBudget()}) treats any wait
+     * below it as a truncated request.
+     */
+    public const MAX_REQUEST_BUDGET_SECONDS = self::HTTP_CONNECT_TIMEOUT_SECONDS + self::HTTP_TRANSFER_TIMEOUT_SECONDS;
+
+    /**
      * Last.fm is a courtesy-polite API; hammering it during a transient
      * outage converts backoff into harder throttling, so each client
      * instance enforces a minimum interval between its own dispatches.
@@ -146,7 +172,16 @@ class LastfmApi
     /**
      * Pluggable HTTP runner for tests. Defaults to {@see self::defaultHttp()}.
      *
-     * @var callable(string $url, string $body, array<string, string> $headers): array{status: int, body: string, headers?: array<array-key, mixed>}
+     * The optional fourth parameter (S-lastfm-018 / phlix-lastfm-019) is an
+     * absolute monotonic deadline ({@see self::monotonicSeconds()}) by which
+     * the transport must have its answer: runners clamp their own wait to the
+     * remaining budget so one slow request can never overrun the caller's
+     * event window. A runner that ignores the parameter still works — the
+     * deadline is an upper bound the caller has ALREADY proven positive
+     * (dispatch declines a spent budget before ever reaching the runner) —
+     * it just forfeits the wall-clock guarantee.
+     *
+     * @var callable(string $url, string $body, array<string, string> $headers, ?float $deadlineAt): array{status: int, body: string, headers?: array<array-key, mixed>}
      */
     private $http;
 
@@ -154,8 +189,10 @@ class LastfmApi
      * @param string                              $apiKey       Last.fm API key.
      * @param string                              $sharedSecret Shared secret used to sign requests.
      * @param LoggerInterface|null                $logger       Optional PSR-3 logger.
-     * @param (callable(string, string, array<string, string>): array{status: int, body: string, headers?: array<array-key, mixed>})|null $http
-     *        Optional HTTP runner override (test hook).
+     * @param (callable(string, string, array<string, string>, ?float): array{status: int, body: string, headers?: array<array-key, mixed>})|null $http
+     *        Optional HTTP runner override (test hook). The fourth parameter
+     *        is the optional monotonic deadline — see
+     *        {@see self::$http}.
      * @param float|null                          $minIntervalSeconds
      *        Pacing floor between dispatches. Null = {@see self::DEFAULT_MIN_INTERVAL_SECONDS};
      *        0 disables pacing (unit tests).
@@ -191,6 +228,10 @@ class LastfmApi
      *                      browser back to the callback — the authorize link
      *                      itself never carries a token (phlix-lastfm-030;
      *                      the README's Connect flow states the real shape).
+     * @param float|null $deadlineAt Absolute monotonic instant
+     *                      ({@see self::monotonicSeconds()}) by which this
+     *                      request must be answered (S-lastfm-018). Null =
+     *                      no clamp; a spent budget declines the dispatch.
      *
      * @return array{session_key: string, username: string}|null
      *         Hydrated (trimmed, length/control-char checked) session payload,
@@ -198,7 +239,7 @@ class LastfmApi
      *         token (error envelope), or the response fields fail the inbound
      *         boundary parse.
      */
-    public function getSession(string $token): ?array
+    public function getSession(string $token, ?float $deadlineAt = null): ?array
     {
         $params = [
             'method'  => 'auth.getSession',
@@ -214,7 +255,7 @@ class LastfmApi
         // endpoint, not a token exchange. An error envelope is the wire's own
         // per-session failure flag and convicts even on a 200, same trust
         // law as updateNowPlaying() and scrobble().
-        $response = $this->dispatch($params);
+        $response = $this->dispatch($params, $deadlineAt);
         $decoded = $response['decoded'];
         if (!self::isSuccessStatus($response['status']) || $decoded === null || isset($decoded['error'])) {
             return null;
@@ -290,12 +331,17 @@ class LastfmApi
      * @param string $track      Track title.
      * @param string $artist     Artist name.
      * @param string|null $album Optional album name.
+     * @param float|null $deadlineAt Optional absolute monotonic deadline
+     *                               ({@see self::monotonicSeconds()}) for
+     *                               this request (S-lastfm-018); see
+     *                               {@see self::getSession()}.
      */
     public function updateNowPlaying(
         string $sessionKey,
         string $track,
         string $artist,
         ?string $album = null,
+        ?float $deadlineAt = null,
     ): LastfmOutcome {
         $params = [
             'method'  => 'track.updateNowPlaying',
@@ -310,7 +356,7 @@ class LastfmApi
         $params['api_sig'] = $this->signParams($params);
         $params['format']  = 'json';
 
-        $response = $this->dispatch($params);
+        $response = $this->dispatch($params, $deadlineAt);
         $decoded = $response['decoded'];
         // S-lastfm-21 r1: the ok-shape body is trusted only on a 2xx
         // status. A 3xx echoing the documented nowplaying payload is a
@@ -350,6 +396,10 @@ class LastfmApi
      * @param string|null $album      Optional album name.
      * @param int|null    $timestamp  Unix timestamp when the user started
      *                                listening. Defaults to `time()`.
+     * @param float|null  $deadlineAt Optional absolute monotonic deadline
+     *                                ({@see self::monotonicSeconds()}) for
+     *                                this request (S-lastfm-018); see
+     *                                {@see self::getSession()}.
      */
     public function scrobble(
         string $sessionKey,
@@ -357,6 +407,7 @@ class LastfmApi
         string $artist,
         ?string $album = null,
         ?int $timestamp = null,
+        ?float $deadlineAt = null,
     ): LastfmOutcome {
         $params = [
             'method'    => 'track.scrobble',
@@ -372,7 +423,7 @@ class LastfmApi
         $params['api_sig'] = $this->signParams($params);
         $params['format']  = 'json';
 
-        $response = $this->dispatch($params);
+        $response = $this->dispatch($params, $deadlineAt);
         $decoded = $response['decoded'];
         // S-lastfm-21 r1: same 2xx trust window as updateNowPlaying — a
         // redirect carrying a `scrobbles.@attr` acceptance body must never
@@ -474,12 +525,28 @@ class LastfmApi
      * transient failure and the caller's own containment boundary is never
      * the first line of defence.
      *
+     * The optional `$deadlineAt` (S-lastfm-018 / phlix-lastfm-019) is the
+     * caller's remaining request budget as an absolute monotonic instant.
+     * A budget already spent declines the dispatch HERE — no runner call,
+     * the same zero-status transport shape — so a slow-failing upstream
+     * cannot push a stop event past its wall-clock window by re-entering
+     * the transport one more time. A positive budget rides to the runner,
+     * which clamps its own wait to it.
+     *
      * @param array<string, string> $params
      *
      * @return array{status: int, decoded: array<string,mixed>|null, headers: array<array-key, mixed>}
      */
-    private function dispatch(array $params): array
+    private function dispatch(array $params, ?float $deadlineAt = null): array
     {
+        if ($deadlineAt !== null && $deadlineAt - self::monotonicSeconds() <= 0.0) {
+            $this->logger->debug('Last.fm dispatch declined: request budget already spent', [
+                'method' => $params['method'] ?? null,
+            ]);
+
+            return ['status' => 0, 'decoded' => null, 'headers' => []];
+        }
+
         $this->pace();
 
         $body = http_build_query($params, '', '&', PHP_QUERY_RFC3986);
@@ -496,7 +563,7 @@ class LastfmApi
 
         try {
             /** @var array<array-key, mixed> $raw */
-            $raw = ($this->http)(self::API_ROOT, $body, $headers);
+            $raw = ($this->http)(self::API_ROOT, $body, $headers, $deadlineAt);
         } catch (\Throwable $t) {
             // An injected runner that throws is a transport failure by
             // another name: map it to the status-0 shape (empty body, no
@@ -857,16 +924,32 @@ class LastfmApi
      * verified identity already tracks the endpoint. Under PHP's safe
      * defaults this is no behavior change.
      *
+     * @param float|null $deadlineAt Optional absolute monotonic deadline
+     *        ({@see self::monotonicSeconds()}) — when provided and still
+     *        positive, the http `timeout` is clamped to the remaining budget
+     *        (never above the transfer-timeout constant). S-lastfm-018.
+     *
      * @return array{http: array{method: string, header: string, content: string, timeout: int, ignore_errors: bool, follow_location: int, max_redirects: int}, ssl: array{verify_peer: bool, verify_peer_name: bool, allow_self_signed: bool}}
      */
-    public static function defaultHttpContextOptions(string $headerLines, string $body): array
+    public static function defaultHttpContextOptions(string $headerLines, string $body, ?float $deadlineAt = null): array
     {
+        $timeout = self::HTTP_TRANSFER_TIMEOUT_SECONDS;
+        if ($deadlineAt !== null) {
+            $remaining = $deadlineAt - self::monotonicSeconds();
+            if ($remaining > 0.0) {
+                // Ceil, never floor: a 0.4s remainder must not truncate to a
+                // zero-second context timeout (which the wrapper would read
+                // as "no time at all").
+                $timeout = min($timeout, max(1, (int) ceil($remaining)));
+            }
+        }
+
         return [
             'http' => [
                 'method'          => 'POST',
                 'header'          => $headerLines,
                 'content'         => $body,
-                'timeout'         => 10,
+                'timeout'         => $timeout,
                 // Without this the wrapper treats >= 400 as a failed
                 // READ (false, empty body): the 403 carrying envelope 29
                 // would lose its transient verdict to the classifier.
@@ -910,16 +993,16 @@ class LastfmApi
      * retry verdict needs Retry-After; duplicate header names collapse
      * last-wins, which Retry-After never legitimately hits).
      *
-     * @return callable(string $url, string $body, array<string, string> $headers): array{status: int, body: string, headers: array<string, string>}
+     * @return callable(string $url, string $body, array<string, string> $headers, ?float $deadlineAt): array{status: int, body: string, headers: array<string, string>}
      */
     public static function defaultHttp(): callable
     {
-        return static function (string $url, string $body, array $headers): array {
+        return static function (string $url, string $body, array $headers, ?float $deadlineAt = null): array {
             $headerLines = '';
             foreach ($headers as $name => $value) {
                 $headerLines .= $name . ': ' . $value . "\r\n";
             }
-            $context = stream_context_create(self::defaultHttpContextOptions($headerLines, $body));
+            $context = stream_context_create(self::defaultHttpContextOptions($headerLines, $body, $deadlineAt));
             $response = @file_get_contents($url, false, $context);
             $statusLine = isset($http_response_header[0])
                 ? (string) $http_response_header[0]

@@ -77,20 +77,33 @@ use Psr\Log\NullLogger;
  * {@see self::BREAKER_COOLDOWN_SECONDS}; the gate touches no queue entry
  * and marks no pair, so everything in flight simply waits for the window.
  *
- * Drain budget law (021, tightened by 004): the replay portion of a stop
- * event runs only AFTER the session gate (an unconnected user's stop pays
- * for nobody else's retries) and under TWIN budgets — at most
- * {@see self::MAX_DRAIN_PER_EVENT} dispatch (the count budget is ONE per
- * event, so a single dispatch is the whole replay share) and at most
- * {@see self::MAX_DRAIN_SECONDS} of monotonic time, whichever bound is hit
- * first. Once the window is spent the drain admits nothing further:
- * in-process jobs stay queued with their attempts untouched and durable
- * rows simply remain due for a later event. A slow-failing upstream can
- * therefore never wedge the event worker beyond one in-flight request plus
- * the window; a batch-POST drain (the finding's literal ask) was rejected
- * because per-item `ignored` verdicts break the one-outcome-per-job retry
- * and backoff state machine built in S-03, whose durable queue also removes
- * the pressure that motivated batching.
+ * Drain budget law (021, tightened by 004, made a WALL CLOCK by 018): the
+ * replay portion of a stop event runs only AFTER the session gate (an
+ * unconnected user's stop pays for nobody else's retries) and under TWIN
+ * budgets — at most {@see self::MAX_DRAIN_PER_EVENT} dispatch (the count
+ * budget is ONE per event, so a single dispatch is the whole replay share)
+ * and at most {@see self::MAX_DRAIN_SECONDS} of monotonic time, whichever
+ * bound is hit first. Once the window is spent the drain admits nothing
+ * further: in-process jobs stay queued with their attempts untouched and
+ * durable rows simply remain due for a later event. Since S-lastfm-018 that
+ * window is no longer merely an admission gate: a REPLAY await is clamped to
+ * it (the drain leg's `$deadlineAt` is the tighter of this window and the
+ * event clock, {@see self::dispatchDeadline()}), so a slow upstream can no
+ * longer add a full 10-second timeout to the stop event behind a window that
+ * said two. The event as a whole runs under ONE wall clock
+ * ({@see self::EVENT_WALL_CLOCK_SECONDS}) armed at handler entry: every
+ * INLINE dispatch carries an absolute monotonic deadline
+ * ({@see LastfmApi::scrobble()}'s `$deadlineAt`), the transport clamps its own
+ * wait to the remainder, and {@see LastfmApi::dispatch()} declines a leg that
+ * finds its clock spent — so the event can no longer pay for "the window plus
+ * however long each admitted request felt like taking". Where the async
+ * transport is live the in-process replay is additionally handed to the
+ * dispatch seam, so it is awaited in a coroutine rather than on the request
+ * path at all. A slow-failing upstream can therefore never wedge the event
+ * worker beyond that stated clock; a batch-POST drain (the finding's literal ask) was
+ * rejected because per-item `ignored` verdicts break the one-outcome-per-job
+ * retry and backoff state machine built in S-03, whose durable queue also
+ * removes the pressure that motivated batching.
  *
  * Request-path economy law (004/022/033): the stop handler pays the
  * cheapest verdict FIRST — the pair dedupe rides on the in-process marker
@@ -221,9 +234,10 @@ class LastfmScrobbler
      * drain now runs after the session gate and serves at most a single
      * queued submission per event, so no stop request ever pays for a
      * batch of other users' retries. Paired with the
-     * {@see self::MAX_DRAIN_SECONDS} time budget (021): the window still
-     * bounds that one admission's tail (an in-flight replay that started
-     * inside it completes; later events re-enter under a fresh window).
+     * {@see self::MAX_DRAIN_SECONDS} time budget (021): since S-lastfm-018
+     * that window clamps the admitted replay's own await, so one slow
+     * upstream can no longer hold the stop callback past the window; later
+     * events re-enter under a fresh one.
      */
     private const MAX_DRAIN_PER_EVENT = 1;
 
@@ -236,12 +250,56 @@ class LastfmScrobbler
      * admits; this caps how long even a single admitted replay chain may
      * take: during a slow-timeout brownout sequential requests (the host
      * HTTP timeout is 10 s each) would otherwise wedge the resident worker
-     * per stop event. The deadline gates dispatch ADMISSION only — an
-     * in-flight submission is never abandoned and its verdict still lands —
-     * so the absolute worst case per event is one in-flight request plus
-     * this window.
+     * per stop event. Since S-lastfm-018 this window is enforced ACROSS THE
+     * REPLAY AWAIT as well as at admission — a drain dispatch carries it as
+     * its `$deadlineAt` and the transport clamps its timeout to the remainder
+     * — while the event's own submission is bounded by the wider
+     * {@see self::EVENT_WALL_CLOCK_SECONDS} that takes this constant as its
+     * base. Clamping the live scrobble to 2 s was rejected: that is the one
+     * request whose truncation costs a listen the user just earned, and a
+     * 2 s await against a 13 s request budget ({@see
+     * LastfmApi::MAX_REQUEST_BUDGET_SECONDS}) would spend an attempt on every
+     * slow-but-answering upstream until the listen was lost to
+     * {@see self::MAX_SCROBBLE_ATTEMPTS}. A replay cut by this window is a
+     * different trade: it re-queues with backoff and answers on a later event.
      */
     public const MAX_DRAIN_SECONDS = 2.0;
+
+    /**
+     * Slack the event wall clock adds on top of its request allowances
+     * (S-lastfm-018): scheduler jitter around a rendezvous pop plus the
+     * one-second granularity the stream clamp rounds up to.
+     */
+    public const EVENT_WALL_CLOCK_MARGIN_SECONDS = 2.0;
+
+    /**
+     * The GLOBAL WALL CLOCK of one playback event, in seconds
+     * (S-lastfm-018, phlix-lastfm-019).
+     *
+     * Before 018 the stop event's bound was a COUNT: {@see self::MAX_DRAIN_SECONDS}
+     * decided which replays were ADMITTED and said nothing about how long an
+     * admitted await could take, so the narrative "the drain deadline stops
+     * further dispatch" bounded dispatch count while the actual blocking time
+     * was one full request per leg (the finding's ~2×10 s per stop). 018
+     * makes the bound a wall clock: every INLINE dispatch of the handler
+     * carries an absolute `$deadlineAt`, the transport clamps its own wait to
+     * the remainder, and a leg that finds its clock spent is declined rather
+     * than entered.
+     *
+     * The clock is composed, not asserted: the drain window plus ONE honest
+     * request allowance plus {@see self::EVENT_WALL_CLOCK_MARGIN_SECONDS}.
+     * Those are the legs a single event can actually run — a stop event holds
+     * one replay (clamped tightly to {@see self::MAX_DRAIN_SECONDS}, see above)
+     * and its own submission, and a start event holds only its now-playing
+     * post. A bound smaller than one full request would truncate the live
+     * scrobble and lose the listen; a bound of two full requests (as an earlier
+     * draft of this step had it) would be 30 s against a pre-fix worst case of
+     * ~26 s and tighten nothing. This composition cuts the replay's share from
+     * 13 s to 2 s and caps the event at 17 s.
+     */
+    public const EVENT_WALL_CLOCK_SECONDS = self::MAX_DRAIN_SECONDS
+        + LastfmApi::MAX_REQUEST_BUDGET_SECONDS
+        + self::EVENT_WALL_CLOCK_MARGIN_SECONDS;
 
     /**
      * Floor applied to EVERY re-queue — including the first one (020) —
@@ -365,6 +423,27 @@ class LastfmScrobbler
     private float $drainDeadlineAt = 0.0;
 
     /**
+     * Global wall-clock budget for the CURRENT playback event (S-lastfm-018,
+     * phlix-lastfm-019): the monotonic instant
+     * ({@see LastfmApi::monotonicSeconds()}) by which every INLINE await of
+     * the handler — the drain replay AND the live submission AND the
+     * now-playing status — must have its answer, armed once at handler entry
+     * as `now + EVENT_WALL_CLOCK_SECONDS`. The 021 deadline above bounded only
+     * which dispatches were ADMITTED; this one rides every dispatch as its
+     * `$deadlineAt`, so the transport clamps each await to the remainder and
+     * {@see LastfmApi::dispatch()} declines anything attempted after the
+     * clock is gone. The event's blocking time is therefore capped by a
+     * composed, stated wall clock — not by "the admission window plus whatever
+     * each in-flight request wanted to take", and not by a clamp so small it
+     * truncates honest work either. The 0.0 value is the unarmed
+     * sentinel (a fresh worker before its first event): an unarmed budget
+     * places no deadline and skips nothing. Pure-seam tests fake the clock by
+     * re-stamping this property from inside the scripted API callback — the
+     * pacing-test law, never wall time.
+     */
+    private float $eventBudgetUntil = 0.0;
+
+    /**
      * Users whose session read returned null inside the negative-cache
      * window (022): `user_id` => monotonic instant
      * ({@see LastfmApi::monotonicSeconds()}) until which the absence is
@@ -446,7 +525,10 @@ class LastfmScrobbler
      * Contract — `callable(array $submission, callable(?\Throwable,
      * ?LastfmOutcome): void $complete): bool`. The submission array is
      * `array{method: 'scrobble'|'now-playing', session_key: string,
-     * track: string, artist: string, album: ?string, timestamp: ?int}`.
+     * track: string, artist: string, album: ?string, timestamp: ?int,
+     * deadline_at?: ?float}` — `deadline_at` (S-lastfm-018) is the event's
+     * absolute monotonic wall-clock budget the transport must clamp its
+     * await to; absent/null means no clamp.
      * TRUE means the seam took ownership: `$complete` will fire exactly
      * once — with the transport error and a null outcome when the request
      * itself failed, with (null, outcome) when Last.fm answered (the
@@ -459,7 +541,7 @@ class LastfmScrobbler
      * the inline submission. Null seam (host without async transport,
      * tests) keeps every dispatch inline — the pre-04b behavior.
      *
-     * @var (callable(array{method: string, session_key: string, track: string, artist: string, album: ?string, timestamp: ?int}, callable(?\Throwable, ?LastfmOutcome): void): bool)|null
+     * @var (callable(array{method: string, session_key: string, track: string, artist: string, album: ?string, timestamp: ?int, deadline_at?: ?float}, callable(?\Throwable, ?LastfmOutcome): void): bool)|null
      */
     private $deferredDispatch;
 
@@ -488,7 +570,7 @@ class LastfmScrobbler
      *        {@see self::$ensureSchema}). Null = schema managed elsewhere.
      * @param LastfmPlaybackStateStore|null $state  Durable start/claim
      *        store; null = process-local mode (tests, minimal hosts).
-     * @param (callable(array{method: string, session_key: string, track: string, artist: string, album: ?string, timestamp: ?int}, callable(?\Throwable, ?LastfmOutcome): void): bool)|null $deferredDispatch
+     * @param (callable(array{method: string, session_key: string, track: string, artist: string, album: ?string, timestamp: ?int, deadline_at?: ?float}, callable(?\Throwable, ?LastfmOutcome): void): bool)|null $deferredDispatch
      *        Fire-and-forget dispatch seam (004); null keeps every
      *        submission inline on the request path.
      * @param AsyncGeneration|null $asyncGeneration S-lastfm-017 generation
@@ -673,6 +755,13 @@ class LastfmScrobbler
 
     private function handlePlaybackStarted(PlaybackStarted $event): void
     {
+        // S-lastfm-018 (phlix-lastfm-019): every playback handler runs under
+        // ONE wall-clock budget, armed before anything can await, so the
+        // now-playing leg below can be declined once it is spent rather than
+        // parking the event-loop callback on a fresh 13-second request. The
+        // window is the composed clock, so an honest status post still fits it.
+        $this->eventBudgetUntil = LastfmApi::monotonicSeconds() + self::EVENT_WALL_CLOCK_SECONDS;
+
         // Recorded BEFORE any gate: the offset matters at stop time even for
         // a user who connects Last.fm (or resolves metadata) only later.
         $this->recordStartOffset($event);
@@ -727,6 +816,20 @@ class LastfmScrobbler
         // nothing and keeps the law one-line: the newest start always owns
         // the status.
         $this->asyncGeneration?->bump(AsyncGeneration::NOW_PLAYING);
+        // S-lastfm-018 (phlix-lastfm-019): the bump above already convicted
+        // any older enqueued status, so an event whose wall-clock budget is
+        // spent can skip its OWN post without leaving a stale one to land
+        // later. "Now playing" is ephemeral and never retried by law, so the
+        // skip costs one profile line and buys the handler its bound back.
+        if (self::eventBudgetSpent($this->eventBudgetUntil, LastfmApi::monotonicSeconds())) {
+            $this->logger->debug('Last.fm now-playing skipped: event budget spent', [
+                'user_id'        => $event->userId,
+                'budget_seconds' => self::EVENT_WALL_CLOCK_SECONDS,
+            ]);
+
+            return;
+        }
+        $nowPlayingDeadlineAt = $this->dispatchDeadline();
         // Fire-and-forget leg (004): when a seam is wired it takes the
         // submission and completes off-path; otherwise the inline call
         // below runs exactly as it always did.
@@ -737,6 +840,7 @@ class LastfmScrobbler
             'artist'      => $artist,
             'album'       => $album,
             'timestamp'   => null,
+            'deadline_at' => $nowPlayingDeadlineAt,
         ], function (?\Throwable $t, ?LastfmOutcome $outcome) use ($event, $session): void {
             if ($t instanceof AsyncTaskDropped) {
                 // Dropped by its generation token before the request was
@@ -773,6 +877,7 @@ class LastfmScrobbler
             $title,
             $artist,
             $album,
+            $nowPlayingDeadlineAt,
         );
         $this->applyNowPlayingVerdict($outcome, (string) $event->userId, (string) $session['session_key']);
     }
@@ -815,7 +920,7 @@ class LastfmScrobbler
      * no breaker credit, no claim release — the inline path performs the
      * very same submission the deferred one would have.
      *
-     * @param array{method: string, session_key: string, track: string, artist: string, album: ?string, timestamp: ?int} $submission
+     * @param array{method: string, session_key: string, track: string, artist: string, album: ?string, timestamp: ?int, deadline_at?: ?float} $submission
      * @param callable(?\Throwable, ?LastfmOutcome): void $complete
      */
     private function attemptDeferred(array $submission, callable $complete): bool
@@ -919,6 +1024,16 @@ class LastfmScrobbler
 
     private function handlePlaybackStopped(PlaybackStopped $event): void
     {
+        // S-lastfm-018 (phlix-lastfm-019): arm ONE wall-clock budget for the
+        // whole event before anything dispatches. Both the drain replay and
+        // the live submission carry it into their API call as `$deadlineAt`,
+        // so the transport clamps each await to the remainder and a dispatch
+        // after the clock is spent is declined outright — the handler's
+        // blocking time is capped by EVENT_WALL_CLOCK_SECONDS, a composed
+        // wall clock, instead of "the 2 s admission window plus whatever each
+        // in-flight request wanted to take".
+        $this->eventBudgetUntil = LastfmApi::monotonicSeconds() + self::EVENT_WALL_CLOCK_SECONDS;
+
         // Circuit breaker (020): while open, a stop event dispatches
         // NOTHING — no drain replays, no live attempt. The gate runs
         // before any queue or claim touch, so queued work survives the
@@ -1132,6 +1247,30 @@ class LastfmScrobbler
             }
         }
 
+        // S-lastfm-018 (phlix-lastfm-019): the event's wall-clock budget is
+        // shared by the drain leg above and this live submission. A drain
+        // that consumed it declines the live scrobble rather than starting a
+        // second full-budget request on the same callback: nothing marked the
+        // pair, so a later stop re-admits it under a fresh window. The durable
+        // claim this event already won is handed back first — an unanswered
+        // `submitting` row is exactly the loss r1-minor-2 exists to prevent.
+        if (self::eventBudgetSpent($this->eventBudgetUntil, LastfmApi::monotonicSeconds())) {
+            if ($store !== null) {
+                try {
+                    $store->releaseClaim($event->sessionId, $event->mediaItemId);
+                } catch (\Throwable) {
+                }
+            }
+            $this->logger->debug('Last.fm scrobble skipped: event budget spent — the pair re-admits on a later stop', [
+                'user_id'        => $event->userId,
+                'media_item_id'  => $event->mediaItemId,
+                'budget_seconds' => self::EVENT_WALL_CLOCK_SECONDS,
+            ]);
+
+            return;
+        }
+
+        $liveDeadlineAt = $this->dispatchDeadline();
         // Fire-and-forget leg (004): a seam that takes ownership returns
         // here and completes through the EXACT verdict table below, off
         // the request path. Process-local mode arms an in-flight marker
@@ -1152,6 +1291,7 @@ class LastfmScrobbler
             'artist'      => $artist,
             'album'       => $album,
             'timestamp'   => $startedAt,
+            'deadline_at' => $liveDeadlineAt,
         ], function (?\Throwable $t, ?LastfmOutcome $outcome) use (
             $store,
             $pairKey,
@@ -1181,6 +1321,7 @@ class LastfmScrobbler
                 $artist,
                 $album,
                 $startedAt,
+                $liveDeadlineAt,
             );
         } catch (\Throwable $t) {
             // A throw out of the transport is the loudest possible transient
@@ -1533,6 +1674,45 @@ class LastfmScrobbler
     }
 
     /**
+     * The absolute monotonic deadline the CURRENT event's dispatches must
+     * honour (S-lastfm-018), or null when no budget is armed. Pass
+     * `$drainLeg = true` from a replay: the drain takes the TIGHTER of the
+     * event clock and the {@see self::MAX_DRAIN_SECONDS} window its own entry
+     * armed, which is what makes that window a wall clock over the await and
+     * not just over admission. A live leg takes the event clock, so the
+     * submission this user just earned still has a full request to finish in.
+     * Both compose from the same constants, and the per-drain 021 deadline is
+     * re-stamped only when a drain runs — reading it on a start event that
+     * never drained would be stale, which is why the event clock is armed at
+     * handler entry instead.
+     */
+    private function dispatchDeadline(bool $drainLeg = false): ?float
+    {
+        $event = $this->eventBudgetUntil > 0.0 ? $this->eventBudgetUntil : null;
+        if (!$drainLeg) {
+            return $event;
+        }
+
+        return $this->drainDeadlineAt > 0.0
+            ? ($event === null ? $this->drainDeadlineAt : min($event, $this->drainDeadlineAt))
+            : $event;
+    }
+
+    /**
+     * Pure budget-spent seam (S-lastfm-018), pacing-test twin of
+     * {@see self::drainDeadlineReached()}: the event's wall-clock budget is
+     * spent once the monotonic now REACHES the armed instant; the 0.0 unarmed
+     * sentinel never reads as spent. The legs keying their skip on this are
+     * the live scrobble (the pair re-admits on a later stop) and the
+     * now-playing status — an ephemeral post is never worth a request the
+     * event can no longer pay for.
+     */
+    private static function eventBudgetSpent(float $budgetUntil, float $now): bool
+    {
+        return $budgetUntil > 0.0 && $now >= $budgetUntil;
+    }
+
+    /**
      * Feed one typed scrobble verdict into the breaker (020): a transient
      * failure extends the streak, anything the API ANSWERED with (accepted
      * or terminal, including a dead session) proves the endpoint is alive
@@ -1619,60 +1799,132 @@ class LastfmScrobbler
                 continue;
             }
             $budget--;
+            // S-lastfm-018 (phlix-lastfm-019): the admitted replay carries the
+            // stop event's remaining wall-clock budget as an absolute
+            // deadline, and where the async transport is live it is handed to
+            // the dispatch seam — the drain no longer awaits a full request
+            // inline on the event-loop callback. A seam that is absent or
+            // declines runs the inline replay, whose transport clamps its own
+            // wait to the same deadline. `true` asks for the TIGHT clamp: the
+            // replay's await is bounded by MAX_DRAIN_SECONDS itself, which is
+            // what turns that window from an admission gate into a wall clock.
+            $deadlineAt = $this->dispatchDeadline(true);
+            if ($this->attemptDeferred([
+                'method'      => 'scrobble',
+                'session_key' => (string) $job['session_key'],
+                'track'       => $job['track'],
+                'artist'      => $job['artist'],
+                'album'       => $job['album'],
+                'timestamp'   => $job['timestamp'],
+                'deadline_at' => $deadlineAt,
+            ], function (?\Throwable $t, ?LastfmOutcome $outcome) use ($job, &$purgedDuringDrain): void {
+                $this->settleDrainedScrobble($job, $outcome, $t, $purgedDuringDrain);
+            })) {
+                continue;
+            }
             $outcome = $this->api->scrobble(
                 $job['session_key'],
                 $job['track'],
                 $job['artist'],
                 $job['album'],
                 $job['timestamp'],
+                $deadlineAt,
             );
-            $this->recordScrobbleOutcome($outcome);
-            if ($outcome->success) {
-                // The queue entry earned its verdict: mark completed (the
-                // pair-key was carried by the live stop that queued it) and
-                // release the marker.
-                if (isset($job['pair_key'])) {
-                    $this->markPairScrobbled($job['pair_key']);
-                    unset($this->queuedPairs[$job['pair_key']]);
-                }
-                continue;
-            }
-            $this->logger->warning('Last.fm queued scrobble attempt failed', $outcome->logContext() + [
-                'user_id'  => $job['user_id'],
-                'attempts' => $job['attempts'],
+            $this->settleDrainedScrobble($job, $outcome, null, $purgedDuringDrain);
+        }
+    }
+
+    /**
+     * Settle one drained (queued) scrobble's verdict — the in-process drain's
+     * verdict table, shared by the inline replay and, since S-lastfm-018,
+     * its deferred completion.
+     *
+     * Three arms, in the order the seam's contract states them:
+     *  - a {@see AsyncTaskDropped} means the generation token cancelled the
+     *    submission BEFORE it fired: nothing reached Last.fm, so the listen
+     *    is not lost and not a failure — the job rides back to the queue with
+     *    its attempts and marker untouched and the breaker is NOT credited
+     *    (the declined-spawn law {@see LastfmPlugin::buildDeferredDispatch()}
+     *    documents);
+     *  - a null outcome without a drop is the transport arm: no typed verdict
+     *    exists, so it settles as the loudest transient — a synthesized
+     *    transient failure that spends one attempt and re-queues under the
+     *    default backoff, exactly what the status-0 shape produced inline;
+     *  - a typed outcome runs the table as written before this extraction.
+     *
+     * @param array{user_id:string,media_item_id:string,session_key:string,track:string,artist:string,album:?string,timestamp:int,attempts:int,not_before:float,pair_key?:string} $job
+     * @param array<string, true> $purgedDuringDrain
+     */
+    private function settleDrainedScrobble(array $job, ?LastfmOutcome $outcome, ?\Throwable $t, array &$purgedDuringDrain): void
+    {
+        if ($t instanceof AsyncTaskDropped) {
+            $this->enqueueScrobble($job);
+            $this->logger->debug('Last.fm queued scrobble dropped by generation before dispatch — requeued untouched', [
+                'user_id'       => $job['user_id'],
+                'media_item_id' => $job['media_item_id'],
+                'reason'        => LogSafety::boundedMessage($t),
             ]);
-            if ($outcome->isInvalidSignature()) {
-                $this->warnInvalidSignatureConfig($outcome, 'drain', (string) $job['user_id']);
+
+            return;
+        }
+        if ($outcome === null) {
+            $outcome = LastfmOutcome::failure(
+                null,
+                $t !== null ? LogSafety::boundedMessage($t) : 'no outcome reported',
+                true,
+                null,
+            );
+        }
+
+        $this->recordScrobbleOutcome($outcome);
+        if ($outcome->success) {
+            // The queue entry earned its verdict: mark completed (the
+            // pair-key was carried by the live stop that queued it) and
+            // release the marker.
+            if (isset($job['pair_key'])) {
+                $this->markPairScrobbled($job['pair_key']);
+                unset($this->queuedPairs[$job['pair_key']]);
             }
-            if ($outcome->isInvalidSession()) {
-                if ($this->purgeSessionIfInvalid($outcome, $job['user_id'], $job['session_key'])) {
-                    $purgedDuringDrain[$job['user_id']] = true;
-                }
-                if (isset($job['pair_key'])) {
-                    unset($this->queuedPairs[$job['pair_key']]);
-                }
-                continue;
+
+            return;
+        }
+        $this->logger->warning('Last.fm queued scrobble attempt failed', $outcome->logContext() + [
+            'user_id'  => $job['user_id'],
+            'attempts' => $job['attempts'],
+        ]);
+        if ($outcome->isInvalidSignature()) {
+            $this->warnInvalidSignatureConfig($outcome, 'drain', (string) $job['user_id']);
+        }
+        if ($outcome->isInvalidSession()) {
+            if ($this->purgeSessionIfInvalid($outcome, $job['user_id'], $job['session_key'])) {
+                $purgedDuringDrain[$job['user_id']] = true;
             }
-            if ($outcome->transient && $job['attempts'] < self::MAX_SCROBBLE_ATTEMPTS) {
-                $job['attempts']++;
-                $job['not_before'] = LastfmApi::monotonicSeconds()
-                    + self::retryBackoffSeconds($outcome->retryAfterSeconds);
-                $this->enqueueScrobble($job);
-                continue;
-            }
-            // Dropped: the scrobble is LOST, so it must NOT stay suppressed
-            // — clear the marker and let a future stop re-admit honestly
-            // (018: suppression outliving the queue entry was the bug).
             if (isset($job['pair_key'])) {
                 unset($this->queuedPairs[$job['pair_key']]);
             }
-            $this->logger->warning('Last.fm queued scrobble dropped after exhausting retries', [
-                'user_id'       => $job['user_id'],
-                'attempts'      => $job['attempts'],
-                'media_item_id' => $job['media_item_id'],
-                'max_attempts'  => self::MAX_SCROBBLE_ATTEMPTS,
-            ]);
+
+            return;
         }
+        if ($outcome->transient && $job['attempts'] < self::MAX_SCROBBLE_ATTEMPTS) {
+            $job['attempts']++;
+            $job['not_before'] = LastfmApi::monotonicSeconds()
+                + self::retryBackoffSeconds($outcome->retryAfterSeconds);
+            $this->enqueueScrobble($job);
+
+            return;
+        }
+        // Dropped: the scrobble is LOST, so it must NOT stay suppressed
+        // — clear the marker and let a future stop re-admit honestly
+        // (018: suppression outliving the queue entry was the bug).
+        if (isset($job['pair_key'])) {
+            unset($this->queuedPairs[$job['pair_key']]);
+        }
+        $this->logger->warning('Last.fm queued scrobble dropped after exhausting retries', [
+            'user_id'       => $job['user_id'],
+            'attempts'      => $job['attempts'],
+            'media_item_id' => $job['media_item_id'],
+            'max_attempts'  => self::MAX_SCROBBLE_ATTEMPTS,
+        ]);
     }
 
     /**
@@ -1746,6 +1998,41 @@ class LastfmScrobbler
                 // failure hands the row back costed. A hand-back that itself
                 // throws escapes to the outer containment, which is the
                 // right verdict: the store is down, stop draining.
+                // S-lastfm-018 (phlix-lastfm-019): the admitted replay carries
+                // the stop event's remaining wall-clock budget as an absolute
+                // deadline, and where the async transport is live it rides the
+                // dispatch seam — the await parks in a coroutine instead of on
+                // this event-loop callback. The answer block is the SAME
+                // `answerDurableClaim()` either way; only its timing moves, and
+                // the row's `submitting` state already carries an off-path
+                // verdict across workers (the live-submission law of
+                // handlePlaybackStopped), so deferring costs no durability.
+                $deadlineAt = $this->dispatchDeadline(true);
+                if ($this->attemptDeferred([
+                    'method'      => 'scrobble',
+                    'session_key' => (string) $job['session_key'],
+                    'track'       => $job['track'],
+                    'artist'      => $job['artist'],
+                    'album'       => $job['album'],
+                    'timestamp'   => $job['timestamp'],
+                    'deadline_at' => $deadlineAt,
+                ], function (?\Throwable $t, ?LastfmOutcome $outcome) use ($store, $job): void {
+                    // Off-path: the inline guard below cannot wrap a callback
+                    // that fires after this loop returned, so the deferred leg
+                    // carries its own — an unanswered claim is handed back
+                    // exactly as the inline throw does, and a hand-back that
+                    // itself fails ages out under the store TTL.
+                    try {
+                        $this->answerDurableClaim($store, $job, $outcome, $t, []);
+                    } catch (\Throwable $answerFailure) {
+                        try {
+                            $this->handBackUnansweredClaim($store, $job, $answerFailure);
+                        } catch (\Throwable) {
+                        }
+                    }
+                })) {
+                    continue;
+                }
                 try {
                     $outcome = $this->api->scrobble(
                         $job['session_key'],
@@ -1753,51 +2040,11 @@ class LastfmScrobbler
                         $job['artist'],
                         $job['album'],
                         $job['timestamp'],
+                        $deadlineAt,
                     );
-                    $this->recordScrobbleOutcome($outcome);
-                    if ($outcome->success) {
-                        $store->markDone($job['session_id'], $job['media_item_id']);
-                        continue;
+                    if ($this->answerDurableClaim($store, $job, $outcome, null, $purgedDuringDrain)) {
+                        $purgedDuringDrain[$job['user_id']] = true;
                     }
-                    $this->logger->warning('Last.fm queued scrobble attempt failed', $outcome->logContext() + [
-                        'user_id'  => $job['user_id'],
-                        'attempts' => $job['attempts'],
-                    ]);
-                    if ($outcome->isInvalidSignature()) {
-                        $this->warnInvalidSignatureConfig($outcome, 'drain', (string) $job['user_id']);
-                    }
-                    if ($outcome->isInvalidSession()) {
-                        if ($this->purgeSessionIfInvalid($outcome, $job['user_id'], $job['session_key'])) {
-                            $purgedDuringDrain[$job['user_id']] = true;
-                        }
-                        try {
-                            $store->releaseClaim($job['session_id'], $job['media_item_id']);
-                        } catch (\Throwable) {
-                        }
-                        continue;
-                    }
-                    if ($outcome->transient && $job['attempts'] < self::MAX_SCROBBLE_ATTEMPTS) {
-                        // The delay, not an epoch — see the DB-clock law on
-                        // LastfmPlaybackStateStore::markQueued()
-                        // (phlix-lastfm-014).
-                        $store->markQueued(
-                            $job['session_id'],
-                            $job['media_item_id'],
-                            $job['attempts'] + 1,
-                            (int) ceil(self::retryBackoffSeconds($outcome->retryAfterSeconds)),
-                        );
-                        continue;
-                    }
-                    // Terminal / exhausted: mark so the pair stops re-dispatching
-                    // (019 law); the WARNING carries NO track/artist (privacy
-                    // pins mirrored from the in-process drain).
-                    $store->markTerminal($job['session_id'], $job['media_item_id']);
-                    $this->logger->warning('Last.fm queued scrobble dropped after exhausting retries', [
-                        'user_id'       => $job['user_id'],
-                        'attempts'      => $job['attempts'],
-                        'media_item_id' => $job['media_item_id'],
-                        'max_attempts'  => self::MAX_SCROBBLE_ATTEMPTS,
-                    ]);
                 } catch (\Throwable $t) {
                     $this->handBackUnansweredClaim($store, $job, $t);
                 }
@@ -1809,6 +2056,103 @@ class LastfmScrobbler
                 'error'     => LogSafety::boundedMessage($t),
             ]);
         }
+    }
+
+    /**
+     * Answer ONE claimed durable row with the verdict its dispatch produced
+     * — the drain's verdict table, shared by the inline replay and, since
+     * S-lastfm-018, its deferred completion.
+     *
+     * The arms mirror {@see self::settleDrainedScrobble()}: a
+     * {@see AsyncTaskDropped} means nothing reached Last.fm, so the row is
+     * released back to `queued` untouched with no breaker credit; a null
+     * outcome without a drop is the transport arm and settles as the loudest
+     * transient; a typed outcome runs the table as written before this
+     * extraction. Store writes are NOT contained here — an unanswered claim
+     * is the caller's guarded leg to hand back (r1 minor 2).
+     *
+     * @param array{session_id:string,media_item_id:string,user_id:string,session_key:string,track:string,artist:string,album:?string,timestamp:int,attempts:int} $job
+     * @param array<string, true> $purgedDuringDrain
+     *
+     * @return bool TRUE when this answer purged the user's session — the
+     *              caller records it in the mid-batch doomed-dispatch map.
+     */
+    private function answerDurableClaim(
+        LastfmPlaybackStateStore $store,
+        array $job,
+        ?LastfmOutcome $outcome,
+        ?\Throwable $t,
+        array $purgedDuringDrain,
+    ): bool {
+        if ($t instanceof AsyncTaskDropped) {
+            try {
+                $store->releaseClaim($job['session_id'], $job['media_item_id']);
+            } catch (\Throwable) {
+            }
+            $this->logger->debug('Last.fm durable claim dropped by generation before dispatch — row handed back', [
+                'user_id'       => $job['user_id'],
+                'media_item_id' => $job['media_item_id'],
+                'reason'        => LogSafety::boundedMessage($t),
+            ]);
+
+            return false;
+        }
+        if ($outcome === null) {
+            $outcome = LastfmOutcome::failure(
+                null,
+                $t !== null ? LogSafety::boundedMessage($t) : 'no outcome reported',
+                true,
+                null,
+            );
+        }
+
+        $this->recordScrobbleOutcome($outcome);
+        if ($outcome->success) {
+            $store->markDone($job['session_id'], $job['media_item_id']);
+
+            return false;
+        }
+        $this->logger->warning('Last.fm queued scrobble attempt failed', $outcome->logContext() + [
+            'user_id'  => $job['user_id'],
+            'attempts' => $job['attempts'],
+        ]);
+        if ($outcome->isInvalidSignature()) {
+            $this->warnInvalidSignatureConfig($outcome, 'drain', (string) $job['user_id']);
+        }
+        if ($outcome->isInvalidSession()) {
+            $purged = $this->purgeSessionIfInvalid($outcome, $job['user_id'], $job['session_key']);
+            try {
+                $store->releaseClaim($job['session_id'], $job['media_item_id']);
+            } catch (\Throwable) {
+            }
+
+            return $purged;
+        }
+        if ($outcome->transient && $job['attempts'] < self::MAX_SCROBBLE_ATTEMPTS) {
+            // The delay, not an epoch — see the DB-clock law on
+            // LastfmPlaybackStateStore::markQueued()
+            // (phlix-lastfm-014).
+            $store->markQueued(
+                $job['session_id'],
+                $job['media_item_id'],
+                $job['attempts'] + 1,
+                (int) ceil(self::retryBackoffSeconds($outcome->retryAfterSeconds)),
+            );
+
+            return false;
+        }
+        // Terminal / exhausted: mark so the pair stops re-dispatching
+        // (019 law); the WARNING carries NO track/artist (privacy
+        // pins mirrored from the in-process drain).
+        $store->markTerminal($job['session_id'], $job['media_item_id']);
+        $this->logger->warning('Last.fm queued scrobble dropped after exhausting retries', [
+            'user_id'       => $job['user_id'],
+            'attempts'      => $job['attempts'],
+            'media_item_id' => $job['media_item_id'],
+            'max_attempts'  => self::MAX_SCROBBLE_ATTEMPTS,
+        ]);
+
+        return false;
     }
 
     /**

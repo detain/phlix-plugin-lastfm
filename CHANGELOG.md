@@ -313,6 +313,29 @@ from git tags; the `1.2.0` tag landed on 2026-11-02.
 - Docs: prose and style sweep (phlix-lastfm-042) — README web-auth naming unified (the host's routes keep their literal `oauth` paths), the run-on `enabled` settings cell split into short sentences, the circular step-4 wording fixed, the third Overview bullet given its missing bold lead, and `50 %` normalized to `50%` house-wide; `LogSafety`'s class docblock widened to cover all three guards and `scrubbed()` now fails fast with a response-string worded message (both guard messages pinned by tests); the sessions-table migration docblock gained its `@package` line; `LastfmApi` docblocks dropped the `{@see …()}'s` possessives. No behavior change.
 
 ### Fixed
+- Request budget: the wait ceiling and the drain window are now real bounds
+  (S-lastfm-018, phlix-lastfm-019). Three drifts close together.
+  `LastfmPlugin::HTTP_MAX_WAIT_SECONDS` was a hand-written `12.0` while the
+  async client dialed `timeout: 10` plus `connect_timeout: 3` — a rendezvous
+  could give up before the request it was waiting on was even allowed to
+  fail — so the ceiling is composed from the shared
+  `LastfmApi::HTTP_CONNECT_TIMEOUT_SECONDS`/`HTTP_TRANSFER_TIMEOUT_SECONDS`
+  (`MAX_REQUEST_BUDGET_SECONDS = 13`, ceiling 15). `MAX_DRAIN_SECONDS` was a
+  gate on dispatch ADMISSION that said nothing about how long an admitted
+  await could take, so a slow upstream still held `playback.stop` for a full
+  timeout per leg: every typed API call (`getSession`, `updateNowPlaying`,
+  `scrobble`) now takes an absolute monotonic `$deadlineAt`, the blocking
+  stream runner clamps its own `timeout` to the remaining budget, a dispatch
+  that finds the budget spent is declined without touching the transport, and
+  the drain replay's await is clamped to the window itself. The live
+  submission runs under the wider `EVENT_WALL_CLOCK_SECONDS` (the window plus
+  one full request allowance plus margin) because a clamp small enough to cut
+  a scrobble mid-flight would spend an attempt on every slow-but-answering
+  upstream until the listen was lost to `MAX_SCROBBLE_ATTEMPTS`. Where the
+  async transport is live, drain replays are handed to the coroutine dispatch
+  seam instead of awaited inline on the event-loop callback, and a now-playing
+  post whose event budget is already spent is skipped with a debug line
+  instead of starting a fresh request.
 - Retry-job logs: the exhausted-retries warning logs `media_item_id` instead of free-text track/artist, and queued jobs now carry `media_item_id`.
 - Response-sourced envelope message and ignore reason are now control-stripped and capped at 256 bytes.
 - Throwing HTTP runner: an injected runner that throws now degrades at LastfmApi::dispatch() to the status-0 transport shape (transient, queued for retry) with one bounded warning, instead of escaping to the playback-hook containment and losing the scrobble.

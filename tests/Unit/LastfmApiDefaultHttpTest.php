@@ -114,4 +114,37 @@ final class LastfmApiDefaultHttpTest extends TestCase
 
         $this->assertSame($asyncSsl, LastfmApi::defaultHttpContextOptions('', '')['ssl']);
     }
+
+    /**
+     * S-lastfm-018 (phlix-lastfm-019): the blocking fallback is the arm that
+     * actually blocks a worker, so it MUST take the drain's wall clock. The
+     * runner closure declares the optional monotonic deadline as its fourth
+     * parameter, and the timeout it dials with is the smaller of the transfer
+     * constant and the remaining budget — pinned here through the seam the
+     * closure composes its context from, so an edit that drops the parameter
+     * (silently un-bounding the degraded path) reddens this instead of the
+     * suite simply stopping to cover it.
+     */
+    public function testDefaultHttpRunnerDeclaresTheDeadlineParameter(): void
+    {
+        $runner = LastfmApi::defaultHttp();
+        $params = (new \ReflectionFunction($runner))->getParameters();
+
+        $this::assertCount(4, $params, 'the stream runner carries the wall-clock deadline');
+        $this->assertSame('deadlineAt', $params[3]->getName());
+        $this->assertTrue($params[3]->isOptional(), 'an unbounded call stays legal (CLI, host mirrors)');
+        $this->assertNull($params[3]->getDefaultValue());
+
+        // The dial the closure composes from honours the same clamp.
+        $this->assertSame(
+            LastfmApi::HTTP_TRANSFER_TIMEOUT_SECONDS,
+            LastfmApi::defaultHttpContextOptions('', '')['http']['timeout'],
+            'the unbounded timeout is the shared constant, not a stray literal',
+        );
+        $this->assertLessThan(
+            LastfmApi::HTTP_TRANSFER_TIMEOUT_SECONDS,
+            LastfmApi::defaultHttpContextOptions('', '', LastfmApi::monotonicSeconds() + 1.0)['http']['timeout'],
+            'a one-second budget dials with a one-second timeout',
+        );
+    }
 }

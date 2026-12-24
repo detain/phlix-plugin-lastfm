@@ -18,6 +18,7 @@ use Phlix\Plugins\Scrobbler\Lastfm\AsyncGeneration;
 use Phlix\Plugins\Scrobbler\Lastfm\AsyncTaskDropped;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmApi;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmConfig;
+use Phlix\Plugins\Scrobbler\Lastfm\LastfmOutcome;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmPlugin;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmScrobbler;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmSessionRepository;
@@ -1407,6 +1408,183 @@ final class LastfmPluginTest extends TestCase
         LastfmPlugin::closeAsyncClient($client);
 
         self::assertStringContainsString('closed by plugin disable before dispatch', (string) $second);
+    }
+
+    /**
+     * S-lastfm-018 (phlix-lastfm-037): the cooperative wait ceiling must
+     * cover ONE FULL request — connect + transfer timeout — plus a margin.
+     * The pre-018 hand-written `12.0` sat BELOW 3 + 10 = 13, so a single hung
+     * request could make the bounded wait resolve as a synthetic transport
+     * failure while the request was still live and let a late verdict race
+     * the fallback. The ceiling is now composed from the transport's own
+     * constants, so it cannot drift below them again; this pin convicts both
+     * halves (the composition AND the async client dialing the same numbers).
+     */
+    public function testWaitCeilingCoversOneFullRequestBudget(): void
+    {
+        $constants = (new \ReflectionClass(LastfmPlugin::class))->getConstants();
+        self::assertIsArray($constants);
+        self::assertArrayHasKey('HTTP_MAX_WAIT_SECONDS', $constants);
+        $ceiling = (float) $constants['HTTP_MAX_WAIT_SECONDS'];
+
+        $fullRequest = LastfmApi::HTTP_CONNECT_TIMEOUT_SECONDS + LastfmApi::HTTP_TRANSFER_TIMEOUT_SECONDS;
+        self::assertGreaterThan(
+            (float) $fullRequest,
+            $ceiling,
+            'a hung request must never resolve the wait as a synthetic failure while it is live',
+        );
+        self::assertLessThanOrEqual(
+            (float) ($fullRequest + 5),
+            $ceiling,
+            'the ceiling is a budget plus a margin, not an unbounded wait',
+        );
+
+        // The async client dials with the same constants the ceiling composes
+        // from — otherwise the composition is a lie about the real transport.
+        $options = LastfmPlugin::asyncClientOptions();
+        self::assertSame(LastfmApi::HTTP_TRANSFER_TIMEOUT_SECONDS, $options['timeout']);
+        self::assertSame(LastfmApi::HTTP_CONNECT_TIMEOUT_SECONDS, $options['connect_timeout']);
+        self::assertSame(
+            $fullRequest,
+            LastfmApi::MAX_REQUEST_BUDGET_SECONDS,
+            'the shared budget constant is the sum of the two dials',
+        );
+    }
+
+    /**
+     * S-lastfm-018 (phlix-lastfm-019): the rendezvous wait is the SMALLER of
+     * the ceiling and the caller's remaining wall clock — the ceiling bounds
+     * one request, the deadline bounds the event. Measured against the
+     * monotonic clock the production code reads, so the pin convicts the
+     * clamp itself rather than a coincidence of numbers.
+     */
+    public function testCooperativeRunnerClampsTheAwaitToTheRemainingBudget(): void
+    {
+        /** @var \Workerman\Http\Client&\PHPUnit\Framework\MockObject\MockObject $client */
+        $client = $this->createMock(\Workerman\Http\Client::class);
+        $client->method('request')->willReturnCallback(static function (): void {
+            // Never settles: only the wait the factory was handed matters here.
+        });
+
+        /** @var list<float> $waits */
+        $waits = [];
+        $factory = static function (float $timeout) use (&$waits): array {
+            $waits[] = $timeout;
+
+            return [
+                static function (): void {},
+                static fn (): bool => true,
+            ];
+        };
+
+        $runner = LastfmPlugin::buildCooperativeRunner($client, 30.0, $factory);
+
+        // No deadline: the ceiling rides unchanged.
+        $runner('https://example.com', 'body', [], null);
+        self::assertSame([30.0], $waits, 'an unbounded call parks for the ceiling');
+
+        // A budget shorter than the ceiling wins.
+        $runner('https://example.com', 'body', [], LastfmApi::monotonicSeconds() + 0.4);
+        self::assertCount(2, $waits);
+        self::assertLessThan(1.0, $waits[1], 'the await is clamped to the remaining budget');
+        self::assertGreaterThan(0.0, $waits[1], 'a live budget is never clamped to zero');
+
+        // A budget LONGER than the ceiling must not extend the wait.
+        $runner('https://example.com', 'body', [], LastfmApi::monotonicSeconds() + 600.0);
+        self::assertSame(30.0, $waits[2], 'the ceiling stays the upper bound whatever the deadline says');
+    }
+
+    /**
+     * S-lastfm-018: the gate forwards the fourth parameter to BOTH arms, so
+     * the clamp survives whichever transport the context probe selects — a
+     * dropped parameter here would silently un-bound the degraded path.
+     */
+    public function testContextGatedRunnerForwardsTheDeadlineToBothArms(): void
+    {
+        $seen = [];
+        $async = static function (string $u, string $b, array $h, ?float $d = null) use (&$seen): array {
+            $seen['async'] = $d;
+
+            return ['status' => 200, 'body' => 'a', 'headers' => []];
+        };
+        $blocking = static function (string $u, string $b, array $h, ?float $d = null) use (&$seen): array {
+            $seen['blocking'] = $d;
+
+            return ['status' => 200, 'body' => 'b', 'headers' => []];
+        };
+
+        $deadline = LastfmApi::monotonicSeconds() + 1.0;
+        LastfmPlugin::contextGatedRunner($async, $blocking, static fn (): bool => true, new \Psr\Log\NullLogger())('u', 'b', [], $deadline);
+        LastfmPlugin::contextGatedRunner($async, $blocking, static fn (): bool => false, new \Psr\Log\NullLogger())('u', 'b', [], $deadline);
+
+        self::assertSame($deadline, $seen['async'] ?? null, 'the coroutine arm receives the budget');
+        self::assertSame($deadline, $seen['blocking'] ?? null, 'the degraded arm receives the budget');
+    }
+
+    /**
+     * S-lastfm-018: the deferred leg is clamped by the SAME wall clock the
+     * inline leg carries — deferring the await moves it off the event-loop
+     * callback, it does not buy the request extra time. Executed through the
+     * real seam with a spawn that runs the task at once.
+     */
+    public function testDeferredDispatchThreadsTheDeadlineIntoTheTypedCall(): void
+    {
+        $captured = null;
+        $http = static function (string $url, string $body, array $headers, ?float $deadlineAt = null) use (&$captured): array {
+            $captured = $deadlineAt;
+
+            return ['status' => 200, 'body' => '{"nowplaying":true}', 'headers' => []];
+        };
+        $api = new LastfmApi('API_KEY', 'SECRET', null, $http, 0.0);
+
+        $seam = LastfmPlugin::buildDeferredDispatch(
+            $api,
+            static fn (callable $task): bool => ($task() || true),
+        );
+        self::assertIsCallable($seam);
+
+        $deadline = LastfmApi::monotonicSeconds() + 2.0;
+        $settled = null;
+        self::assertTrue($seam([
+            'method'      => 'now-playing',
+            'session_key' => 'SK',
+            'track'       => 'T',
+            'artist'      => 'A',
+            'album'       => null,
+            'timestamp'   => null,
+            'deadline_at' => $deadline,
+        ], static function (?\Throwable $t, ?LastfmOutcome $outcome) use (&$settled): void {
+            $settled = $outcome;
+        }));
+        self::assertSame($deadline, $captured, 'the coroutine leg carries the event budget to the transport');
+        self::assertNotNull($settled);
+        self::assertTrue($settled->success);
+    }
+
+    /** A submission without a deadline stays unclamped (the seam's contract). */
+    public function testDeferredDispatchWithoutADeadlineSendsNull(): void
+    {
+        $captured = 'unset';
+        $http = static function (string $url, string $body, array $headers, ?float $deadlineAt = null) use (&$captured): array {
+            $captured = $deadlineAt;
+
+            return ['status' => 200, 'body' => '{"scrobbles":{"@attr":{"accepted":1,"ignored":0}}}', 'headers' => []];
+        };
+        $api = new LastfmApi('API_KEY', 'SECRET', null, $http, 0.0);
+
+        $seam = LastfmPlugin::buildDeferredDispatch($api, static fn (callable $task): bool => ($task() || true));
+        self::assertIsCallable($seam);
+
+        self::assertTrue($seam([
+            'method'      => 'scrobble',
+            'session_key' => 'SK',
+            'track'       => 'T',
+            'artist'      => 'A',
+            'album'       => null,
+            'timestamp'   => 1700000000,
+        ], static function (): void {
+        }));
+        self::assertNull($captured, 'absent deadline means no clamp, not a zero-second one');
     }
 
     private function sessionsContainer(): ContainerInterface

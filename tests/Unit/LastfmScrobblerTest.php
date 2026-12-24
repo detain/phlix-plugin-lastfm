@@ -2320,6 +2320,333 @@ final class LastfmScrobblerTest extends TestCase
     }
 
     /**
+     * S-lastfm-018 (phlix-lastfm-019) pacing twin of the 021 deadline seam:
+     * the stop event's WALL-CLOCK budget is spent once the monotonic now
+     * REACHES the armed instant; the 0.0 unarmed sentinel never reads as
+     * spent (never wall time). This is the seam the live scrobble and the
+     * now-playing leg key their skip on.
+     */
+    public function testEventBudgetSpentLawIsSpentOnReachingTheArmedInstant(): void
+    {
+        $law = new \ReflectionMethod(LastfmScrobbler::class, 'eventBudgetSpent');
+        $this->assertTrue($law->invoke(null, 1002.0, 1002.0), 'the armed instant itself spends the budget');
+        $this->assertTrue($law->invoke(null, 1002.0, 1009.5), 'a past-due now spends the budget');
+        $this->assertFalse($law->invoke(null, 1002.0, 1001.9), 'a sub-second remainder still admits');
+        $this->assertFalse($law->invoke(null, 0.0, 1002.0), 'the unarmed sentinel never spends the budget');
+    }
+
+    /**
+     * S-lastfm-018 (phlix-lastfm-019), criterion 2: MAX_DRAIN_SECONDS is a
+     * GLOBAL WALL CLOCK across the drain's in-flight await, not merely a gate
+     * on admission. Captured from inside the scripted scrobble call: the drain
+     * replay's sixth argument is an absolute monotonic instant bounded by the
+     * 2-second window itself — so a brownout upstream that would have held the
+     * stop callback for a full 10-second timeout is clamped to the window the
+     * event declared.
+     */
+    public function testDrainReplayCarriesTheRemainingEventBudgetAsADeadline(): void
+    {
+        $this->sessions->method('findByUserId')->willReturn([
+            'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
+        ]);
+        $seen = [];
+        $this->api->method('scrobble')->willReturnCallback(
+            static function (...$args) use (&$seen): LastfmOutcome {
+                $seen[] = $args[5] ?? 'MISSING';
+
+                return LastfmOutcome::success();
+            },
+        );
+        $scrobbler = $this->buildScrobbler(static fn (string $_id) => null);
+        $this->seedQueue($scrobbler, [$this->queuedJob('Track 1')]);
+
+        $before = LastfmApi::monotonicSeconds();
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+        $after = LastfmApi::monotonicSeconds();
+
+        $this->assertCount(1, $seen, 'the drain admitted its one replay');
+        $this->assertIsFloat($seen[0], 'the drain hands the transport an absolute monotonic deadline');
+        $this->assertGreaterThan($before, $seen[0], 'the deadline is still in the future at dispatch');
+        $this->assertLessThanOrEqual(
+            $after + LastfmScrobbler::MAX_DRAIN_SECONDS,
+            $seen[0],
+            'the replay await is clamped to MAX_DRAIN_SECONDS itself — the window is a wall '
+            . 'clock over the in-flight request, not just a gate on admission [018]',
+        );
+    }
+
+    /**
+     * S-lastfm-018 (phlix-lastfm-019), the other half of the same law: the
+     * LIVE submission is bounded by the wider event clock, and that clock is
+     * composed so a full request still fits inside it. Clamping this leg to
+     * MAX_DRAIN_SECONDS would truncate the one request whose loss is a lost
+     * listen, so the pin here is that the deadline the live scrobble carries
+     * leaves at least one whole request budget of room.
+     */
+    public function testLiveScrobbleCarriesAFullRequestAllowanceInsideTheEventClock(): void
+    {
+        $this->sessions->method('findByUserId')->willReturn([
+            'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
+        ]);
+        $seen = [];
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
+        $this->api->method('scrobble')->willReturnCallback(
+            static function (...$args) use (&$seen): LastfmOutcome {
+                $seen[] = $args[5] ?? 'MISSING';
+
+                return LastfmOutcome::success();
+            },
+        );
+        $scrobbler = $this->buildScrobbler(static fn (string $_id) => [
+            'title' => 'Song', 'artist' => 'Artist', 'album' => null, 'duration_seconds' => 200,
+        ]);
+
+        // The stop handler scrobbles only what a recorded start makes legible.
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+
+        $before = LastfmApi::monotonicSeconds();
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+        $after = LastfmApi::monotonicSeconds();
+
+        $this->assertCount(1, $seen, 'the live submission dispatched');
+        $this->assertIsFloat($seen[0], 'the live leg hands the transport an absolute deadline');
+        $this->assertGreaterThanOrEqual(
+            $before + LastfmApi::MAX_REQUEST_BUDGET_SECONDS,
+            $seen[0],
+            'the event clock leaves a whole request budget for the live scrobble — a clamp '
+            . 'that cut it short would spend an attempt on every slow upstream [018]',
+        );
+        $this->assertLessThanOrEqual(
+            $after + LastfmScrobbler::EVENT_WALL_CLOCK_SECONDS,
+            $seen[0],
+            'and it is still bounded by the composed event clock, not open-ended',
+        );
+    }
+
+    /**
+     * S-lastfm-018 (phlix-lastfm-019): with the async transport live the
+     * drain's replay is HANDED TO THE DISPATCH SEAM instead of awaiting a
+     * full request inline on the event-loop callback — the clause of the
+     * finding the pre-018 code failed ("degraded and drain paths await HTTP
+     * inline on event-loop callbacks"). The submission carries the same
+     * wall-clock deadline the inline call would have.
+     */
+    public function testDrainReplayDefersThroughTheSeamWhenTheTransportIsLive(): void
+    {
+        $this->sessions->method('findByUserId')->willReturn([
+            'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
+        ]);
+        $this->api->expects(self::never())->method('scrobble');
+
+        /** @var array<int, array<string, mixed>> $submissions */
+        $submissions = [];
+        /** @var array<int, callable(?\Throwable, ?LastfmOutcome): void> $completes */
+        $completes = [];
+        $scrobbler = $this->buildScrobbler(
+            static fn (string $_id) => null,
+            null,
+            null,
+            null,
+            $this->deferredSeam($submissions, $completes, 'scrobble'),
+        );
+        $this->seedQueue($scrobbler, [$this->queuedJob('Track 1')]);
+
+        $before = LastfmApi::monotonicSeconds();
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+
+        $scrobbles = $this->scrobbleOnly($submissions);
+        $this->assertCount(1, $scrobbles, 'the queued replay reached the coroutine seam, not the inline call');
+        $this->assertSame('Track 1', $scrobbles[0]['track']);
+        $this->assertIsFloat($scrobbles[0]['deadline_at'], 'the deferred leg is clamped by the same wall clock');
+        $this->assertGreaterThan($before, (float) $scrobbles[0]['deadline_at']);
+
+        // The verdict still lands through the shared table.
+        ($completes[0])(null, LastfmOutcome::success());
+        $this->assertSame([], $this->readQueue($scrobbler), 'an answered replay leaves nothing queued');
+    }
+
+    /**
+     * S-lastfm-018: a drain replay its generation token dropped never
+     * happened — the job rides back with attempts AND maturity untouched and
+     * the breaker takes no credit (the declined-spawn law, one step later).
+     */
+    public function testDroppedDrainReplayRidesBackUntouchedWithNoBreakerCredit(): void
+    {
+        $this->sessions->method('findByUserId')->willReturn([
+            'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
+        ]);
+        /** @var array<int, array<string, mixed>> $submissions */
+        $submissions = [];
+        /** @var array<int, callable(?\Throwable, ?LastfmOutcome): void> $completes */
+        $completes = [];
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $debugs */
+        $debugs = [];
+        $scrobbler = $this->buildScrobbler(
+            static fn (string $_id) => null,
+            $this->dualCollector($warnings, $debugs),
+            null,
+            null,
+            $this->deferredSeam($submissions, $completes, 'scrobble'),
+        );
+        $this->seedQueue($scrobbler, [$this->queuedJob('Track 1', 2, 123.0, 'u1')]);
+
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+        ($completes[0])(new \Phlix\Plugins\Scrobbler\Lastfm\AsyncTaskDropped('scrobble'), null);
+
+        $queue = $this->readQueue($scrobbler);
+        $this->assertCount(1, $queue, 'a dropped replay is not a failed scrobble — the job survives');
+        $this->assertSame(2, $queue[0]['attempts'], 'a drop spends no attempt');
+        $this->assertSame(123.0, $queue[0]['not_before'], 'a drop preserves maturity');
+        $this->assertSame([], $warnings, 'a drop earns no warning line');
+        $this->assertContains(
+            'Last.fm queued scrobble dropped by generation before dispatch — requeued untouched',
+            array_column($debugs, 'message'),
+        );
+
+        $breaker = new \ReflectionProperty(LastfmScrobbler::class, 'consecutiveTransientFailures');
+        $this->assertSame(0, $breaker->getValue($scrobbler), 'a drop credits neither the streak nor the breaker');
+    }
+
+    /**
+     * S-lastfm-018: a deferred replay that reports no outcome is the
+     * transport arm — it settles as the loudest transient, spending one
+     * attempt and re-queueing under the default backoff, exactly what the
+     * status-0 shape produced inline.
+     */
+    public function testUnansweredDrainReplaySettlesAsATransientRequeue(): void
+    {
+        $this->sessions->method('findByUserId')->willReturn([
+            'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
+        ]);
+        /** @var array<int, array<string, mixed>> $submissions */
+        $submissions = [];
+        /** @var array<int, callable(?\Throwable, ?LastfmOutcome): void> $completes */
+        $completes = [];
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        $scrobbler = $this->buildScrobbler(
+            static fn (string $_id) => null,
+            $this->warningCollector($warnings),
+            null,
+            null,
+            $this->deferredSeam($submissions, $completes, 'scrobble'),
+        );
+        $this->seedQueue($scrobbler, [$this->queuedJob('Track 1')]);
+
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+        $before = LastfmApi::monotonicSeconds();
+        ($completes[0])(new \RuntimeException('transport died mid-coroutine'), null);
+
+        $queue = $this->readQueue($scrobbler);
+        $this->assertCount(1, $queue, 'the unanswered replay is re-queued, not lost');
+        $this->assertSame(2, $queue[0]['attempts'], 'the transport arm spends one attempt');
+        $this->assertGreaterThanOrEqual(
+            $before + LastfmScrobbler::DEFAULT_RETRY_BACKOFF_SECONDS,
+            $queue[0]['not_before'],
+            'the transport arm re-queues under the backoff floor',
+        );
+        $this->assertContains('Last.fm queued scrobble attempt failed', array_column($warnings, 'message'));
+    }
+
+    /**
+     * S-lastfm-018 (phlix-lastfm-019) — the fake-clock cap the acceptance
+     * names: once the drain's await has spent the stop event's wall clock,
+     * the LIVE scrobble is declined instead of starting a second full-budget
+     * request on the same callback. Blocking time is budget + margin, never
+     * budget + one request per leg. The durable claim this event already won
+     * is handed back first, so the listen re-admits rather than idling out
+     * under the store TTL.
+     */
+    public function testSpentEventBudgetDeclinesTheLiveScrobbleAndHandsBackTheClaim(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $store->claims['s-old1|m-old1'] = self::claimRow('queued', 'u1', 'SK', 'Old Song 1', 'Artist', 1, time() - 1);
+        $this->stubConnectedSession();
+
+        /** @var LastfmScrobbler|null $scrobbler */
+        $scrobbler = null;
+        $calls = 0;
+        $poked = false;
+        $armed = 0.0;
+        $this->api->method('scrobble')->willReturnCallback(
+            static function (...$_args) use (&$calls, &$poked, &$armed, &$scrobbler): LastfmOutcome {
+                $calls++;
+                if (!$poked && $scrobbler instanceof LastfmScrobbler) {
+                    $poked = true;
+                    $budget = new \ReflectionProperty(LastfmScrobbler::class, 'eventBudgetUntil');
+                    $armed = (float) $budget->getValue($scrobbler);
+                    // Fake the clock forward past the window, exactly as the
+                    // 021/022 pacing pins do — the drain's request consumed
+                    // the event's whole composed wall clock.
+                    $budget->setValue($scrobbler, $armed - LastfmScrobbler::EVENT_WALL_CLOCK_SECONDS - 1.0);
+                }
+
+                return LastfmOutcome::success();
+            },
+        );
+
+        $scrobbler = $this->buildScrobbler($this->track(200), null, null, $store);
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+
+        $this->assertTrue($poked, 'the fake clock was advanced from inside the drain dispatch');
+        $this->assertGreaterThan(
+            LastfmApi::monotonicSeconds(),
+            $armed,
+            'the stop handler armed a budget still ahead of now — arming is load-bearing [018]',
+        );
+        $this->assertLessThanOrEqual(
+            LastfmApi::monotonicSeconds() + LastfmScrobbler::EVENT_WALL_CLOCK_SECONDS,
+            $armed,
+            'the armed budget was composed from EVENT_WALL_CLOCK_SECONDS, not an arbitrary window [018]',
+        );
+        $this->assertSame(1, $calls, "the drain's request is the event's last await — the live leg never starts");
+        $this->assertNull($store->readClaimState('s', 'm'), 'the claim the event won is handed back, not left submitting');
+    }
+
+    /**
+     * S-lastfm-018 (phlix-lastfm-019): "now-playing skipped once budget
+     * spent". The generation bump BEFORE the check is what makes the skip
+     * safe — an older enqueued status is already convicted — so the newest
+     * listen's profile line is dropped rather than parking the start
+     * callback on a fresh 13-second request.
+     */
+    public function testNowPlayingIsSkippedOnceTheEventBudgetIsSpent(): void
+    {
+        $this->sessions->method('findByUserId')->willReturn([
+            'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
+        ]);
+        $this->api->expects(self::never())->method('updateNowPlaying');
+
+        /** @var LastfmScrobbler|null $scrobbler */
+        $scrobbler = null;
+        $poked = false;
+        // The resolver runs after the budget is armed and before the
+        // now-playing leg, so it is the pacing-test door for the fake clock.
+        $resolve = static function (string $_id) use (&$poked, &$scrobbler): array {
+            if (!$poked && $scrobbler instanceof LastfmScrobbler) {
+                $poked = true;
+                $budget = new \ReflectionProperty(LastfmScrobbler::class, 'eventBudgetUntil');
+                $budget->setValue($scrobbler, (float) $budget->getValue($scrobbler) - LastfmScrobbler::EVENT_WALL_CLOCK_SECONDS - 1.0);
+            }
+
+            return ['title' => 'Song', 'artist' => 'Artist', 'album' => null, 'duration_seconds' => 200];
+        };
+
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $debugs */
+        $debugs = [];
+        $scrobbler = $this->buildScrobbler($resolve, $this->debugCollector($debugs));
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+
+        $this->assertTrue($poked, 'the fake clock was advanced from inside the start handler');
+        $this->assertContains('Last.fm now-playing skipped: event budget spent', array_column($debugs, 'message'));
+
+        $generation = new \ReflectionProperty(LastfmScrobbler::class, 'asyncGeneration');
+        $this->assertNull($generation->getValue($scrobbler), 'this venue carries no generation object');
+    }
+
+    /**
      * 004/022: an unconnected user's stop pays AT MOST one session read
      * per negative-cache window and admits NO replay — foreign users'
      * queued jobs must not ride an ineligible user's event.

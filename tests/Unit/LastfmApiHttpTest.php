@@ -775,4 +775,155 @@ final class LastfmApiHttpTest extends TestCase
         $this->assertSame(0, $http['follow_location']);
         $this->assertSame(0, $http['max_redirects']);
     }
+
+    /**
+     * S-lastfm-018 (phlix-lastfm-019): every typed call threads the caller's
+     * remaining wall clock to the transport as an absolute monotonic
+     * deadline — the drain's clamp is real work on all three legs, not just
+     * the one the finding named.
+     */
+    public function testEveryTypedCallThreadsTheDeadlineToTheRunner(): void
+    {
+        $seen = [];
+        $http = static function (string $url, string $body, array $headers, ?float $deadlineAt = null) use (&$seen): array {
+            $seen[] = $deadlineAt;
+
+            return ['status' => 200, 'body' => '{"nowplaying":true}', 'headers' => []];
+        };
+        $api = new LastfmApi('K', 'S', null, $http, 0.0);
+        $deadline = LastfmApi::monotonicSeconds() + 1.5;
+
+        $api->updateNowPlaying('SK', 'T', 'A', null, $deadline);
+        $api->scrobble('SK', 'T', 'A', null, 1700000000, $deadline);
+        $api->getSession('TOKEN', $deadline);
+
+        $this->assertSame([$deadline, $deadline, $deadline], $seen, 'the same budget rides every leg');
+    }
+
+    /** No deadline (the CLI / host-mirror road) still reaches the runner as null. */
+    public function testRunnerReceivesANullDeadlineWhenNothingIsArmed(): void
+    {
+        $seen = 'unset';
+        $http = static function (string $url, string $body, array $headers, ?float $deadlineAt = null) use (&$seen): array {
+            $seen = $deadlineAt;
+
+            return ['status' => 200, 'body' => '{"nowplaying":true}', 'headers' => []];
+        };
+        $api = new LastfmApi('K', 'S', null, $http, 0.0);
+
+        $api->updateNowPlaying('SK', 'T', 'A');
+
+        $this->assertNull($seen, 'an unbounded call must not fabricate a deadline');
+    }
+
+    /**
+     * S-lastfm-018 (phlix-lastfm-019): a spent budget declines the dispatch
+     * BEFORE the transport is touched and answers with the status-0 shape the
+     * classifier already treats as transient — a queued replay re-enters on a
+     * later event rather than paying for a doomed round-trip.
+     */
+    public function testASpentBudgetDeclinesTheDispatchWithoutTouchingTheTransport(): void
+    {
+        $calls = 0;
+        $http = static function () use (&$calls): array {
+            $calls++;
+
+            return ['status' => 200, 'body' => '{"nowplaying":true}', 'headers' => []];
+        };
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $debugs */
+        $debugs = [];
+        $logger = new class ($debugs) extends NullLogger {
+            /** @var array<int, array{message: string, context: array<string, mixed>}> */
+            private array $debugsRef;
+
+            /** @param array<int, array{message: string, context: array<string, mixed>}> $ref */
+            public function __construct(array &$ref)
+            {
+                $this->debugsRef = &$ref;
+            }
+
+            public function debug($message, array $context = []): void
+            {
+                $this->debugsRef[] = ['message' => (string) $message, 'context' => $context];
+            }
+        };
+        $api = new LastfmApi('K', 'S', $logger, $http, 0.0);
+
+        $outcome = $api->scrobble('SK', 'T', 'A', null, 1700000000, LastfmApi::monotonicSeconds() - 0.1);
+
+        $this->assertSame(0, $calls, 'a spent budget never reaches the transport');
+        $this->assertFalse($outcome->success);
+        $this->assertTrue($outcome->transient, 'the decline is a transport-shaped transient, never a verdict');
+        $this->assertContains(
+            'Last.fm dispatch declined: request budget already spent',
+            array_column($debugs, 'message'),
+        );
+    }
+
+    /**
+     * A budget still ahead of now admits the dispatch — the decline is keyed
+     * on the REMAINDER, not on the mere presence of a deadline.
+     */
+    public function testALiveBudgetStillAdmitsTheDispatch(): void
+    {
+        $calls = 0;
+        $http = static function () use (&$calls): array {
+            $calls++;
+
+            return ['status' => 200, 'body' => '{"nowplaying":true}', 'headers' => []];
+        };
+        $api = new LastfmApi('K', 'S', null, $http, 0.0);
+
+        $outcome = $api->updateNowPlaying('SK', 'T', 'A', null, LastfmApi::monotonicSeconds() + 0.4);
+
+        $this->assertSame(1, $calls);
+        $this->assertTrue($outcome->success);
+    }
+
+    /**
+     * S-lastfm-018: the blocking stream runner clamps its context timeout to
+     * the remaining budget (never above the transfer constant, never below
+     * one second — a zero-second context timeout would read as "no time at
+     * all"), and leaves the constant alone when no budget is armed.
+     */
+    public function testStreamContextTimeoutIsClampedToTheRemainingBudget(): void
+    {
+        $now = LastfmApi::monotonicSeconds();
+
+        $this->assertSame(
+            LastfmApi::HTTP_TRANSFER_TIMEOUT_SECONDS,
+            LastfmApi::defaultHttpContextOptions('', '')['http']['timeout'],
+            'no deadline means the full transfer timeout',
+        );
+        $this->assertSame(
+            LastfmApi::HTTP_TRANSFER_TIMEOUT_SECONDS,
+            LastfmApi::defaultHttpContextOptions('', '', $now + 600.0)['http']['timeout'],
+            'a generous deadline never extends the constant',
+        );
+        $this->assertSame(
+            3,
+            LastfmApi::defaultHttpContextOptions('', '', $now + 2.4)['http']['timeout'],
+            'a 2.4s remainder clamps up to whole seconds, never down to 2 of slack or 0 of nothing',
+        );
+        $this->assertSame(
+            1,
+            LastfmApi::defaultHttpContextOptions('', '', $now + 0.2)['http']['timeout'],
+            'the clamp has a one-second floor',
+        );
+    }
+
+    /**
+     * S-lastfm-018 (phlix-lastfm-037): the request budget the estate composes
+     * its waits from is connect + transfer, stated once so a change to either
+     * dial cannot silently outrun the ceiling again.
+     */
+    public function testRequestBudgetIsTheSumOfTheTwoTransportDials(): void
+    {
+        $this->assertSame(
+            LastfmApi::HTTP_CONNECT_TIMEOUT_SECONDS + LastfmApi::HTTP_TRANSFER_TIMEOUT_SECONDS,
+            LastfmApi::MAX_REQUEST_BUDGET_SECONDS,
+        );
+        $this->assertSame(3, LastfmApi::HTTP_CONNECT_TIMEOUT_SECONDS);
+        $this->assertSame(10, LastfmApi::HTTP_TRANSFER_TIMEOUT_SECONDS);
+    }
 }

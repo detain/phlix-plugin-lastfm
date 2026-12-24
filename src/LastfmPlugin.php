@@ -1286,8 +1286,19 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
         return PlaybackTicks::fromSeconds((int) $seconds);
     }
 
-    /** Cooperative-wait ceiling (seconds) — just above the 10s transfer timeout. */
-    private const HTTP_MAX_WAIT_SECONDS = 12.0;
+    /**
+     * Cooperative-wait ceiling (seconds) for the async rendezvous.
+     *
+     * S-lastfm-018 (phlix-lastfm-037): this MUST be at least one FULL
+     * request budget — connect + transfer timeout — plus a margin, and it is
+     * now COMPOSED from the transport's own constants so it can never drift
+     * below them the way the old hand-written `12.0` did (12 < 3 + 10 = 13,
+     * so a single hung request could make the bounded wait resolve as a
+     * synthetic transport failure while the request was still live, letting
+     * a late verdict race the fallback). The margin absorbs scheduler
+     * jitter around the pop.
+     */
+    private const HTTP_MAX_WAIT_SECONDS = LastfmApi::MAX_REQUEST_BUDGET_SECONDS + 2.0;
 
     /**
      * Memoized per-class coroutine-context probes (phlix-lastfm-035) — see
@@ -1337,9 +1348,19 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * hook-support flag. What bounds the degraded arm is the machinery that
      * shipped alongside it: the durable cross-worker queue
      * (phlix-lastfm-003), the gated single-replay drain with per-event and
-     * total-time budgets (phlix-lastfm-004), and the drain deadline that
-     * stops further dispatch admission rather than truncating in-flight
-     * work (phlix-lastfm-007); the drain re-reads the stored session key
+     * total-time budgets (phlix-lastfm-004), and the drain deadline — which
+     * S-lastfm-018 (phlix-lastfm-019) strengthened from a pure
+     * dispatch-ADMISSION bound into a wall clock that also clamps the
+     * replay's in-flight await: each drain dispatch carries the remaining
+     * window as an absolute deadline, a runner whose wait would overrun it
+     * is clamped to the remainder, and a dispatch that finds the budget
+     * already spent is declined outright rather than entered. The stop
+     * event's other legs run under the wider
+     * `LastfmScrobbler::EVENT_WALL_CLOCK_SECONDS` armed at handler entry, so
+     * the window bounds the replay without ever truncating the user's own
+     * submission. The window therefore bounds
+     * the stop event's actual blocking time, not merely how many replays it
+     * admits; the drain re-reads the stored session key
      * through the rotation-race guard, so a key rotated mid-queue is
      * honoured at the row delete instead of scrobling against a dead
      * session.
@@ -1435,9 +1456,12 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
     public static function asyncClientOptions(): array
     {
         return [
-            // 3-second connect timeout, 10-second transfer timeout — keeps things snappy.
-            'timeout'         => 10,
-            'connect_timeout' => 3,
+            // 3-second connect timeout, 10-second transfer timeout — keeps
+            // things snappy, and now stated through the shared constants
+            // (S-lastfm-018) so the cooperative wait ceiling above can be
+            // composed from them instead of a hand-copied number.
+            'timeout'         => LastfmApi::HTTP_TRANSFER_TIMEOUT_SECONDS,
+            'connect_timeout' => LastfmApi::HTTP_CONNECT_TIMEOUT_SECONDS,
             // Never follow 3xx — the reasoning is pinned in the docblock
             // above and in the tests; the stream twin lives in
             // LastfmApi::defaultHttpContextOptions().
@@ -1562,8 +1586,8 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * Extracted as a public static seam so the gating and the one-shot
      * notice are unit-testable without any event loop at all.
      *
-     * @param callable(string, string, array<string, string>): array{status: int, body: string, headers: array<array-key, mixed>} $async
-     * @param callable(string, string, array<string, string>): array{status: int, body: string, headers: array<array-key, mixed>} $blocking
+     * @param callable(string, string, array<string, string>, ?float): array{status: int, body: string, headers: array<array-key, mixed>} $async
+     * @param callable(string, string, array<string, string>, ?float): array{status: int, body: string, headers: array<array-key, mixed>} $blocking
      * @param callable(): bool $contextProbe
      */
     public static function contextGatedRunner(
@@ -1574,9 +1598,9 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
     ): callable {
         $notified = false;
 
-        return static function (string $url, string $body, array $headers) use ($async, $blocking, $contextProbe, $logger, &$notified): array {
+        return static function (string $url, string $body, array $headers, ?float $deadlineAt = null) use ($async, $blocking, $contextProbe, $logger, &$notified): array {
             if ($contextProbe()) {
-                return $async($url, $body, $headers);
+                return $async($url, $body, $headers, $deadlineAt);
             }
 
             if (!$notified) {
@@ -1584,7 +1608,7 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
                 $logger->warning('Last.fm async HTTP dispatched outside a coroutine context — using blocking stream fallback');
             }
 
-            return $blocking($url, $body, $headers);
+            return $blocking($url, $body, $headers, $deadlineAt);
         };
     }
 
@@ -1608,13 +1632,22 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * fast: an unsettled await never fabricates success — it yields the
      * same zero-status transport shape a wait timeout does.
      *
+     * S-lastfm-018 (phlix-lastfm-019): the runner takes the drain's optional
+     * absolute monotonic deadline as its fourth parameter and clamps the
+     * rendezvous wait to `min($maxWaitSeconds, deadline - now)` — the
+     * ceiling is an upper bound on one request, the deadline is the caller's
+     * remaining wall-clock budget, and the smaller of the two is what the
+     * await may park for. A deadline already spent is NOT re-checked here:
+     * {@see LastfmApi::dispatch()} declines the dispatch before it reaches a
+     * runner, so the clamp only ever sees a positive remainder.
+     *
      * Extracted (and non-private) so it can be unit-tested against a
      * client double without an event loop or a live network.
      *
      * @param callable(float): array{0: callable(): void, 1: callable(): bool}|null $rendezvousFactory
      * @param LoggerInterface|null $logger records the transport Throwable behind a zero-status outcome (phlix-lastfm-030); null keeps the silent test venue behavior
      *
-     * @return callable(string $url, string $body, array<string, string> $headers): array{status: int, body: string, headers: array<array-key, mixed>}
+     * @return callable(string $url, string $body, array<string, string> $headers, ?float $deadlineAt): array{status: int, body: string, headers: array<array-key, mixed>}
      */
     public static function buildCooperativeRunner(
         \Workerman\Http\Client $client,
@@ -1624,10 +1657,19 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
     ): callable {
         $rendezvousFactory ??= static fn (float $timeout): array => self::defaultRendezvous($timeout);
 
-        return static function (string $url, string $body, array $headers) use ($client, $maxWaitSeconds, $rendezvousFactory, $logger): array {
+        return static function (string $url, string $body, array $headers, ?float $deadlineAt = null) use ($client, $maxWaitSeconds, $rendezvousFactory, $logger): array {
             /** @var array{status: int, body: string, headers: array<array-key, mixed>} $captured */
             $captured = ['status' => 0, 'body' => '', 'headers' => []];
-            [$signal, $await] = $rendezvousFactory($maxWaitSeconds);
+
+            // Wall-clock clamp: never park longer than the caller's budget.
+            $waitSeconds = $maxWaitSeconds;
+            if ($deadlineAt !== null) {
+                $remaining = $deadlineAt - LastfmApi::monotonicSeconds();
+                if ($remaining < $waitSeconds) {
+                    $waitSeconds = $remaining;
+                }
+            }
+            [$signal, $await] = $rendezvousFactory($waitSeconds);
 
             // success and error must never both feed a capacity-1 rendezvous.
             $signaled = false;
@@ -1815,12 +1857,18 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * {@see LastfmScrobbler::completeDeferredScrobble()} documents), which is
      * why the gate sits at the request call and not around the rendezvous.
      *
+     * S-lastfm-018 (phlix-lastfm-019): the submission's optional
+     * `deadline_at` rides through the coroutine into the typed API call, so
+     * the deferred leg is clamped by the SAME wall-clock budget the inline
+     * leg carries. Deferring the await moves it off the event-loop callback;
+     * it does not buy the request extra time.
+     *
      * @param (callable(callable): bool)|null $spawn
      * @param AsyncGeneration|null $generation S-lastfm-017 token bookkeeping;
      *        null (the bare test venue) disables the staleness gate entirely.
      *
      * @return (callable(
-     *     array{method: string, session_key: string, track: string, artist: string, album: ?string, timestamp: ?int},
+     *     array{method: string, session_key: string, track: string, artist: string, album: ?string, timestamp: ?int, deadline_at?: ?float},
      *     callable(?\Throwable, ?LastfmOutcome): void
      * ): bool)|null
      */
@@ -1863,6 +1911,15 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
                 }
 
                 try {
+                    // S-lastfm-018 (phlix-lastfm-019): the event's remaining
+                    // wall-clock budget rides through the coroutine to the API
+                    // call, so the deferred leg is clamped by the same deadline
+                    // the inline one carries — the await parks in a coroutine,
+                    // but it parks for no longer than the event can pay for.
+                    $deadlineAt = isset($submission['deadline_at'])
+                        ? (float) $submission['deadline_at']
+                        : null;
+
                     $outcome = $submission['method'] === 'scrobble'
                         ? $api->scrobble(
                             $submission['session_key'],
@@ -1870,12 +1927,14 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
                             $submission['artist'],
                             $submission['album'],
                             $submission['timestamp'],
+                            $deadlineAt,
                         )
                         : $api->updateNowPlaying(
                             $submission['session_key'],
                             $submission['track'],
                             $submission['artist'],
                             $submission['album'],
+                            $deadlineAt,
                         );
 
                     self::completeQuietly($complete, null, $outcome);
