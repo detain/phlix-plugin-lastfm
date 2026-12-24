@@ -1000,15 +1000,29 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
      * for the second of two drains racing over the same stale row — the
      * winner's flip moves `updated_at`, so the loser's predicate no
      * longer matches.
+     *
+     * Moving `updated_at` is something this leg must do EXPLICITLY
+     * (r1 critical 1): MySQL reports an UPDATE that sets every column to
+     * the value it already holds as ZERO affected rows, and the shipped
+     * column's `ON UPDATE CURRENT_TIMESTAMP` fires only when some OTHER
+     * column's value changes — and here none does, the flip writes
+     * `submitting` over `submitting`. A bare `SET state = 'submitting'`
+     * was therefore a no-op that could never win the row its SELECT had
+     * already found stale. The arm carries `updated_at = NOW()`, which
+     * the WHERE guarantees is a real change (the row is at least the
+     * crash window old), so the affected-rows count again IS the
+     * one-winner verdict the docblock speaks.
      */
     private function claimDueRow(string $sessionId, string $mediaItemId, bool $staleSubmitting): bool
     {
         // vendor workerman/mysql: an UPDATE answers with rowCount() — the
-        // affected-rows count — never with a row set.
+        // affected-rows count — never with a row set. The reclaim arm
+        // must change a column value to be counted as a change at all
+        // (see the docblock): `updated_at = NOW()` is that change.
         $affected = $staleSubmitting
             ? $this->db->query(
                 'UPDATE `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`
-                 SET state = \'submitting\'
+                 SET state = \'submitting\', updated_at = NOW()
                  WHERE session_id = :session_id AND media_item_id = :media_item_id
                    AND state = \'submitting\' AND updated_at < ' . self::STALE_SUBMITTING_CUTOFF_SQL,
                 ['session_id' => $sessionId, 'media_item_id' => $mediaItemId],

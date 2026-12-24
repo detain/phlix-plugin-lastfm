@@ -87,7 +87,9 @@ use Psr\Log\NullLogger;
  * time, whichever bound is hit first. Once the window is spent the drain
  * admits nothing further: in-process jobs stay queued with their attempts
  * untouched and durable rows handed out past the window are handed BACK
- * cost-free (attempts and maturity as found — phlix-lastfm-020), so a
+ * cost-free — no attempt spent, maturity reset to due-now on the store's
+ * clock (phlix-lastfm-020; the write is markQueued(..., 0), and the -014
+ * one-clock-domain law forbids echoing the found epoch back), so a
  * stopped drain leaves nothing stranded in `submitting`. Since S-lastfm-018 that
  * window is no longer merely an admission gate: a REPLAY await is clamped to
  * it (the drain leg's `$deadlineAt` is the tighter of this window and the
@@ -2020,8 +2022,13 @@ class LastfmScrobbler
      * Rows past the cap were never handed out, so they simply stay due;
      * rows this call DID hand out but will not dispatch (the window closed
      * mid-batch, phlix-lastfm-020) are handed BACK to `queued` cost-free —
-     * attempts and maturity exactly as found, because an over-budget skip
-     * is not a failure: the next event replays them in order. (Refusals
+     * attempts exactly as found and maturity reset to due-now on the
+     * store's clock (the write is markQueued(..., 0), which stamps
+     * UNIX_TIMESTAMP(): an over-budget skip is not a failure and must
+     * stay replayable at once, and a caller-echoed epoch would violate
+     * the -014 one-clock-domain law. The skipped head-of-batch rows
+     * re-queue behind the older due rows on the next event — their order
+     * is not preserved, their listen is. (Refusals
      * inside dueClaims are costed by the store's own law; a row this call
      * fails to ANSWER is costed by
      * {@see self::handBackUnansweredClaim()}.) A drain that stops on a
@@ -2089,7 +2096,10 @@ class LastfmScrobbler
                     // back now (phlix-lastfm-020) — left `submitting` they
                     // would idle until the stale-claim reclaim window,
                     // and a due row the drain merely outran has earned
-                    // nothing: no attempt spent, no maturity moved.
+                    // nothing: no attempt spent, and its maturity reset
+                    // to due-now on the store's clock (markQueued's
+                    // 0-delay stamps UNIX_TIMESTAMP(), never the found
+                    // epoch).
                     $remaining = array_slice($due, $index);
                     foreach ($remaining as $skipped) {
                         try {

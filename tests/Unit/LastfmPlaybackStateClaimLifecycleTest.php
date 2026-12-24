@@ -1055,8 +1055,23 @@ final class LifecycleConnection extends Connection
             // the crash-window arm: a row that has not aged past it is a
             // live claim and the flip affects zero rows.
             $window = $this->reclaimWindowSeconds($sql);
-            if ($window !== null && (int) $this->claims[$pair]['updated_at'] >= time() - $window) {
-                return 0;
+            if ($window !== null) {
+                if ((int) $this->claims[$pair]['updated_at'] >= time() - $window) {
+                    return 0;
+                }
+                // MySQL changed-rows semantics (r1 critical 1): the WHERE
+                // guarantees `state` already holds the SET value, so only
+                // the explicit `updated_at = NOW()` arm makes this write a
+                // change the affected-rows count can see. A flip without
+                // it reports zero — exactly what real MySQL does, and what
+                // this venue must keep convicting.
+                if (!str_contains($sql, "SET state = 'submitting', updated_at = NOW()")) {
+                    return 0;
+                }
+                $this->claims[$pair]['state'] = 'submitting';
+                $this->claims[$pair]['updated_at'] = time();
+
+                return 1;
             }
             $this->claims[$pair]['state'] = 'submitting';
             $this->claims[$pair]['updated_at'] = time();

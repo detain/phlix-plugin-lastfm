@@ -405,6 +405,38 @@ final class LastfmPlaybackStateClaimAtomicityTest extends TestCase
     }
 
     /**
+     * Law 8d (r1 critical 1): the reclaim flip must CHANGE the row on
+     * real MySQL. The WHERE admits only `state = 'submitting'` rows and
+     * the SET re-assigns `state` the value it holds, so without an
+     * explicit timestamp arm the UPDATE writes nothing, reports zero
+     * affected rows (MySQL counts changed rows, not found rows, and the
+     * column's ON UPDATE CURRENT_TIMESTAMP fires only when another
+     * column changes), and the reclaim arm can never win — the exact
+     * no-op this finding convicted. The venue models that law (a flip
+     * whose SET changes no value answers 0), and this pin reads the SQL
+     * text so a future edit that drops the arm is caught here.
+     */
+    public function testTheReclaimFlipChangesTheRowItClaims(): void
+    {
+        $table = new SharedClaimTable();
+        $stale = time() - LastfmPlaybackStateStore::STALE_SUBMITTING_SECONDS - 60;
+        $table->seed('s-nop', 'm-nop', 'submitting', 1, 0, 'SK', $stale);
+
+        $store = new LastfmMysqlPlaybackStateStore(new ClaimTableConnection($table));
+
+        $due = $store->dueClaims(5);
+        $this->assertCount(1, $due, 'premise: the stale row is handed out, so its flip must have won on real MySQL semantics');
+
+        $flip = $table->statementMatching("AND state = 'submitting' AND updated_at <");
+        $this->assertIsString($flip, 'premise: the reclaim arm issued its predicated flip');
+        $this->assertStringContainsString(
+            "SET state = 'submitting', updated_at = NOW()",
+            $flip,
+            'the reclaim SET must carry a column the WHERE proves is changing — a same-value flip is a MySQL no-op that reports zero [lastfm-020 r1]',
+        );
+    }
+
+    /**
      * Law 9 (phlix-lastfm-033): the TTL sweep rides the DRAIN too, not only
      * `recordStart()`. A stop-heavy or quiet host — one that plays more
      * than it starts — accumulated expired rows against the hourly
@@ -710,9 +742,29 @@ final class ClaimTableConnection extends Connection
             // winner's flip already refreshed `updated_at`, so its own
             // predicate no longer matches and it affects zero rows.
             $window = $this->reclaimWindowSeconds($sql);
-            if ($window !== null && (int) $this->claimTable->rows[$pair]['updated_at'] >= time() - $window) {
-                return 0;
+            if ($window !== null) {
+                if ((int) $this->claimTable->rows[$pair]['updated_at'] >= time() - $window) {
+                    return 0;
+                }
+                // MySQL's changed-rows law (r1 critical 1): an UPDATE that
+                // assigns every column the value it already holds affects
+                // ZERO rows, and `ON UPDATE CURRENT_TIMESTAMP` only fires
+                // when some OTHER column changes. The reclaim's WHERE
+                // guarantees `state` already reads 'submitting', so the
+                // explicit `updated_at = NOW()` SET arm is the only thing
+                // that can make this write a change at all. A store that
+                // drops it ships a flip that can never win — the venue
+                // models the production verdict and convicts the drift.
+                if (!str_contains($sql, "SET state = 'submitting', updated_at = NOW()")) {
+                    return 0;
+                }
+                $this->claimTable->rows[$pair]['state'] = 'submitting';
+                $this->claimTable->rows[$pair]['updated_at'] = time();
+
+                return 1;
             }
+            // The queued flip: `state` genuinely changes value, so the
+            // column's ON UPDATE CURRENT_TIMESTAMP refresh is honest here.
             $this->claimTable->rows[$pair]['state'] = 'submitting';
             $this->claimTable->rows[$pair]['updated_at'] = time();
 
