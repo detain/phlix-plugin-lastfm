@@ -69,8 +69,8 @@ final class LastfmPlaybackStateStoreCipherTest extends TestCase
     /** 64-hex key form accepted by the shared SSOT's fromConfig vocabulary. */
     private const KEY_HEX = '3333333333333333333333333333333333333333333333333333333333333333';
 
-    /** Positional index of session_key in claimPair's bind list. */
-    private const CLAIM_KEY_BIND_INDEX = 3;
+    /** Name of the session_key entry in claimPair's named bind map. */
+    private const CLAIM_KEY_BIND_NAME = 'session_key';
 
     private function keyCipher(): TokenCipherInterface
     {
@@ -80,7 +80,8 @@ final class LastfmPlaybackStateStoreCipherTest extends TestCase
     /**
      * Scripted connection double: dispatches `query()` by SQL shape and
      * records every [sql, params] call for assertion (same house idiom as
-     * LastfmSessionRepositoryCipherTest — store binds are positional lists).
+     * LastfmSessionRepositoryCipherTest — the store binds by name, the
+     * repo's one contract, since S-lastfm-013).
      *
      * Writes answer the way vendor workerman/mysql answers them — with the
      * affected-row COUNT, not a row set — because the drain's ownership
@@ -179,7 +180,7 @@ final class LastfmPlaybackStateStoreCipherTest extends TestCase
         [$sql, $params] = $calls[0];
         $this->assertStringContainsString('INSERT IGNORE INTO `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`', $sql);
 
-        $stored = $params[self::CLAIM_KEY_BIND_INDEX];
+        $stored = $params[self::CLAIM_KEY_BIND_NAME];
         $this->assertIsString($stored);
         $this->assertStringStartsWith('v1:', $stored, 'the session_key bind must carry the frozen envelope — plaintext at rest is the finding this leg closes');
         $this->assertStringNotContainsString($plain, $sql . serialize($params), 'the plaintext key must not appear anywhere in what flows to the server');
@@ -277,7 +278,7 @@ final class LastfmPlaybackStateStoreCipherTest extends TestCase
 
         $this->assertCount(1, $calls);
         [, $params] = $calls[0];
-        $this->assertSame($plain, $params[self::CLAIM_KEY_BIND_INDEX], 'null-cipher behavior is byte-identical to the pre-seam writer');
+        $this->assertSame($plain, $params[self::CLAIM_KEY_BIND_NAME], 'null-cipher behavior is byte-identical to the pre-seam writer');
     }
 
     /**
@@ -542,11 +543,11 @@ final class LastfmPlaybackStateStoreCipherTest extends TestCase
         $pairs = [];
         foreach ($calls as [$sql, $params]) {
             if (
-                str_contains($sql, 'SET state = ?')
-                && ($params[0] ?? null) === 'terminal'
-                && is_string($params[1] ?? null) && is_string($params[2] ?? null)
+                str_contains($sql, 'SET state = :state')
+                && ($params['state'] ?? null) === 'terminal'
+                && is_string($params['session_id'] ?? null) && is_string($params['media_item_id'] ?? null)
             ) {
-                $pairs[] = [$params[1], $params[2]];
+                $pairs[] = [$params['session_id'], $params['media_item_id']];
             }
         }
 

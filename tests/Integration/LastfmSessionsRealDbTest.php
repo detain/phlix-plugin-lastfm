@@ -656,14 +656,15 @@ final class LastfmSessionsRealDbTest extends TestCase
      * landed (stored bytes were the key verbatim, so the envelope pins
      * convicted).
      *
-     * Venue note, stated honestly: the store's queries use positional `?`
-     * binds, which the PRISTINE vendor Connection feeds as raw 0-based
-     * offsets a PHP 8 PDOStatement rejects (measured in this lane; the
-     * sessions repository dodges it with named binds). Production stores
-     * only ever meet the host's PhlixMySQLConnection, whose override
-     * re-keys lists to 1-based — so the store is driven here through a
-     * test-local subclass mirroring EXACTLY that host repair. That is the
-     * real deploy-time road, not a test convenience.
+     * Venue note, stated honestly: the store now binds by NAME — the
+     * repo's one contract, the shape the sessions repository carries from
+     * phlix-lastfm-010 and this store adopted in the phlix-lastfm-013
+     * conversion — which the pristine vendor `bind()` path prefixes with
+     * `:` and honours without any host repair. The driver below still
+     * mirrors the host's `PhlixMySQLConnection` list re-keying (measured
+     * 2026-12-12: raw 0-based LIST offsets are what a PHP 8 PDOStatement
+     * rejects), so this suite keeps executing on the real deploy-time road
+     * while the store's associative maps pass through it untouched.
      */
     public function test_queue_cipher_wired_at_rest_round_trip_on_the_live_column(): void
     {
@@ -1004,9 +1005,11 @@ final class LastfmSessionsRealDbTest extends TestCase
      * PhlixMySQLConnection subclasses the vendor class and repairs EXACTLY
      * that shape by re-keying lists to 1-based, passing everything else
      * through untouched. Production stores only ever meet that repaired
-     * road, so the live pins here mirror it — deliberately NOT the named-
-     * bind path the session repository takes, because the store's SQL is
-     * positional by shipped design.
+     * road, so the live pins here mirror it. Since the phlix-lastfm-013
+     * conversion the store's SQL is named-bind like the session
+     * repository's, so its associative maps take the pass-through arm of
+     * this override — the re-keying arm stays as the faithful host mirror
+     * for any LIST the suite itself might hand down.
      */
     private function storeConnection(): Connection
     {
@@ -1027,9 +1030,10 @@ final class LastfmSessionsRealDbTest extends TestCase
 
     /**
      * Read a claim row back off the REAL table — the state/attempts/
-     * not_before_at triple the claim law writes. Named binds here (not the
-     * store's positional road): this is the suite's own observation of the
-     * column, not a statement the store issues.
+     * not_before_at triple the claim law writes. Named binds, the same
+     * contract the store itself now carries (S-lastfm-013): this is the
+     * suite's own observation of the column, not a statement the store
+     * issues.
      *
      * @return array<string, mixed>|null
      */

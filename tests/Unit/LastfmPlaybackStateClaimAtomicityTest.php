@@ -133,7 +133,7 @@ final class LastfmPlaybackStateClaimAtomicityTest extends TestCase
 
         $flip = $table->statementMatching("SET state = 'submitting'");
         $this->assertNotNull($flip, 'the drain must flip the row it hands out');
-        $this->assertMatchesRegularExpression("/WHERE session_id = \? AND media_item_id = \?\s+AND state = 'queued'/", $flip, 'the flip is predicated on the state it is allowed to leave');
+        $this->assertMatchesRegularExpression("/WHERE session_id = :session_id AND media_item_id = :media_item_id\s+AND state = 'queued'/", $flip, 'the flip is predicated on the state it is allowed to leave');
 
         $unpredicated = array_values(array_filter(
             $table->statements,
@@ -146,7 +146,7 @@ final class LastfmPlaybackStateClaimAtomicityTest extends TestCase
             'every state-writing UPDATE in the drain and verdict legs carries its state predicate [lastfm-009]',
         );
         $this->assertNotNull(
-            $table->statementMatching('SET state = ?, not_before_at = 0'),
+            $table->statementMatching('SET state = :state, not_before_at = 0'),
             'premise: this scenario writes a verdict to inspect',
         );
     }
@@ -336,7 +336,7 @@ final class SharedClaimTable
     /** @var array<string, array<string, mixed>> pair-keyed rows */
     public array $rows = [];
 
-    /** @var list<array{0: string, 1: list<mixed>}> every statement, whitespace-normalised */
+    /** @var list<array{0: string, 1: array<string, mixed>}> every statement, whitespace-normalised */
     public array $statements = [];
 
     /** @return $this */
@@ -411,7 +411,10 @@ final class ClaimTableConnection extends Connection
     public function query($query = '', $params = null, $fetchmode = PDO::FETCH_ASSOC)
     {
         $sql = (string) preg_replace('/\s+/', ' ', trim((string) $query));
-        $binds = is_array($params) ? array_values($params) : [];
+        // S-lastfm-013 (phlix-lastfm-013): the store binds by name — the
+        // repo's one contract — so the dispatch below reads the associative
+        // map rather than positional slots.
+        $binds = is_array($params) ? $params : [];
         $this->claimTable->statements[] = [$sql, $binds];
 
         if (str_starts_with($sql, 'SELECT session_id, media_item_id')) {
@@ -451,7 +454,7 @@ final class ClaimTableConnection extends Connection
     }
 
     /**
-     * @param list<mixed> $binds
+     * @param array<string, mixed> $binds
      */
     private function applyUpdate(string $sql, array $binds): int
     {
@@ -477,13 +480,13 @@ final class ClaimTableConnection extends Connection
         }
         if (str_contains($sql, "SET state = 'queued'")) {
             $this->claimTable->rows[$pair]['state'] = 'queued';
-            $this->claimTable->rows[$pair]['attempts'] = (int) ($binds[0] ?? 0);
-            $this->claimTable->rows[$pair]['not_before_at'] = (int) ($binds[1] ?? 0);
+            $this->claimTable->rows[$pair]['attempts'] = (int) ($binds['attempts'] ?? 0);
+            $this->claimTable->rows[$pair]['not_before_at'] = (int) ($binds['not_before_at'] ?? 0);
 
             return 1;
         }
-        // The verdict leg binds the state first: SET state = ?, not_before_at = 0
-        $settled = $binds[0] ?? null;
+        // The verdict leg binds the state by name: SET state = :state, not_before_at = 0
+        $settled = $binds['state'] ?? null;
         if (!is_string($settled) || $settled === '') {
             return 0;
         }
@@ -494,17 +497,16 @@ final class ClaimTableConnection extends Connection
     }
 
     /**
-     * @param list<mixed> $binds
+     * @param array<string, mixed> $binds
      */
     private function applyInsertIgnore(string $sql, array $binds): ?int
     {
         preg_match('/VALUES \((.*?)\)/s', $sql, $matches);
         $columns = array_map('trim', explode(',', $matches[1] ?? ''));
-        $bindIndex = 0;
         $row = [];
         foreach ($columns as $column) {
-            if ($column === '?') {
-                $row[] = $binds[$bindIndex++] ?? null;
+            if (str_starts_with($column, ':')) {
+                $row[] = $binds[substr($column, 1)] ?? null;
                 continue;
             }
             // A literal in the VALUES list (`'submitting'`, `0`).
@@ -532,20 +534,15 @@ final class ClaimTableConnection extends Connection
     }
 
     /**
-     * The pair a statement names: whichever binds sit at the `?` slots the
-     * `session_id = ?` / `media_item_id = ?` predicates occupy.
+     * The pair a statement names: the `session_id` / `media_item_id`
+     * entries of its named bind map (S-lastfm-013).
      *
-     * @param list<mixed> $binds
+     * @param array<string, mixed> $binds
      */
     private function pairOf(string $sql, array $binds): ?string
     {
-        $position = strpos($sql, 'session_id = ?');
-        if ($position === false) {
-            return null;
-        }
-        $offset = substr_count(substr($sql, 0, $position), '?');
-        $sessionId = $binds[$offset] ?? null;
-        $mediaItemId = $binds[$offset + 1] ?? null;
+        $sessionId = $binds['session_id'] ?? null;
+        $mediaItemId = $binds['media_item_id'] ?? null;
         if (!is_string($sessionId) || !is_string($mediaItemId)) {
             return null;
         }

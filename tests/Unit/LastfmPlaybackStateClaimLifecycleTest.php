@@ -333,8 +333,8 @@ final class LastfmPlaybackStateClaimLifecycleTest extends TestCase
 
         $ttl = (string) LastfmPlaybackStateStore::CLAIM_TTL_SECONDS;
         $legs = [
-            'the start-pair delete'  => 'DELETE FROM `lastfm_scrobble_claim` WHERE session_id = ?',
-            'the user purge delete'  => 'DELETE FROM `lastfm_scrobble_claim` WHERE user_id = ?',
+            'the start-pair delete'  => 'DELETE FROM `lastfm_scrobble_claim` WHERE session_id = :session_id',
+            'the user purge delete'  => 'DELETE FROM `lastfm_scrobble_claim` WHERE user_id = :user_id',
             'the submit upsert'      => 'INTO `lastfm_scrobble_claim`',
         ];
         foreach ($legs as $label => $needle) {
@@ -453,7 +453,7 @@ final class LifecycleConnection extends Connection
     /** @var array<string, array<string, mixed>> pair-keyed start rows */
     public array $starts = [];
 
-    /** @var list<array{0: string, 1: list<mixed>}> every statement, whitespace-normalised */
+    /** @var list<array{0: string, 1: array<string, mixed>}> every statement, whitespace-normalised */
     public array $statements = [];
 
     /** @var list<string> every statement and verb, in the order they arrived */
@@ -546,7 +546,7 @@ final class LifecycleConnection extends Connection
                 $ordered[] = 'start-upsert';
                 continue;
             }
-            if (str_contains($entry, 'DELETE FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`') && str_contains($entry, 'session_id = ?')) {
+            if (str_contains($entry, 'DELETE FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`') && str_contains($entry, 'session_id = :session_id')) {
                 $ordered[] = 'claim-delete';
             }
         }
@@ -584,7 +584,10 @@ final class LifecycleConnection extends Connection
     public function query($query = '', $params = null, $fetchmode = PDO::FETCH_ASSOC)
     {
         $sql = (string) preg_replace('/\s+/', ' ', trim((string) $query));
-        $binds = is_array($params) ? array_values($params) : [];
+        // S-lastfm-013 (phlix-lastfm-013): the store hands an associative
+        // named-bind map — the repo's one contract — so the dispatch below
+        // reads it by name instead of by positional slot.
+        $binds = is_array($params) ? $params : [];
         $this->statements[] = [$sql, $binds];
         $this->journal[] = $sql;
 
@@ -641,7 +644,7 @@ final class LifecycleConnection extends Connection
     }
 
     /**
-     * @param list<mixed> $binds
+     * @param array<string, mixed> $binds
      *
      * @return list<array<string, mixed>>
      */
@@ -690,19 +693,19 @@ final class LifecycleConnection extends Connection
      * a live duplicate is a no-op (zero affected rows -> the vendor's null),
      * an expired one is rewritten.
      *
-     * @param list<mixed> $binds
+     * @param array<string, mixed> $binds
      */
     private function answerInsert(string $sql, array $binds): ?int
     {
         if (str_contains($sql, 'INSERT INTO `' . CreateLastfmPlaybackStateTable::NAME_START . '`')) {
-            $pair = $binds[0] . '|' . $binds[1];
+            $pair = $binds['session_id'] . '|' . $binds['media_item_id'];
             $wrote = !isset($this->starts[$pair]);
             $this->starts[$pair] = [
-                'session_id'  => (string) $binds[0],
-                'media_item_id' => (string) $binds[1],
-                'user_id'     => (string) $binds[2],
-                'start_ticks' => (int) $binds[3],
-                'started_at'  => (int) $binds[4],
+                'session_id'  => (string) $binds['session_id'],
+                'media_item_id' => (string) $binds['media_item_id'],
+                'user_id'     => (string) $binds['user_id'],
+                'start_ticks' => (int) $binds['start_ticks'],
+                'started_at'  => (int) $binds['started_at'],
                 'updated_at'  => time(),
             ];
 
@@ -714,16 +717,18 @@ final class LifecycleConnection extends Connection
         }
 
         // Column order of the shipped statement; the VALUES list mixes
-        // placeholders with literals, which is what the loop below walks.
-        // The `AS new` row-alias is OPTIONAL here on purpose: the pre-cure
-        // statement had none, and the venue must parse it too so the
-        // red-first run convicts the missing GUARD rather than a parse miss.
+        // named placeholders with literals, which is what the loop below
+        // walks. The `AS new` row-alias is OPTIONAL here on purpose: the
+        // pre-cure statement had none, and the venue must parse it too so
+        // the red-first run convicts the missing GUARD rather than a parse
+        // miss.
         preg_match('/VALUES \((.*?)\)(?: AS new)?/s', $sql, $matches);
         $values = array_map('trim', explode(',', $matches[1] ?? ''));
         $tuple = [];
-        $bindIndex = 0;
         foreach ($values as $value) {
-            $tuple[] = $value === '?' ? ($binds[$bindIndex++] ?? null) : trim($value, "'");
+            $tuple[] = str_starts_with($value, ':')
+                ? ($binds[substr($value, 1)] ?? null)
+                : trim($value, "'");
         }
 
         $pair = (string) ($tuple[0] ?? '') . '|' . (string) ($tuple[1] ?? '');
@@ -776,7 +781,7 @@ final class LifecycleConnection extends Connection
     }
 
     /**
-     * @param list<mixed> $binds
+     * @param array<string, mixed> $binds
      */
     private function answerUpdate(string $sql, array $binds): int
     {
@@ -801,14 +806,14 @@ final class LifecycleConnection extends Connection
         }
         if (str_contains($sql, "SET state = 'queued'")) {
             $this->claims[$pair]['state'] = 'queued';
-            $this->claims[$pair]['attempts'] = (int) ($binds[0] ?? 0);
-            $this->claims[$pair]['not_before_at'] = (int) ($binds[1] ?? 0);
+            $this->claims[$pair]['attempts'] = (int) ($binds['attempts'] ?? 0);
+            $this->claims[$pair]['not_before_at'] = (int) ($binds['not_before_at'] ?? 0);
             $this->claims[$pair]['updated_at'] = time();
 
             return 1;
         }
 
-        $settled = $binds[0] ?? null;
+        $settled = $binds['state'] ?? null;
         if (!is_string($settled) || $settled === '') {
             return 0;
         }
@@ -824,7 +829,7 @@ final class LifecycleConnection extends Connection
      * one law 1 filters, the user-keyed one law 3 filters, and the sweep's
      * pure range delete.
      *
-     * @param list<mixed> $binds
+     * @param array<string, mixed> $binds
      */
     private function answerDelete(string $sql, array $binds): int
     {
@@ -832,14 +837,14 @@ final class LifecycleConnection extends Connection
             return 0;
         }
 
-        if ($this->failOnClaimDelete !== null && str_contains($sql, 'session_id = ?')) {
+        if ($this->failOnClaimDelete !== null && str_contains($sql, 'session_id = :session_id')) {
             throw $this->failOnClaimDelete;
         }
 
         $cutoff = $this->cutoffSeconds($sql);
         $states = $this->deletedStates($sql);
-        $pair = str_contains($sql, 'session_id = ?') ? $this->pairOf($sql, $binds) : null;
-        $user = str_contains($sql, 'user_id = ?') ? (string) ($binds[$this->bindOffset($sql, 'user_id = ?')] ?? '') : null;
+        $pair = str_contains($sql, 'session_id = :session_id') ? $this->pairOf($sql, $binds) : null;
+        $user = str_contains($sql, 'user_id = :user_id') ? (string) ($binds['user_id'] ?? '') : null;
 
         // A delete naming NEITHER a state list NOR the cutoff is
         // unfiltered: it removes every row in its scope, which is exactly
@@ -907,29 +912,16 @@ final class LifecycleConnection extends Connection
     }
 
     /**
-     * @param list<mixed> $binds
+     * @param array<string, mixed> $binds
      */
     private function pairOf(string $sql, array $binds): ?string
     {
-        $position = strpos($sql, 'session_id = ?');
-        if ($position === false) {
-            return null;
-        }
-        $offset = substr_count(substr($sql, 0, $position), '?');
-        $sessionId = $binds[$offset] ?? null;
-        $mediaItemId = $binds[$offset + 1] ?? null;
+        $sessionId = $binds['session_id'] ?? null;
+        $mediaItemId = $binds['media_item_id'] ?? null;
         if (!is_string($sessionId) || !is_string($mediaItemId)) {
             return null;
         }
 
         return $sessionId . '|' . $mediaItemId;
-    }
-
-    /** Which `?` slot the named predicate occupies. */
-    private function bindOffset(string $sql, string $predicate): int
-    {
-        $position = strpos($sql, $predicate);
-
-        return $position === false ? 0 : substr_count(substr($sql, 0, $position), '?');
     }
 }

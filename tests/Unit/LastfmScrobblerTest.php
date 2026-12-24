@@ -3071,7 +3071,7 @@ final class LastfmScrobblerTest extends TestCase
             public function query($query = '', $params = null, $fetchmode = PDO::FETCH_ASSOC)
             {
                 $sql = (string) $query;
-                $this->statements[] = [$sql, is_array($params) ? array_values($params) : []];
+                $this->statements[] = [$sql, is_array($params) ? $params : []];
                 if (!str_contains($sql, 'SELECT')) {
                     // vendor workerman/mysql answers a write with the
                     // affected-row COUNT, and the drain's ownership flip
@@ -3107,10 +3107,10 @@ final class LastfmScrobblerTest extends TestCase
 
         $terminal = array_values(array_filter(
             $db->statements,
-            static fn (array $call): bool => str_contains($call[0], 'SET state = ?') && ($call[1][0] ?? null) === 'terminal',
+            static fn (array $call): bool => str_contains($call[0], 'SET state = :state') && ($call[1]['state'] ?? null) === 'terminal',
         ));
         $this->assertCount(1, $terminal, 'the refused row took its terminal verdict at the store, once');
-        $this->assertSame(['s-corrupt', 'm-corrupt'], [$terminal[0][1][1] ?? null, $terminal[0][1][2] ?? null]);
+        $this->assertSame(['s-corrupt', 'm-corrupt'], [$terminal[0][1]['session_id'] ?? null, $terminal[0][1]['media_item_id'] ?? null]);
     }
 
     /** @return callable(string): ?array<string, mixed> */

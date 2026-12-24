@@ -55,7 +55,13 @@ use Workerman\MySQL\Connection;
  * back into the retry queue.
  *
  * Row narrowing follows the {@see LastfmSessionRepository} house idiom:
- * positional `?` binds, defensive `is_array`/`is_string` guards on
+ * named `:placeholder` binds with associative params arrays — the repo's
+ * named-bind law, the one bind shape correct on BOTH roads (the pristine
+ * vendor `bind()` prefixes each string key with `:`; the host's
+ * `PhlixMySQLConnection` re-keys only LIST arrays to the 1-based offsets
+ * PHP 8 demands and passes associative arrays through untouched)
+ * (phlix-lastfm-010, S-lastfm-11; this store's conversion is
+ * phlix-lastfm-013) — defensive `is_array`/`is_string` guards on
  * every fetched column (emulated prepares can hand back stringified
  * scalars), shaped-array returns.
  *
@@ -134,13 +140,20 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
     private LoggerInterface $logger;
 
     /**
-     * @param Connection $db MySQL connection. The store's SQL is positional
-     *     `?`-bound by shipped design, which only the host's
-     *     `PhlixMySQLConnection` road can execute (its override re-keys
-     *     bind lists to the 1-based offsets PHP 8 demands; the pristine
-     *     vendor class feeds raw 0-based offsets that PDOStatement
-     *     rejects — measured 2026-12-12). Production stores only ever
-     *     meet that repaired binding.
+     * @param Connection $db MySQL connection — the pristine `workerman/mysql`
+     *     class or the host's `PhlixMySQLConnection` subclass (phlix-server
+     *     `src/Common/Database/`), which extends it. Both honour ONE bind
+     *     contract, and every statement in this store keeps it (the
+     *     phlix-lastfm-013 conversion, following the law
+     *     {@see LastfmSessionRepository} carries from phlix-lastfm-010): an
+     *     associative params array against named `:placeholders`. The
+     *     vendor `bindMore()` → `bind()` path prefixes each string key with
+     *     `:` (key `session_id` binds `:session_id`); the pristine LIST
+     *     path instead feeds `bindParam()` raw 0-based offsets that a PHP 8
+     *     PDOStatement rejects outright (measured 2026-12-12), and the host
+     *     override repairs ONLY that shape (re-keying lists to 1-based)
+     *     while passing associative arrays through untouched. Named binds
+     *     are thus the one form correct on both roads.
      * @param TokenCipherInterface|null $cipher Optional at-rest cipher for
      *     the queued session key (the phlix-shared v0.60.0 SSOT contract,
      *     same seam shape as {@see LastfmSessionRepository}). Null — the
@@ -199,18 +212,24 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
             $this->db->query(
                 'INSERT INTO `' . CreateLastfmPlaybackStateTable::NAME_START . '`
                     (session_id, media_item_id, user_id, start_ticks, started_at)
-                 VALUES (?, ?, ?, ?, ?) AS new
+                 VALUES (:session_id, :media_item_id, :user_id, :start_ticks, :started_at) AS new
                  ON DUPLICATE KEY UPDATE user_id = new.user_id,
                                          start_ticks = new.start_ticks,
                                          started_at = new.started_at',
-                [$sessionId, $mediaItemId, $userId, max(0, $startTicks), $startedAt],
+                [
+                    'session_id'    => $sessionId,
+                    'media_item_id' => $mediaItemId,
+                    'user_id'       => $userId,
+                    'start_ticks'   => max(0, $startTicks),
+                    'started_at'    => $startedAt,
+                ],
             );
 
             $this->db->query(
                 'DELETE FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`
-                 WHERE session_id = ? AND media_item_id = ?
+                 WHERE session_id = :session_id AND media_item_id = :media_item_id
                    AND (state IN (\'done\', \'terminal\') OR updated_at < ' . self::TTL_CUTOFF_SQL . ')',
-                [$sessionId, $mediaItemId],
+                ['session_id' => $sessionId, 'media_item_id' => $mediaItemId],
             );
 
             $this->db->commitTrans();
@@ -228,9 +247,9 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
     {
         $rows = $this->db->query(
             'SELECT start_ticks, started_at FROM `' . CreateLastfmPlaybackStateTable::NAME_START . '`
-             WHERE session_id = ? AND media_item_id = ?
+             WHERE session_id = :session_id AND media_item_id = :media_item_id
                AND updated_at >= ' . self::TTL_CUTOFF_SQL,
-            [$sessionId, $mediaItemId],
+            ['session_id' => $sessionId, 'media_item_id' => $mediaItemId],
         );
 
         if (!is_array($rows) || count($rows) === 0) {
@@ -303,7 +322,7 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
         return $this->db->query(
             'INSERT IGNORE INTO `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`
                 (session_id, media_item_id, user_id, state, session_key, track, artist, album, scrobble_timestamp, attempts, not_before_at)
-             VALUES (?, ?, ?, \'submitting\', ?, ?, ?, ?, ?, 0, 0) AS new
+             VALUES (:session_id, :media_item_id, :user_id, \'submitting\', :session_key, :track, :artist, :album, :scrobble_timestamp, 0, 0) AS new
              ON DUPLICATE KEY UPDATE
                  user_id            = IF(' . $expired . ', new.user_id, ' . $claim . 'user_id),
                  state              = IF(' . $expired . ', new.state, ' . $claim . 'state),
@@ -315,7 +334,16 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
                  attempts           = IF(' . $expired . ', new.attempts, ' . $claim . 'attempts),
                  not_before_at      = IF(' . $expired . ', new.not_before_at, ' . $claim . 'not_before_at),
                  updated_at         = IF(' . $expired . ', NOW(), ' . $claim . 'updated_at)',
-            [$sessionId, $mediaItemId, $userId, $stored, $track, $artist, $album, $timestamp],
+            [
+                'session_id'         => $sessionId,
+                'media_item_id'      => $mediaItemId,
+                'user_id'            => $userId,
+                'session_key'        => $stored,
+                'track'              => $track,
+                'artist'             => $artist,
+                'album'              => $album,
+                'scrobble_timestamp' => $timestamp,
+            ],
         ) !== null;
     }
 
@@ -323,9 +351,9 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
     {
         $rows = $this->db->query(
             'SELECT state FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`
-             WHERE session_id = ? AND media_item_id = ?
+             WHERE session_id = :session_id AND media_item_id = :media_item_id
                AND updated_at >= ' . self::TTL_CUTOFF_SQL,
-            [$sessionId, $mediaItemId],
+            ['session_id' => $sessionId, 'media_item_id' => $mediaItemId],
         );
 
         if (!is_array($rows) || count($rows) === 0) {
@@ -352,10 +380,15 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
     {
         $this->db->query(
             'UPDATE `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`
-             SET state = \'queued\', attempts = ?, not_before_at = ?
-             WHERE session_id = ? AND media_item_id = ?
+             SET state = \'queued\', attempts = :attempts, not_before_at = :not_before_at
+             WHERE session_id = :session_id AND media_item_id = :media_item_id
                AND state = \'submitting\'',
-            [$attempts, $notBeforeAt, $sessionId, $mediaItemId],
+            [
+                'attempts'      => $attempts,
+                'not_before_at' => $notBeforeAt,
+                'session_id'    => $sessionId,
+                'media_item_id' => $mediaItemId,
+            ],
         );
     }
 
@@ -372,8 +405,8 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
     public function releaseClaim(string $sessionId, string $mediaItemId): void
     {
         $this->db->query(
-            'DELETE FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '` WHERE session_id = ? AND media_item_id = ?',
-            [$sessionId, $mediaItemId],
+            'DELETE FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '` WHERE session_id = :session_id AND media_item_id = :media_item_id',
+            ['session_id' => $sessionId, 'media_item_id' => $mediaItemId],
         );
     }
 
@@ -594,9 +627,9 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
     {
         $this->db->query(
             'DELETE FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`
-             WHERE user_id = ?
+             WHERE user_id = :user_id
                AND (state IN (\'queued\', \'submitting\') OR updated_at < ' . self::TTL_CUTOFF_SQL . ')',
-            [$userId],
+            ['user_id' => $userId],
         );
     }
 
@@ -640,9 +673,9 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
         $affected = $this->db->query(
             'UPDATE `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`
              SET state = \'submitting\'
-             WHERE session_id = ? AND media_item_id = ?
+             WHERE session_id = :session_id AND media_item_id = :media_item_id
                AND state = \'queued\'',
-            [$sessionId, $mediaItemId],
+            ['session_id' => $sessionId, 'media_item_id' => $mediaItemId],
         );
 
         return is_numeric($affected) && (int) $affected === 1;
@@ -709,10 +742,10 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
     {
         $this->db->query(
             'UPDATE `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`
-             SET state = ?, not_before_at = 0
-             WHERE session_id = ? AND media_item_id = ?
+             SET state = :state, not_before_at = 0
+             WHERE session_id = :session_id AND media_item_id = :media_item_id
                AND state = \'submitting\'',
-            [$state, $sessionId, $mediaItemId],
+            ['state' => $state, 'session_id' => $sessionId, 'media_item_id' => $mediaItemId],
         );
     }
 
