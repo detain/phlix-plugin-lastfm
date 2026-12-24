@@ -304,9 +304,12 @@ final class LastfmSessionsRealDbTest extends TestCase
     }
 
     /**
-     * The S-19 down() contract, executed live: the uninstall legs drop
-     * every table the runner creates, the data goes with them, and a
-     * re-applied runner recreates the schema from scratch.
+     * The S-lastfm-004 down() contract, executed live: the sessions
+     * uninstall leg is a NO-OP (the table is host-owned — a plugin
+     * uninstall must never destroy it or its rows), while the playback
+     * leg drops exactly the two plugin-owned tables. A re-applied runner
+     * recreates the full schema and the host-owned session row is still
+     * there — untouched by both legs.
      */
     public function test_down_drops_the_schema_and_a_reapplied_runner_recreates_it(): void
     {
@@ -319,12 +322,19 @@ final class LastfmSessionsRealDbTest extends TestCase
 
         (new CreateLastfmSessionsTable())->down(self::db());
         (new CreateLastfmPlaybackStateTable())->down(self::db());
-        self::assertSame([], $this->showTables(), 'down() must drop every table the final set creates — S-19 uninstall contract executed against a live server');
+        self::assertSame(
+            ['lastfm_sessions'],
+            $this->showTables(),
+            'the plugin uninstall legs may drop ONLY the plugin-owned tables — lastfm_sessions is host-owned and must survive both down() calls (S-lastfm-004, phlix-lastfm-028)'
+        );
+        self::assertIsArray(
+            $repo->findByUserId($uid),
+            'the host-owned table keeps its rows across the plugin down() legs — no plugin path drops it'
+        );
 
         $this->ensureSchema();
         self::assertSame(self::sortedTables(), $this->showTables(), 'the runner must recreate the full schema after uninstall legs');
-        self::assertNull($repo->findByUserId($uid), 'a DROP is real, not stale metadata: the old row must be gone');
-        self::assertSame(0, $this->countSessions(), 'recreated lastfm_sessions must be empty — data does not survive the drop');
+        self::assertSame(1, $this->countSessions(), 'the session row outlives the playback-table drop — the host-owned data was never touched');
     }
 
     /**

@@ -316,7 +316,7 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
             $sessions,
             $resolveTrack,
             $this->logger,
-            $this->makeSchemaEnsurer($container),
+            $this->makeSchemaEnsurer($container, $playbackState),
             $playbackState,
             $deferredDispatch,
         );
@@ -330,11 +330,20 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * Data lifecycle, kept explicit: disabling drops NOTHING. Session
      * rows are removed per-user by disconnect (the scrobbler calls
      * {@see LastfmSessionRepository::delete()}), and whole-table removal
-     * belongs to the host's uninstall rollback, which can apply this
-     * plugin's {@see \Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable::down()}
-     * (replay-safe `DROP TABLE IF EXISTS`). Plugin runtime never drops
-     * the table: the host mirrors its shape, and enable/disable toggles
-     * must not destroy members' session keys.
+     * belongs to the host's uninstall rollback — which today performs
+     * zero table handling and invokes no migration down() at all
+     * (finding phlix-lastfm-003, stated honestly per S-lastfm-004). The
+     * plugin's own uninstall legs exist for that future wiring:
+     * {@see \Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmPlaybackStateTable::down()}
+     * drops the two plugin-owned tables, while
+     * {@see \Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable::down()}
+     * is a deliberate no-op because `lastfm_sessions` is host-owned.
+     * Plugin runtime never drops either table: the host mirrors the
+     * sessions shape, and enable/disable toggles must not destroy
+     * members' session keys. The durable rows a reinstall inherits in
+     * the meantime are detected at the deferred schema-ensure — kept +
+     * warned by default, deleted only behind the `cleanup_orphan_state`
+     * opt-in (see {@see self::handleOrphanDurableState()}).
      *
      * Pending scrobbles get a disposition line (018): durable queued rows
      * survive for any worker's next drain; in-process queue entries die
@@ -822,14 +831,42 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * by the scrobbler's handler boundary, so the worst case is one dropped
      * event plus its warning line.
      *
+     * S-lastfm-004 (finding phlix-lastfm-003): once the ensure has
+     * succeeded — the tables provably exist — the closure runs the
+     * enable-time orphan leg over the durable store handed in. The host's
+     * uninstall performs zero table handling (no down() is ever invoked),
+     * so a reinstall can inherit the previous install's playback-state
+     * rows, whose stale `done`/`terminal` verdicts silently suppress new
+     * identical listens until the 24 h TTL sweep. Detection warns by
+     * default; rows are deleted ONLY behind the explicit
+     * `cleanup_orphan_state` opt-in (see
+     * {@see self::handleOrphanDurableState()}). It rides the ensure leg
+     * rather than `onEnable()` itself because that is where the repo's
+     * boot-safety law permits a query, and it is contained: an orphan-leg
+     * throw never unwinds a succeeded schema ensure.
+     *
+     * @param (LastfmPlaybackStateStore|null) $playbackState the durable
+     *        store resolved by {@see self::resolvePlaybackState()}, or
+     *        null when this host runs process-local.
+     *
      * @return callable(): void
      */
-    private function makeSchemaEnsurer(ContainerInterface $container): callable
+    private function makeSchemaEnsurer(ContainerInterface $container, ?LastfmPlaybackStateStore $playbackState): callable
     {
         $logger = $this->logger;
-        return static function () use ($container, $logger): void {
+        $handleOrphans = function () use ($playbackState): void {
+            $this->handleOrphanDurableState($playbackState);
+        };
+
+        return static function () use ($container, $logger, $handleOrphans): void {
             if (!$container->has(LastfmMigrationRunner::class)) {
                 $logger->debug('Last.fm migration runner not registered in container, skipping');
+
+                // No runner means "schema managed elsewhere" — the tables
+                // are already the host's business, so the orphan leg still
+                // runs (it needs only the store, not the runner).
+                $handleOrphans();
+
                 return;
             }
             try {
@@ -843,8 +880,74 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
                 );
                 throw $e;
             }
+            $handleOrphans();
             $logger->debug('Last.fm migrations completed (deferred, first-use)');
         };
+    }
+
+    /**
+     * Enable-time orphan leg (S-lastfm-004, finding phlix-lastfm-003).
+     *
+     * The migration `down()` legs cannot be relied on for cleanup: the
+     * host's uninstall path does zero table handling and never invokes
+     * them, and the sessions `down()` is deliberately a no-op because
+     * `lastfm_sessions` is host-owned (see
+     * {@see \Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable::down()}).
+     * A box that uninstalled and reinstalled this plugin therefore wakes
+     * up holding the previous install's `lastfm_playback_start` /
+     * `lastfm_scrobble_claim` rows. That is not merely untidy: a stale
+     * `done` or `terminal` verdict on a (session, item) pair makes the
+     * scrobbler refuse the identical listen, and the refusal is silent —
+     * it clears only when the 24 h TTL ages the row out.
+     *
+     * Posture, per the acceptance rule: default KEEP + warn. The warning
+     * names both row counts and the opt-in that would clear them, so the
+     * operator sees the condition instead of its symptom. Only when
+     * `cleanup_orphan_state` is explicitly true does this delete, and
+     * what it deletes is the plugin's OWN two tables and nothing else —
+     * never `lastfm_sessions`.
+     *
+     * Contained by design: this leg is housekeeping on top of a
+     * succeeded schema ensure, so a throw here is logged and swallowed
+     * rather than re-thrown — re-throwing would reset the scrobbler's
+     * one-shot guard and replay the DDL legs on the next event.
+     */
+    private function handleOrphanDurableState(?LastfmPlaybackStateStore $store): void
+    {
+        if (!$store instanceof LastfmMysqlPlaybackStateStore) {
+            // Process-local hosts keep no durable rows, and a foreign
+            // store implementation has no orphan vocabulary this plugin
+            // owns. Nothing to detect, nothing to delete.
+            return;
+        }
+
+        try {
+            $counts = $store->durableStateRowCounts();
+            $orphanRows = $counts['claim'] + $counts['start'];
+            if ($orphanRows === 0) {
+                return;
+            }
+
+            if (!$this->config->cleanupOrphanState) {
+                $this->logger->warning('Last.fm durable playback state from a previous install detected — rows kept (set cleanup_orphan_state=true to delete them; stale verdicts suppress identical listens until the 24h TTL)', [
+                    'claim_rows'   => $counts['claim'],
+                    'start_rows'   => $counts['start'],
+                ]);
+
+                return;
+            }
+
+            $deleted = $store->clearAllDurableState();
+            $this->logger->warning('Last.fm cleared durable playback state left by a previous install (cleanup_orphan_state opt-in)', [
+                'rows_deleted' => $deleted,
+                'claim_rows'   => $counts['claim'],
+                'start_rows'   => $counts['start'],
+            ]);
+        } catch (\Throwable $t) {
+            $this->logger->warning('Last.fm orphan-state leg failed — playback state left untouched', [
+                'error' => LogSafety::boundedMessage($t),
+            ]);
+        }
     }
 
     /**

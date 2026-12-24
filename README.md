@@ -401,9 +401,20 @@ boot-safe — it only wires collaborators and subscribes events — so the
 `LastfmScrobbler` invokes the deferred `LastfmMigrationRunner` closure.
 The runner also reconciles a legacy `CHAR(36)` `user_id` column to the
 canonical `VARCHAR(36)` host shape (replay-safe, fires at most once). Only
-per-user session keys are persisted; disabling the plugin removes nothing,
-and dropping the table is an uninstall-time action performed by the host's
-rollback through the migration's `down()` leg.
+per-user session keys are persisted; disabling the plugin removes nothing.
+Uninstall truth, stated honestly: the host's uninstall path performs zero
+table handling and never invokes the migrations' `down()` legs, so no
+plugin table is dropped by uninstall today. `down()` exists for a future
+host rollback and drops only the two plugin-owned tables
+(`lastfm_playback_start`, `lastfm_scrobble_claim`); the sessions `down()`
+is a deliberate no-op because `lastfm_sessions` is host-owned. Because
+nothing drops the plugin's durable state, a reinstall can inherit the
+previous install's rows, whose stale `done`/`terminal` verdicts suppress
+identical new listens until the 24 h TTL ages them out. The enable-time
+(orphan) leg detects this and by default keeps the rows and logs one
+warning naming the counts; set the `cleanup_orphan_state` setting (off by
+default) to have the plugin delete its own durable rows when such orphans
+are found. It never touches `lastfm_sessions`.
 
 ## License
 

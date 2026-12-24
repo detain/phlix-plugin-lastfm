@@ -37,8 +37,13 @@ use Workerman\MySQL\Connection;
  * Both are CREATE IF NOT EXISTS (replay-safe) behind the runner's
  * SHOW TABLES pre-check. There is NO host mirror of either table —
  * they are plugin-owned state, registered as non-mirrored in
- * LastfmMigrationsParityTest's roster. down() drops both; that is the
- * uninstall leg the host invokes and nothing else ever calls it.
+ * LastfmMigrationsParityTest's roster. down() drops both: these two are
+ * exactly the plugin-only tables the uninstall leg may remove (see the
+ * ownership rule restated on {@see self::down()}). The claim is also
+ * honest about its caller: the host's current uninstall path performs
+ * zero table handling and invokes no down() at all (finding
+ * phlix-lastfm-003), so today only tests reach this method — plugin
+ * runtime never does, since `onDisable()` releases memory only.
  *
  * The claim table carries `idx_claim_updated_at (updated_at)` (phlix-
  * lastfm-010): the TTL sweep in {@see \Phlix\Plugins\Scrobbler\Lastfm\LastfmMysqlPlaybackStateStore::sweepExpired()}
@@ -255,6 +260,22 @@ final class CreateLastfmPlaybackStateTable implements MigrationInterface
 
     /**
      * Drop both tables (uninstall leg only, replay-safe).
+     *
+     * Ownership rule, stated on both down() legs (S-lastfm-004, finding
+     * phlix-lastfm-028): these two tables are PLUGIN-owned — there is no
+     * host mirror of either — so they are the only tables a plugin
+     * uninstall leg may drop. The host-owned `lastfm_sessions` table is
+     * never dropped here, and
+     * {@see \Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable::down()}
+     * is a no-op for exactly that reason.
+     *
+     * Caller truth, stated honestly (finding phlix-lastfm-003): the
+     * host's current uninstall path performs zero table handling and
+     * invokes no down() at all; today only tests reach this method. If
+     * the host later wires uninstall to these legs (the host-side half
+     * of the finding), this is the leg that removes the plugin's own
+     * durable state. Plugin runtime never drops anything: `onDisable()`
+     * releases memory only.
      */
     public function down(Connection $db): void
     {

@@ -322,10 +322,15 @@ final class LastfmMigrationRunnerTest extends TestCase
     }
 
     /**
-     * down() is the uninstall leg: replay-safe DROP TABLE IF EXISTS, and
-     * a double call is safe (the IF EXISTS spelling guarantees).
+     * S-lastfm-004 (finding phlix-lastfm-028): the sessions table is
+     * HOST-owned (server migration 089 origin, legacy host writers), so
+     * the plugin's uninstall leg for it must issue ZERO queries — no
+     * `DROP TABLE lastfm_sessions` anywhere. A future host that wires
+     * uninstall to the migration legs must not find non-plugin data
+     * destroyed by this plugin. RED on the pre-cure down() (which issued
+     * the drop twice).
      */
-    public function testDownDropsTableIdempotently(): void
+    public function testSessionsDownNeverDropsTheHostOwnedTable(): void
     {
         $queries = [];
         $conn = $this->createMock(\Workerman\MySQL\Connection::class);
@@ -335,11 +340,10 @@ final class LastfmMigrationRunnerTest extends TestCase
         $migration->down($conn);
         $migration->down($conn);
 
-        self::assertSame(
-            ['DROP TABLE IF EXISTS `lastfm_sessions`', 'DROP TABLE IF EXISTS `lastfm_sessions`'],
-            $queries,
-            'down() must issue only the replay-safe drop',
-        );
+        self::assertSame([], $queries, 'down() is a documented no-op on the host-owned table — it must issue zero queries');
+        foreach ($queries as $sql) {
+            self::assertStringNotContainsString('DROP TABLE', $sql, 'the sessions uninstall leg must never reference a DROP');
+        }
     }
 
     /** The fresh-install DDL must not carry the retired display column or its index. */

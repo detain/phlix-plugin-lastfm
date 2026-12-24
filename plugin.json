@@ -37,6 +37,14 @@
             "description": "The \"Shared secret\" shown next to your API key on your Last.fm API accounts page. Used to sign authenticated requests. The scrobbler signs with this secret only from this dialog; if it diverges from the legacy global lastfm.shared_secret host overlay, scrobbles fail with Last.fm error 13 (INVALID_SIGNATURE).",
             "link": "https://www.last.fm/api/accounts",
             "link_text": "Your Last.fm API accounts"
+        },
+        "cleanup_orphan_state": {
+            "type": "boolean",
+            "default": false,
+            "required": false,
+            "tier": "advanced",
+            "label": "Delete orphaned playback state on enable",
+            "description": "Opt-in. The host's uninstall never drops this plugin's tables, so a reinstall can find the previous install's durable scrobble state (resume offsets + claim verdicts); stale verdicts silently suppress new identical listens until the 24h TTL. Default OFF: orphans are kept and the enable logs one warning naming the counts. Turn ON to have the plugin DELETE all rows of its own two tables (lastfm_playback_start, lastfm_scrobble_claim) when such orphans are detected. Never touches the host-owned lastfm_sessions table."
         }
     }
 }

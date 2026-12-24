@@ -401,6 +401,82 @@ final class LastfmPlaybackStateClaimLifecycleTest extends TestCase
         $this->assertSame('sk-secret', $cipher->decrypt((string) $row['session_key']), 'and the column value opens under the very cipher that wrote it');
         $this->assertStringNotContainsString('sk-secret', serialize($db->statements), 'the plaintext key never reaches the server on any leg');
     }
+
+    /**
+     * Law 5 (S-lastfm-004, finding phlix-lastfm-003): the stale rows a
+     * REINSTALL inherits really do suppress a new listen, and the opt-in
+     * cleanup is what un-suppresses them.
+     *
+     * The host's uninstall drops no plugin table and invokes no down(),
+     * so the previous install's verdict row is still standing when the
+     * plugin comes back. This scenario walks exactly that state: a `done`
+     * row for the pair, then a fresh identical listen. Before the cleanup
+     * the read reports the inherited verdict and the submit leg loses the
+     * pair — the silent suppression the finding names. After
+     * `clearAllDurableState()` the same listen wins its claim, which is
+     * the whole point of the opt-in arm.
+     */
+    public function testAnInheritedVerdictSuppressesANewListenUntilTheOptInCleanupRuns(): void
+    {
+        $db = new LifecycleConnection();
+        $db->seedClaim('s-reinstall', 'm-reinstall', 'u-1', 'done', 1, 0);
+        $store = new LastfmMysqlPlaybackStateStore($db);
+
+        $this->assertSame(
+            'done',
+            $store->readClaimState('s-reinstall', 'm-reinstall'),
+            'the reinstall inherits the previous install verdict — this is the stale state the finding is about',
+        );
+        $this->assertFalse(
+            $store->claimPair('s-reinstall', 'm-reinstall', 'u-1', 'sk-new', 'Track', 'Artist', null, 1765000000),
+            'and the new identical listen is silently suppressed by it [lastfm-003]',
+        );
+
+        $removed = $store->clearAllDurableState();
+        $this->assertSame(1, $removed, 'the opt-in cleanup reports the rows it removed');
+        $this->assertNull(
+            $store->readClaimState('s-reinstall', 'm-reinstall'),
+            'after the cleanup no inherited verdict stands',
+        );
+        $this->assertTrue(
+            $store->claimPair('s-reinstall', 'm-reinstall', 'u-1', 'sk-new', 'Track', 'Artist', null, 1765000000),
+            'so the new claim is admitted — a reinstall must not lose listens to rows it never made [lastfm-003]',
+        );
+        $this->assertSame(
+            'sk-new',
+            $db->claimRow('s-reinstall', 'm-reinstall')['session_key'] ?? null,
+            'the fresh submit tuple is the one that stands, not the old one',
+        );
+
+        // Ownership law: the cleanup names ONLY the plugin's own tables.
+        foreach ($db->statements as [$sql, $_]) {
+            $this->assertStringNotContainsString('`lastfm_sessions`', $sql, 'the host-owned sessions table is never part of the plugin cleanup [lastfm-028]');
+        }
+    }
+
+    /**
+     * Scope guard: the cleanup is unfiltered BY DESIGN (an operator
+     * commanded it), so it must never be reachable from a routine write.
+     * A plain recordStart leaves an unrelated pair's rows standing.
+     */
+    public function testTheCleanupIsNotReachableFromARoutineWrite(): void
+    {
+        $db = new LifecycleConnection();
+        $db->seedClaim('s-other', 'm-other', 'u-9', 'done', 1, 0);
+        $store = new LastfmMysqlPlaybackStateStore($db);
+
+        $store->recordStart('s-mine', 'm-mine', 'u-1', 100, time());
+
+        $this->assertIsArray($db->claimRow('s-other', 'm-other'), 'a routine start never sweeps another pair away — only clearAllDurableState() does, and only on command');
+        $this->assertSame(
+            [],
+            array_values(array_filter(
+                $db->statementsMatching('DELETE FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`'),
+                static fn (string $sql): bool => !str_contains($sql, 'WHERE'),
+            )),
+            'no WHERE-less delete on a routine write path [lastfm-003]',
+        );
+    }
 }
 
 /**
@@ -684,6 +760,20 @@ final class LifecycleConnection extends Connection
             return array_slice($due, 0, $limit);
         }
 
+        // S-lastfm-004 orphan detection: a WHERE-less `SELECT COUNT(*) AS n
+        // FROM <table>` is the enable-time census over each plugin-owned
+        // table. It deliberately ignores the TTL — a row a read can no
+        // longer see still owns its pair key, so it is exactly the stale
+        // state a reinstall inherits and must be counted.
+        if (preg_match('/^SELECT COUNT\(\*\) AS n FROM `([^`]+)`$/', $sql, $m) === 1) {
+            $table = $m[1];
+            $rows = $table === CreateLastfmPlaybackStateTable::NAME_CLAIM
+                ? $this->claims
+                : ($table === CreateLastfmPlaybackStateTable::NAME_START ? $this->starts : []);
+
+            return [['n' => count($rows)]];
+        }
+
         return [];
     }
 
@@ -837,6 +927,29 @@ final class LifecycleConnection extends Connection
      */
     private function answerDelete(string $sql, array $binds): int
     {
+        // S-lastfm-004 opt-in orphan cleanup: a WHERE-less
+        // `DELETE FROM <table>` empties one whole plugin-owned table.
+        // It is distinct from the sweep's housekeeping delete, which
+        // always names `WHERE updated_at < …`, and from the pair- and
+        // user-keyed deletes, which name their binds — so the anchor is
+        // the absence of a WHERE, never a guess about intent.
+        if (preg_match('/^DELETE FROM `([^`]+)`$/', $sql, $m) === 1) {
+            if ($m[1] === CreateLastfmPlaybackStateTable::NAME_CLAIM) {
+                $removed = count($this->claims);
+                $this->claims = [];
+
+                return $removed;
+            }
+            if ($m[1] === CreateLastfmPlaybackStateTable::NAME_START) {
+                $removed = count($this->starts);
+                $this->starts = [];
+
+                return $removed;
+            }
+
+            return 0;
+        }
+
         if (!str_contains($sql, 'DELETE FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`')) {
             return 0;
         }

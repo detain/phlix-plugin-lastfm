@@ -34,11 +34,19 @@ final class LastfmConfig
      * @param string $apiKey       Last.fm API key.
      * @param string $sharedSecret Shared secret used for `api_sig`.
      * @param bool   $enabled      Whether the plugin is enabled.
+     * @param bool   $cleanupOrphanState S-lastfm-004 opt-in: when true, an
+     *        enable that finds durable playback-state rows left behind by a
+     *        previous install DELETES them; the default false keeps them and
+     *        only warns. The host's uninstall path drops no plugin tables,
+     *        so a reinstall otherwise adopts stale rows whose `done`/
+     *        `terminal` verdicts silently suppress new identical listens
+     *        until the 24 h TTL sweep.
      */
     public function __construct(
         public readonly string $apiKey,
         public readonly string $sharedSecret,
         public readonly bool $enabled = false,
+        public readonly bool $cleanupOrphanState = false,
     ) {
     }
 
@@ -63,11 +71,13 @@ final class LastfmConfig
             apiKey: is_string($config['api_key'] ?? null) ? $config['api_key'] : '',
             sharedSecret: is_string($config['shared_secret'] ?? null) ? $config['shared_secret'] : '',
             enabled: self::parseEnabled($config['enabled'] ?? false),
+            cleanupOrphanState: self::parseEnabled($config['cleanup_orphan_state'] ?? false),
         );
     }
 
     /**
-     * Parse the raw `enabled` setting into a bool without loose comparison.
+     * Parse a raw boolean setting (`enabled`, `cleanup_orphan_state`) into
+     * a bool without loose comparison.
      *
      * A bool passes through; scalars go through
      * {@see filter_var()} with FILTER_VALIDATE_BOOLEAN (so 'true'/'1'/'on'/'yes'

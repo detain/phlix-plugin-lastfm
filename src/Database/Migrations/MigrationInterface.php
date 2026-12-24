@@ -29,9 +29,15 @@ interface MigrationInterface
     /**
      * Reverse the migration using the given Workerman MySQL connection.
      *
-     * The uninstall leg: invoked by the host's rollback path (and tests),
-     * never by plugin runtime — enable/disable must not destroy data.
-     * Implementations must be replay-safe (e.g. `IF EXISTS` spelling).
+     * The uninstall leg: it must never be invoked by plugin runtime —
+     * enable/disable must not destroy data. State the caller honestly
+     * (S-lastfm-004, finding phlix-lastfm-003): the host's current
+     * uninstall path performs zero table handling and invokes no down()
+     * at all, so today implementations are reached only by tests. An
+     * implementation drops NOTHING that it does not own: a table whose
+     * provenance is host-owned (mirrored shape) is a documented no-op
+     * leg, and only plugin-owned tables may be dropped. Implementations
+     * must be replay-safe (e.g. `IF EXISTS` spelling).
      *
      * @param \Workerman\MySQL\Connection $db
      */

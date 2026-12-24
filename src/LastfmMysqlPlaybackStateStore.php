@@ -679,6 +679,76 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
     }
 
     /**
+     * Row census of both plugin-owned durable tables (S-lastfm-004
+     * enable-time orphan detection). Two plain COUNTs — the detection
+     * leg is housekeeping, never a hot path, and it deliberately does
+     * NOT apply the TTL cutoff: a row a read can no longer see still
+     * occupies its pair key until swept, so it is exactly the stale
+     * state a reinstall inherits. The host-owned `lastfm_sessions`
+     * table is never counted here, mirroring the down() ownership rule.
+     *
+     * @return array{claim: int, start: int} rows per plugin-owned table;
+     *     an unreadable driver answer counts as 0.
+     */
+    public function durableStateRowCounts(): array
+    {
+        $count = static function (mixed $rows): int {
+            if (!is_array($rows) || $rows === [] || !is_array($rows[0])) {
+                return 0;
+            }
+
+            $n = reset($rows[0]);
+
+            return is_numeric($n) ? (int) $n : 0;
+        };
+
+        return [
+            'claim' => $count($this->db->query('SELECT COUNT(*) AS n FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`')),
+            'start' => $count($this->db->query('SELECT COUNT(*) AS n FROM `' . CreateLastfmPlaybackStateTable::NAME_START . '`')),
+        ];
+    }
+
+    /**
+     * Opt-in orphan cleanup (S-lastfm-004, finding phlix-lastfm-003):
+     * remove EVERY row of both plugin-owned playback-state tables and
+     * report how many rows were deleted.
+     *
+     * This is the plugin half of the reinstall hazard the finding names:
+     * the host's uninstall path performs zero table handling (no down()
+     * is ever invoked — see the migration docblocks), so a
+     * uninstall→reinstall leaves the previous install's
+     * `lastfm_playback_start` / `lastfm_scrobble_claim` rows standing.
+     * A stale `done`/`terminal` verdict then suppresses a new identical
+     * listen's claim for up to the 24 h TTL, silently. The enable-time
+     * detector in {@see \Phlix\Plugins\Scrobbler\Lastfm\LastfmPlugin::handleOrphanDurableState()}
+     * warns by default and calls THIS only behind the explicit
+     * `cleanup_orphan_state` opt-in; nothing else ever does. It is
+     * un-throttled (the sweep throttle bounds routine housekeeping, not
+     * an operator-commanded cleanup) and it touches ONLY the two
+     * plugin-owned tables — the host-owned `lastfm_sessions` table is
+     * never named by this statement pair, mirroring the down()
+     * ownership rule.
+     *
+     * @return int total rows deleted across both tables; an unreadable
+     *     driver answer counts as 0 deleted rows.
+     */
+    public function clearAllDurableState(): int
+    {
+        // vendor workerman/mysql: a DELETE answers with rowCount() — the
+        // affected-rows count — never with a row set (the same readback
+        // shape claimDueRow() relies on).
+        $removed = 0;
+        foreach ([CreateLastfmPlaybackStateTable::NAME_CLAIM, CreateLastfmPlaybackStateTable::NAME_START] as $table) {
+            $affected = $this->db->query('DELETE FROM `' . $table . '`');
+            if (is_numeric($affected)) {
+                $removed += (int) $affected;
+            }
+        }
+
+        return $removed;
+    }
+
+    /**
      * Take ownership of one due row by PREDICATE (phlix-lastfm-009).
      *
      * `UPDATE … WHERE state = 'queued'` is the whole claim: MySQL reports

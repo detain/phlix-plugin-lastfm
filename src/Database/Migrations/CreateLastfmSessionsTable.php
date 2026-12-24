@@ -210,16 +210,32 @@ final class CreateLastfmSessionsTable implements MigrationInterface
     }
 
     /**
-     * Reverse the migration: drop the table.
+     * Reverse the migration: intentionally drops NOTHING (S-lastfm-004,
+     * finding phlix-lastfm-028).
      *
-     * This is the uninstall leg — replay-safe via `IF EXISTS`. It is
-     * invoked only by the host's uninstall rollback (the S-35 host-side
-     * removal path) and by tests; plugin runtime never drops the table:
-     * `onDisable()` releases memory only, because the host mirrors this
-     * shape and enable/disable toggles must not destroy session rows.
+     * Ownership rule, stated on both down() legs: `lastfm_sessions` is
+     * HOST-owned — server migration 089 creates it and the host's own
+     * writers own its rows; this plugin's `up()` only mirrors the shape
+     * for self-contained installs. A plugin-side `DROP TABLE` here would
+     * destroy non-plugin data the moment the host ever wires uninstall
+     * to the migration legs, so this method is a documented no-op. The
+     * plugin-owned tables (`lastfm_playback_start`,
+     * `lastfm_scrobble_claim`) are the ones the uninstall leg may drop,
+     * and they are dropped ONLY by
+     * {@see CreateLastfmPlaybackStateTable::down()}.
+     *
+     * Caller truth, stated honestly (finding phlix-lastfm-003): the
+     * host's current uninstall path performs zero table handling and
+     * does not invoke any down() — today only tests call this method.
+     * If the host later wires uninstall to these legs (the host-side
+     * half of the finding, routed out of this plugin's scope), this
+     * no-op is what keeps members' session keys alive across a plugin
+     * uninstall. Plugin runtime never drops anything either:
+     * `onDisable()` releases memory only.
      */
     public function down(Connection $db): void
     {
-        $db->query('DROP TABLE IF EXISTS `lastfm_sessions`');
+        // No DROP by design: the table this migration mirrors is
+        // host-owned. See the ownership rule above.
     }
 }
