@@ -78,6 +78,20 @@ use Workerman\MySQL\Connection;
  * durability clocks — they are the user-facing epoch Last.fm dedupes on —
  * and stay PHP values by design.
  *
+ * The drain's reach is the due set of BOTH in-flight states
+ * (phlix-lastfm-020): `dueClaims()` re-claims a `submitting` row once
+ * its `updated_at` passes the declared crash window
+ * ({@see LastfmPlaybackStateStore::STALE_SUBMITTING_SECONDS}), because
+ * a row abandoned mid-flight — a worker killed between the flip and
+ * the verdict, or a verdict write that failed while the store was
+ * unreachable — was otherwise neither replayable nor clearable:
+ * `readClaimState` reported it to every repeat stop as an outstanding
+ * submission while nothing on any worker still owed it an answer, and
+ * the pair sat suppressed until the 24 h TTL swept it away. The flip
+ * predicate keeps the one-winner verdict for that leg too (a second
+ * reclaiming drain affects zero rows), and the row's persisted submit
+ * tuple makes the replay Last.fm-dedup-identical.
+ *
  * At-rest posture of the queued retry row (PLATE2-LASTFM-QUEUE): the
  * session key a claim persists is the SAME secret `lastfm_sessions`
  * holds, so it gets the SAME optional cipher seam. A configured cipher
@@ -125,6 +139,21 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
      * both sides of every statement.
      */
     private const TTL_CUTOFF_SQL = 'DATE_SUB(NOW(), INTERVAL ' . self::CLAIM_TTL_SECONDS . ' SECOND)';
+
+    /**
+     * The crash-window cutoff of {@see self::dueClaims()}'s reclaim arm:
+     * a `submitting` row older than this belongs to a worker that is gone
+     * (killed mid-request, or a verdict write that failed while the store
+     * was unreachable), and the next drain re-claims and replays it
+     * (phlix-lastfm-020). See {@see LastfmPlaybackStateStore::STALE_SUBMITTING_SECONDS}
+     * for why 300 s and not the 24 h TTL is the right window.
+     *
+     * This is deliberately the store's SECOND named interval and the only
+     * one: it ages a row out of ORPHANAGE, never out of EXISTENCE — the
+     * TTL cutoff above stays the single expiry instant every leg speaks
+     * (the -034 law), and the claim-atomicity suite pins both numbers.
+     */
+    private const STALE_SUBMITTING_CUTOFF_SQL = 'DATE_SUB(NOW(), INTERVAL ' . self::STALE_SUBMITTING_SECONDS . ' SECOND)';
 
     /**
      * Minimum seconds between TTL sweeps in ONE worker (phlix-lastfm-010).
@@ -450,14 +479,17 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
      *
      * The flip is why a skipped row must be written BACK here at all:
      * the strand legs below hold a claim they are not using, and leaving
-     * it `submitting` would make a recoverable wiring state invisible to
-     * every later drain until the TTL aged it out. Handing it back at the
-     * maturity it was FOUND at is the mirror-image bug, though (r1
-     * finding): the candidate read orders by `not_before_at` and the drain
-     * admits ONE row per event, so a row refused at its own maturity takes
-     * that single slot on every event, starves the rest of the durable
-     * queue, and — because the write refreshes `updated_at` — never ages
-     * out through the TTL either. A refusal therefore COSTS the row: one
+     * it `submitting` would hide a recoverable wiring state from every
+     * later drain until the stale-`submitting` reclaim window (020) —
+     * minutes of dead time per event, where the queue leg could answer
+     * now. Handing it back at the maturity it was FOUND at is the
+     * mirror-image bug, though (r1 finding): the candidate read orders
+     * by `not_before_at` and the drain admits a bounded batch per event,
+     * so a row refused at its own maturity takes a slot at the head of
+     * every event's batch, starves the claims behind it once the batch
+     * is the binding bound, and — because the write refreshes
+     * `updated_at` — never ages out through the TTL either. A refusal
+     * therefore COSTS the row: one
      * attempt and a {@see LastfmPlaybackStateStore::REFUSAL_BACKOFF_SECONDS}
      * maturity, until {@see LastfmPlaybackStateStore::MAX_CLAIM_REFUSALS}
      * refusals settle it `terminal` (see {@see self::refuseClaim()}).
@@ -480,21 +512,39 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
      * {@see self::refuseClaim()} and settle `terminal` only once the
      * refusal budget is spent).
      *
+     * The candidate set is `queued` PLUS the stale-`submitting` reclaim
+     * arm (phlix-lastfm-020): a `submitting` row older than
+     * {@see LastfmPlaybackStateStore::STALE_SUBMITTING_SECONDS} belongs
+     * to a worker that is gone, and this drain — not the 24 h TTL — is
+     * what returns the pair. A LIVE `submitting` row is invisible here
+     * by the same window: the flip only wins rows past it, so a worker
+     * mid-request cannot have its claim stolen.
+     *
      * @return list<array{session_id:string, media_item_id:string, user_id:string, session_key:string, track:string, artist:string, album:?string, timestamp:int, attempts:int}>
      */
     public function dueClaims(int $limit): array
     {
+        // Opportunistic housekeeping on the drain leg too (phlix-lastfm-033):
+        // the sweep used to ride only `recordStart()`, so a stop-heavy or
+        // quiet host — one that plays more than it starts, or sees nothing
+        // for hours — accumulated expired rows against the hourly throttle
+        // it never reached. Same per-worker throttle, same bounding job;
+        // the drain is simply the other event that is already here.
+        $this->sweepExpired();
+
         // Candidates only: nothing here is owned until the flip below, so
         // two workers may read the same row and exactly one of them drains
         // it. `not_before_at` stays in the WHERE/ORDER BY (it is the due
         // window and the queue order) but leaves the payload: a refusal is
-        // no longer handed back at the maturity it was found at.
+        // no longer handed back at the maturity it was found at. The
+        // `state` column travels along ONLY so the flip below can pick its
+        // predicate — it never reaches the returned tuple.
         $rows = $this->db->query(
-            'SELECT session_id, media_item_id, user_id, session_key, track, artist, album, scrobble_timestamp, attempts
+            'SELECT session_id, media_item_id, user_id, session_key, track, artist, album, scrobble_timestamp, attempts, state
              FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`
-             WHERE state = \'queued\'
-               AND not_before_at <= UNIX_TIMESTAMP()
+             WHERE not_before_at <= UNIX_TIMESTAMP()
                AND updated_at >= ' . self::TTL_CUTOFF_SQL . '
+               AND (state = \'queued\' OR (state = \'submitting\' AND updated_at < ' . self::STALE_SUBMITTING_CUTOFF_SQL . '))
              ORDER BY not_before_at ASC
              LIMIT ' . max(1, $limit),
         );
@@ -526,6 +576,8 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
             $timestamp = $row['scrobble_timestamp'] ?? null;
             /** @var mixed $attempts */
             $attempts = $row['attempts'] ?? null;
+            /** @var mixed $rowState */
+            $rowState = $row['state'] ?? null;
 
             if (
                 !is_string($sessionId) || $sessionId === ''
@@ -547,8 +599,12 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
             // Flip-and-fetch (phlix-lastfm-009): ownership is bought with
             // the UPDATE, never with the read. A candidate another worker
             // flipped first affects zero rows here and is not ours to
-            // dispatch, so no pair can be signed twice by two drains.
-            if (!$this->claimDueRow($sessionId, $mediaItemId)) {
+            // dispatch, so no pair can be signed twice by two drains. The
+            // predicate names the state THIS candidate was read in — the
+            // queued flip or the stale-submitting reclaim (020) — so a
+            // row that changed hands between the read and the flip is
+            // lost to us either way, never double-owned.
+            if (!$this->claimDueRow($sessionId, $mediaItemId, $rowState === 'submitting')) {
                 continue;
             }
 
@@ -657,11 +713,29 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
         );
     }
 
+    /**
+     * Depth of the DUE set — exactly what {@see self::dueClaims()} could
+     * hand out right now, not every `queued` row ever written
+     * (phlix-lastfm-033).
+     *
+     * The count used to name `state = 'queued'` alone, which overstated
+     * the queue two ways: rows still on a backoff (future
+     * `not_before_at`) and rows the TTL had already made invisible were
+     * both reported as pending work that no drain would actually take.
+     * The statement now composes the drain's OWN predicate — maturity,
+     * shared cutoff, `queued` plus the stale-`submitting` reclaim arm —
+     * so the disable-path disclosure and the drain's depth gauge read
+     * the same number the next event could act on. One predicate, two
+     * readers, no drift: the shape is pinned against the candidate read
+     * in the binding suite.
+     */
     public function queuedClaimCount(): int
     {
         $rows = $this->db->query(
             'SELECT COUNT(*) AS n FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`
-             WHERE state = \'queued\'',
+             WHERE not_before_at <= UNIX_TIMESTAMP()
+               AND updated_at >= ' . self::TTL_CUTOFF_SQL . '
+               AND (state = \'queued\' OR (state = \'submitting\' AND updated_at < ' . self::STALE_SUBMITTING_CUTOFF_SQL . '))',
         );
 
         if (!is_array($rows) || count($rows) === 0) {
@@ -917,18 +991,35 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
      * affected-rows count is the selection: no read of this row can hand
      * out work, so the window in which two drains could sign the same
      * listen is closed at the moment of the claim, not at the verdict.
+     *
+     * The reclaim leg (phlix-lastfm-020) is the same law on the other
+     * in-flight state: `WHERE state = 'submitting' AND updated_at <
+     * crash-window` wins a row whose worker is gone, reports zero for a
+     * row a live worker still holds (its `updated_at` has not aged into
+     * the window, and the SELECT already refused it), and reports zero
+     * for the second of two drains racing over the same stale row — the
+     * winner's flip moves `updated_at`, so the loser's predicate no
+     * longer matches.
      */
-    private function claimDueRow(string $sessionId, string $mediaItemId): bool
+    private function claimDueRow(string $sessionId, string $mediaItemId, bool $staleSubmitting): bool
     {
         // vendor workerman/mysql: an UPDATE answers with rowCount() — the
         // affected-rows count — never with a row set.
-        $affected = $this->db->query(
-            'UPDATE `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`
-             SET state = \'submitting\'
-             WHERE session_id = :session_id AND media_item_id = :media_item_id
-               AND state = \'queued\'',
-            ['session_id' => $sessionId, 'media_item_id' => $mediaItemId],
-        );
+        $affected = $staleSubmitting
+            ? $this->db->query(
+                'UPDATE `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`
+                 SET state = \'submitting\'
+                 WHERE session_id = :session_id AND media_item_id = :media_item_id
+                   AND state = \'submitting\' AND updated_at < ' . self::STALE_SUBMITTING_CUTOFF_SQL,
+                ['session_id' => $sessionId, 'media_item_id' => $mediaItemId],
+            )
+            : $this->db->query(
+                'UPDATE `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`
+                 SET state = \'submitting\'
+                 WHERE session_id = :session_id AND media_item_id = :media_item_id
+                   AND state = \'queued\'',
+                ['session_id' => $sessionId, 'media_item_id' => $mediaItemId],
+            );
 
         return is_numeric($affected) && (int) $affected === 1;
     }
@@ -939,12 +1030,13 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
      * The refusal legs in {@see self::dueClaims()} hold a row they flipped
      * to `submitting` and will not dispatch — a wiring state a later drain
      * can outlive (a `v1:` row met without its cipher, an envelope that
-     * fails authentication, an empty key). Releasing it back to `queued` at
-     * the maturity it was FOUND at is what wedges the queue (r1 major 1):
+     * fails authentication, an empty key). Releasing it back to `queued`
+     * at the maturity it was FOUND at is what wedges the queue (r1 major 1):
      * the candidate read is `ORDER BY not_before_at ASC` and the drain
-     * admits ONE row per event, so a row refused at its own maturity takes
-     * that one slot on every event and nothing else in the durable queue
-     * ever drains; the write also refreshes `updated_at`, so the row stays
+     * admits a bounded batch per event, so a row refused at its own
+     * maturity takes a head-of-batch slot on every event and starves the
+     * claims behind it once the batch bound binds; the write also
+     * refreshes `updated_at`, so the row stays
      * inside the TTL window it would otherwise age out of, and because the
      * attempt count was handed back verbatim it could never reach
      * `MAX_SCROBBLE_ATTEMPTS` either.

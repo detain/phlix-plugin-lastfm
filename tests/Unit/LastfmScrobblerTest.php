@@ -1515,6 +1515,121 @@ final class LastfmScrobblerTest extends TestCase
         $this->assertCount(1, $failures);
     }
 
+    /**
+     * PIN (phlix-lastfm-020, terminal symmetry): when the API ACCEPTS but
+     * the durable done-mark throws, the ROW is re-queued — the catch used
+     * to fall back to `markPairScrobbled`, a map the durable head-gate
+     * never reads, so the accepted listen just sat as a live `submitting`
+     * row suppressing the pair for the full TTL with nothing owed it.
+     *
+     * The cure acts on the row: attempts pre-spent (the replay cannot
+     * loop), a backoff maturity, and the next drain replays the SAME
+     * persisted tuple — same timestamp, so Last.fm's own same-timestamp
+     * dedupe makes the replay harmless — and the healthy verdict lands.
+     */
+    public function testAcceptedScrobbleWithFailingDoneMarkReQueuesTheRow(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $store->failDoneMark = true;
+        $this->stubConnectedSession();
+        /** @var list<array{0: string, 1: string, 2: int|null}> $seen */
+        $seen = [];
+        $this->api->expects(self::exactly(2))->method('scrobble')
+            ->willReturnCallback(function (string $key, string $track, string $artist, ?string $album, ?int $timestamp) use (&$seen): LastfmOutcome {
+                $seen[] = [$key, $track, $timestamp];
+                return LastfmOutcome::success();
+            });
+
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        $scrobbler = $this->buildScrobbler($this->track(200), $this->warningCollector($warnings), null, $store);
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
+
+        $this->assertSame('queued', $store->readClaimState('s', 'm'), 'a lost done-mark re-queues the row instead of leaving it submitting');
+        $this->assertSame(LastfmScrobbler::MAX_SCROBBLE_ATTEMPTS, $store->claims['s|m']['attempts'], 'attempts are pre-spent, so the replay cannot loop');
+        $this->assertGreaterThanOrEqual(time() + 59, $store->claims['s|m']['not_before_at'], 'the re-queue waits out the retry floor like any other hand-back');
+        $lost = array_values(array_filter(
+            $warnings,
+            static fn (array $w): bool => str_starts_with($w['message'], 'Last.fm scrobble accepted but the durable done-mark failed'),
+        ));
+        $this->assertCount(1, $lost, 'the lost verdict is announced once');
+        $this->assertSame('scrobble.mark-done', $lost[0]['context']['hook']);
+        $this->assertSame('RuntimeException', $lost[0]['context']['exception']);
+        $this->assertArrayNotHasKey('track', $lost[0]['context'], 'the privacy pins of every other failure line hold here too');
+        $this->assertArrayNotHasKey('media_item_id', $lost[0]['context']);
+
+        // The row is drainable by the next event: same persisted tuple on
+        // the wire (dedupe-safe replay), and the healthy markDone settles it.
+        $store->failDoneMark = false;
+        $store->claims['s|m']['not_before_at'] = time() - 1;
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s2', 'u1', 'm2', 'd', PlaybackTicks::fromSeconds(10), true));
+
+        $this->assertSame('done', $store->readClaimState('s', 'm'), 'the replay lands the verdict the lost one owed');
+        $this->assertCount(2, $seen);
+        $this->assertSame('SK', $seen[1][0], 'the replay signs with the tuple the claim persisted');
+        $this->assertSame($seen[0][2], $seen[1][2], 'the replay carries the ORIGINAL timestamp — Last.fm dedupes the repeat harmlessly');
+    }
+
+    /**
+     * PIN (phlix-lastfm-020, terminal symmetry): the same law on the
+     * permanent-rejection side. The old catch marked the never-read
+     * in-process map, so the pair re-submitted on every stop until the
+     * TTL — the suppression the terminal verdict exists to buy was lost.
+     * Re-queue the row instead; the drain replays it and the wire's own
+     * verdict (rejected again → terminal, this time durably) settles it.
+     */
+    public function testPermanentRejectionWithFailingTerminalMarkReQueuesTheRow(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $store->failTerminalMark = true;
+        $this->stubConnectedSession();
+        $this->api->expects(self::exactly(2))->method('scrobble')
+            ->willReturn(LastfmOutcome::failure(16, 'Permission denied'));
+
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        $scrobbler = $this->buildScrobbler($this->track(200), $this->warningCollector($warnings), null, $store);
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        $stop = new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true);
+        $scrobbler->onPlaybackStopped($stop);
+
+        $this->assertSame('queued', $store->readClaimState('s', 'm'), 'a lost terminal-mark re-queues the row — the durable head-gate reads the ROW, the map it used to buy suppressed nothing');
+        $this->assertSame(LastfmScrobbler::MAX_SCROBBLE_ATTEMPTS, $store->claims['s|m']['attempts'], 'attempts are pre-spent so the replay settles on its first answer either way');
+        $lost = array_values(array_filter(
+            $warnings,
+            static fn (array $w): bool => str_starts_with($w['message'], 'Last.fm scrobble terminal-mark failed'),
+        ));
+        $this->assertCount(1, $lost);
+        $this->assertSame('scrobble.mark-terminal', $lost[0]['context']['hook']);
+        $this->assertArrayNotHasKey('track', $lost[0]['context']);
+        $this->assertArrayNotHasKey('media_item_id', $lost[0]['context']);
+
+        // A repeat stop does NOT re-dispatch the pair: the queued row is
+        // the head-gate, and it is not due yet.
+        $scrobbler->onPlaybackStopped($stop);
+
+        // Mature the row and the next event replays it: rejected again,
+        // and this time the terminal verdict lands — with the 020 line
+        // naming the verdict that closed it (a permanent rejection never
+        // "exhausted retries"). The replay event is a stop on ANOTHER
+        // pair: a stop whose own pair is durably queued returns at the
+        // head-gate, before the drain ever runs.
+        $store->failTerminalMark = false;
+        $store->claims['s|m']['not_before_at'] = time() - 1;
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s2', 'u1', 'm2', 'd', PlaybackTicks::fromSeconds(10), true));
+
+        $this->assertSame('terminal', $store->readClaimState('s', 'm'), 'the replay settles the verdict the lost one owed');
+        $settled = array_values(array_filter(
+            $warnings,
+            static fn (array $w): bool => $w['message'] === 'Last.fm queued scrobble permanently rejected — the row takes its terminal verdict',
+        ));
+        $this->assertCount(1, $settled);
+        $this->assertSame('m', $settled[0]['context']['media_item_id']);
+        $this->assertSame(LastfmScrobbler::MAX_SCROBBLE_ATTEMPTS, $settled[0]['context']['attempts']);
+        $this->assertArrayNotHasKey('track', $settled[0]['context']);
+    }
+
     /** The durable queue is drainable by ANY worker holding the store. */
     public function testDurableDrainReplaysDueClaim(): void
     {
@@ -1685,8 +1800,13 @@ final class LastfmScrobblerTest extends TestCase
         $this->seedQueue($legacy, [$this->queuedJob('Queued-1')]);
         $this->assertSame(['in_process' => 1, 'durable_queued' => null], $legacy->pendingDispositions());
 
+        // The gauge counts the DUE set (phlix-lastfm-033): one mature row
+        // is pending work; an immature backoff and a live in-flight claim
+        // are not — no drain could hand either out.
         $store = new InMemoryPlaybackStateStore();
-        $store->claims['s-old|m-old2'] = self::claimRow('queued', 'u1', 'SK', 'Old Song', 'Artist', 1, time() + 600);
+        $store->claims['s-old|m-old2'] = self::claimRow('queued', 'u1', 'SK', 'Old Song', 'Artist', 1, time() - 1);
+        $store->claims['s-imm|m-imm'] = self::claimRow('queued', 'u1', 'SK', 'Backed Off', 'Artist', 1, time() + 600);
+        $store->claims['s-live|m-live'] = self::claimRow('submitting', 'u1', 'SK', 'In Flight', 'Artist', 1, 0);
         $durable = $this->buildScrobbler($this->track(200), null, null, $store);
         $this->assertSame(['in_process' => 0, 'durable_queued' => 1], $durable->pendingDispositions());
     }
@@ -2078,15 +2198,20 @@ final class LastfmScrobblerTest extends TestCase
     }
 
     /**
-     * 004 COUNT budget (in-process): one gated stop event admits at most
-     * ONE replay even with more mature work queued; the untouched tail
-     * waits for a later event with attempts AND maturity intact — budget
-     * pressure alone must never burn retry allowance. The twin time window
-     * is still armed by the drain entry (belt pinned here, 021).
+     * COUNT budget (in-process): one gated stop event admits at most
+     * MAX_DRAIN_PER_EVENT replays; the untouched tail past the cap waits
+     * for a later event with attempts AND maturity intact — budget
+     * pressure alone must never burn retry allowance. The ceiling-1 era
+     * (004) ended with S-lastfm-019/020 (phlix-lastfm-035): one admission
+     * per event let a sparse-stop host lose backlog to the durable TTL
+     * un-replayed, so the count bound is a batch now; the twin time
+     * window is still armed by the drain entry (belt pinned here, 021).
      */
     public function testOneStopEventDispatchesAtMostTheCountBudgetInProcess(): void
     {
-        // Mirrors private const MAX_DRAIN_PER_EVENT (one) — the cap this pin holds.
+        // Mirrors public const MAX_DRAIN_PER_EVENT — the cap this pin
+        // holds, read from the class so the two cannot drift.
+        $budget = LastfmScrobbler::MAX_DRAIN_PER_EVENT;
         $this->sessions->method('findByUserId')->willReturn([
             'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
         ]);
@@ -2111,14 +2236,14 @@ final class LastfmScrobblerTest extends TestCase
         $scrobbler = $this->buildScrobbler(static fn (string $_id) => null);
 
         $jobs = [];
-        for ($i = 1; $i <= 3; $i++) {
+        for ($i = 1; $i <= $budget + 2; $i++) {
             $jobs[] = $this->queuedJob('Track ' . $i);
         }
         $this->seedQueue($scrobbler, $jobs);
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(101), true));
 
-        $this->assertSame(1, $calls, 'one stop event admits exactly one replay');
-        $this->assertSame('Track 1', $dispatched, 'the queue head is the admitted replay');
+        $this->assertSame($budget, $calls, 'one stop event admits exactly the batch — no more');
+        $this->assertSame('Track ' . $budget, $dispatched, 'the last admitted replay is the batch tail');
         $afterDrain = LastfmApi::monotonicSeconds();
         $this->assertGreaterThan(
             $afterDrain,
@@ -2132,9 +2257,9 @@ final class LastfmScrobblerTest extends TestCase
         );
         $queue = $this->readQueue($scrobbler);
         $this->assertSame(
-            ['Track 2', 'Track 3'],
+            ['Track ' . ($budget + 1), 'Track ' . ($budget + 2)],
             array_column($queue, 'track'),
-            'the consumed head is gone; the untouched tail waits for a later event',
+            'the consumed head is gone; the untouched tail past the cap waits for a later event',
         );
         foreach ($queue as $job) {
             $this->assertSame(1, $job['attempts'], 'an over-budget requeue never burns an attempt');
@@ -2218,17 +2343,20 @@ final class LastfmScrobblerTest extends TestCase
     }
 
     /**
-     * 004 COUNT budget (durable): dueClaims is fetched with the per-event
-     * cap (ONE under 004), so a gated event replays at most one claim; the
-     * excess simply never leaves 'queued' (dueClaims hands out only what it
-     * flipped, and the cap admits one).
+     * COUNT budget (durable): dueClaims is fetched with the per-event cap
+     * (the batch of 020 — phlix-lastfm-035 retired the ceiling-1 era), so
+     * a gated event replays at most that many claims; the excess past the
+     * cap simply never leaves 'queued' (dueClaims hands out only what it
+     * flipped, and the cap bounds the hand-out).
      */
     public function testDurableDrainAdmitsAtMostTheCountBudget(): void
     {
-        // Eight rows mirror the 021-era batch; the cap this pin holds is
-        // private const MAX_DRAIN_PER_EVENT (one).
+        // Two rows past the batch, so the cap is what binds (the time
+        // window never closes in a fake-clock drain). The cap this pin
+        // holds is public const MAX_DRAIN_PER_EVENT.
+        $budget = LastfmScrobbler::MAX_DRAIN_PER_EVENT;
         $store = new InMemoryPlaybackStateStore();
-        for ($i = 1; $i <= 8; $i++) {
+        for ($i = 1; $i <= $budget + 2; $i++) {
             $store->claims['s-old' . $i . '|m-old' . $i] = self::claimRow('queued', 'u1', 'SK', 'Old Song ' . $i, 'Artist', 1, time() - 1);
         }
         $this->stubConnectedSession();
@@ -2246,10 +2374,12 @@ final class LastfmScrobblerTest extends TestCase
         $scrobbler = $this->buildScrobbler($this->track(200), null, null, $store);
         $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(10), true));
 
-        $this->assertSame(1, $calls, 'the batch fetch is the cap — one event replays at most one');
-        $this->assertSame(['Old Song 1'], $dispatched, 'the earliest due claim is the admitted replay');
-        $this->assertSame('done', $store->readClaimState('s-old1', 'm-old1'));
-        for ($i = 2; $i <= 8; $i++) {
+        $this->assertSame($budget, $calls, 'the batch fetch is the cap — one event replays at most the batch');
+        $this->assertSame('Old Song 1', $dispatched[0], 'the earliest due claim leads the batch');
+        for ($i = 1; $i <= $budget; $i++) {
+            $this->assertSame('done', $store->readClaimState('s-old' . $i, 'm-old' . $i), 'the whole batch was admitted and settled');
+        }
+        for ($i = $budget + 1; $i <= $budget + 2; $i++) {
             $this->assertSame('queued', $store->readClaimState('s-old' . $i, 'm-old' . $i), 'the excess was never flipped, so it stays due');
             $this->assertSame(1, $store->claims['s-old' . $i . '|m-old' . $i]['attempts']);
         }
@@ -2310,13 +2440,12 @@ final class LastfmScrobblerTest extends TestCase
         $this->assertSame(1, $calls, 'one admitted replay per event — nothing beyond the in-flight claim runs');
         $this->assertSame('done', $store->readClaimState('s-old1', 'm-old1'));
         for ($i = 2; $i <= 6; $i++) {
-            $this->assertSame('queued', $store->readClaimState('s-old' . $i, 'm-old' . $i), 'the rows past the one admission were never claimed, so they stay due');
-            $this->assertSame(1, $store->claims['s-old' . $i . '|m-old' . $i]['attempts']);
+            $this->assertSame('queued', $store->readClaimState('s-old' . $i, 'm-old' . $i), 'the rows the drain handed out but will not dispatch are HANDED BACK to the queue, cost-free (phlix-lastfm-020) — never left `submitting` for the reclaim window');
+            $this->assertSame(1, $store->claims['s-old' . $i . '|m-old' . $i]['attempts'], 'an over-budget skip is not a failure: the hand-back spends nothing');
         }
-        // With one admission per event the loop never reaches a second
-        // deadline check, so the stop announcement leg is unreachable by
-        // design (004 tightened what 021 bounded); the clause stays as the
-        // belt for any future count relaxation.
+        // With the batch fetch of 020 the loop DOES reach a second deadline
+        // check, so this scenario now convicts the stop announcement AND
+        // the hand-back leg the ceiling-1 era left unreachable.
     }
 
     /**
@@ -3647,6 +3776,10 @@ final class LastfmScrobblerTest extends TestCase
             'timestamp' => time() - 300,
             'attempts' => $attempts,
             'not_before_at' => $notBeforeAt,
+            // Fresh by default: the stale-`submitting` reclaim window
+            // (phlix-lastfm-020) ages on this column, and a seeded row is
+            // a live claim unless a scenario backdates it.
+            'updated_at' => time(),
         ];
     }
 }
@@ -3669,6 +3802,12 @@ final class InMemoryPlaybackStateStore implements LastfmPlaybackStateStore
 
     /** Sick-store knob: deleteClaimsForUser throws instead of wiping. */
     public bool $failClaimWipe = false;
+
+    /** Symmetry knob (phlix-lastfm-020): markDone throws as if the verdict write were lost. */
+    public bool $failDoneMark = false;
+
+    /** Symmetry knob (phlix-lastfm-020): markTerminal throws as if the verdict write were lost. */
+    public bool $failTerminalMark = false;
 
     public function recordStart(string $sessionId, string $mediaItemId, string $userId, int $startTicks, int $startedAt): void
     {
@@ -3713,6 +3852,7 @@ final class InMemoryPlaybackStateStore implements LastfmPlaybackStateStore
             'timestamp' => $timestamp,
             'attempts' => 0,
             'not_before_at' => 0,
+            'updated_at' => time(),
         ];
         return true;
     }
@@ -3737,17 +3877,28 @@ final class InMemoryPlaybackStateStore implements LastfmPlaybackStateStore
         // The maturity is a DELAY stamped by the STORE, not an epoch handed
         // in by the caller (phlix-lastfm-014): the MySQL write composes
         // `UNIX_TIMESTAMP() + :not_before_in`, so this venue's clock — which
-        // the due test below reads too — does the addition.
+        // the due test below reads too — does the addition. Every state
+        // write refreshes `updated_at` exactly like the MySQL column's
+        // ON UPDATE CURRENT_TIMESTAMP, which is what makes the
+        // stale-`submitting` crash window age from the LAST write
+        // (phlix-lastfm-020).
         $this->claims[$key]['not_before_at'] = time() + max(0, $notBeforeIn);
+        $this->claims[$key]['updated_at'] = time();
     }
 
     public function markDone(string $sessionId, string $mediaItemId): void
     {
+        if ($this->failDoneMark) {
+            throw new \RuntimeException('done-mark is down');
+        }
         $this->setState($sessionId, $mediaItemId, 'done');
     }
 
     public function markTerminal(string $sessionId, string $mediaItemId): void
     {
+        if ($this->failTerminalMark) {
+            throw new \RuntimeException('terminal-mark is down');
+        }
         $this->setState($sessionId, $mediaItemId, 'terminal');
     }
 
@@ -3760,7 +3911,16 @@ final class InMemoryPlaybackStateStore implements LastfmPlaybackStateStore
     {
         $rows = [];
         foreach ($this->claims as $key => $claim) {
-            if ($claim['state'] !== 'queued' || $claim['not_before_at'] > time()) {
+            if ($claim['not_before_at'] > time()) {
+                continue;
+            }
+            // Mirror of the production due set (phlix-lastfm-020): `queued`
+            // PLUS a `submitting` row past the declared crash window — a
+            // claim whose worker is gone. A fresh `submitting` row is a
+            // live claim and stays invisible.
+            $stale = ($claim['state'] ?? '') === 'submitting'
+                && (int) ($claim['updated_at'] ?? time()) < time() - LastfmPlaybackStateStore::STALE_SUBMITTING_SECONDS;
+            if (($claim['state'] ?? '') !== 'queued' && !$stale) {
                 continue;
             }
             [$sessionId, $mediaItemId] = explode('|', $key, 2);
@@ -3781,8 +3941,12 @@ final class InMemoryPlaybackStateStore implements LastfmPlaybackStateStore
         // Flip-and-fetch, exactly like the MySQL store (phlix-lastfm-009):
         // what this method returns it has taken ownership of, so a verdict
         // written after the flip lands on a claim nobody else can touch.
+        // The flip refreshes `updated_at` (the MySQL column's
+        // ON UPDATE CURRENT_TIMESTAMP, phlix-lastfm-020), which is what
+        // puts a reclaimed stale row back under a live claim's protection.
         foreach ($rows as $job) {
             $this->claims[$job['session_id'] . '|' . $job['media_item_id']]['state'] = 'submitting';
+            $this->claims[$job['session_id'] . '|' . $job['media_item_id']]['updated_at'] = time();
         }
 
         return $rows;
@@ -3802,9 +3966,18 @@ final class InMemoryPlaybackStateStore implements LastfmPlaybackStateStore
 
     public function queuedClaimCount(): int
     {
+        // Mirrors the production due predicate (phlix-lastfm-033/-020):
+        // the gauge counts what the drain could actually hand out —
+        // matured `queued` rows plus stale-`submitting` reclaim rows,
+        // never an immature backoff or a live claim.
         $n = 0;
         foreach ($this->claims as $claim) {
-            if ($claim['state'] === 'queued') {
+            if ($claim['not_before_at'] > time()) {
+                continue;
+            }
+            $stale = ($claim['state'] ?? '') === 'submitting'
+                && (int) ($claim['updated_at'] ?? time()) < time() - LastfmPlaybackStateStore::STALE_SUBMITTING_SECONDS;
+            if (($claim['state'] ?? '') === 'queued' || $stale) {
                 $n++;
             }
         }
@@ -3829,5 +4002,8 @@ final class InMemoryPlaybackStateStore implements LastfmPlaybackStateStore
         }
         $this->claims[$key]['state'] = $state;
         $this->claims[$key]['not_before_at'] = 0;
+        // Verdict writes age the row afresh, like the MySQL column
+        // (phlix-lastfm-020).
+        $this->claims[$key]['updated_at'] = time();
     }
 }

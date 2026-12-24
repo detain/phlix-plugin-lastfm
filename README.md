@@ -470,8 +470,14 @@ ages out on the same TTL.
   `MAX_SCROBBLE_ATTEMPTS` (3) submission attempts before it is dropped with a
   warning. Durable queue claims wait in the state store across workers and
   drain with a bounded budget per playback event (at most
-  `MAX_DRAIN_PER_EVENT = 1` claim, capped by `MAX_DRAIN_SECONDS = 2.0` of wall
-  time) so backlog can never stall the event loop. Since S-lastfm-018 that
+  `MAX_DRAIN_PER_EVENT = 8` claims fetched per event, admitted only while
+  `MAX_DRAIN_SECONDS = 2.0` of wall time remains — the ceiling-1 era ended
+  with S-lastfm-019/020: one admission per event let a sparse-stop host lose
+  backlog to the TTL un-replayed) so backlog can never stall the event
+  loop. A drain that stops on a full batch logs the durable queue depth
+  (`Last.fm durable scrobble queue depth beyond this event's batch`) — if
+  that line is routine on your host, replays are waiting longer than the
+  24 h TTL tolerates. Since S-lastfm-018 that
   window is enforced as a WALL CLOCK over the replay's own await — the
   transport clamps its timeout to the remaining budget and a dispatch that
   finds it spent is declined — while the event as a whole runs under

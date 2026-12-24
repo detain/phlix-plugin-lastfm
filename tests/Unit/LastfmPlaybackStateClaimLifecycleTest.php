@@ -685,9 +685,17 @@ final class LifecycleConnection extends Connection
         $out = [];
         foreach ($this->statements as [$sql, $_]) {
             $seconds = $this->cutoffSeconds($sql);
-            if ($seconds !== null && $seconds !== LastfmPlaybackStateStore::CLAIM_TTL_SECONDS) {
-                $out[] = $sql;
+            if ($seconds === null || $seconds === LastfmPlaybackStateStore::CLAIM_TTL_SECONDS) {
+                continue;
             }
+            // The ONE sanctioned exception (phlix-lastfm-020): the declared
+            // crash window, and only when the statement carries it as a
+            // reclaim arm — an interval that is neither the TTL nor the
+            // crash-window number is a drift no leg may speak.
+            if ($seconds === LastfmPlaybackStateStore::STALE_SUBMITTING_SECONDS && $this->reclaimWindowSeconds($sql) === $seconds) {
+                continue;
+            }
+            $out[] = $sql;
         }
 
         return $out;
@@ -776,6 +784,26 @@ final class LifecycleConnection extends Connection
         }
 
         return null;
+    }
+
+    /**
+     * The crash window a statement re-claims stale `submitting` rows at,
+     * read out of its own text (phlix-lastfm-020), or null when it carries
+     * no reclaim arm.
+     */
+    private function reclaimWindowSeconds(string $sql): ?int
+    {
+        if (
+            preg_match(
+                "/state = 'submitting' AND updated_at < DATE_SUB\(NOW\(\), INTERVAL (\d+) SECOND\)/",
+                $sql,
+                $m,
+            ) !== 1
+        ) {
+            return null;
+        }
+
+        return (int) $m[1];
     }
 
     public function query($query = '', $params = null, $fetchmode = PDO::FETCH_ASSOC)
@@ -869,11 +897,27 @@ final class LifecycleConnection extends Connection
             return [['start_ticks' => $row['start_ticks'], 'started_at' => $row['started_at']]];
         }
 
-        if (str_contains($sql, 'FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '` WHERE state = \'queued\'')) {
+        if (str_starts_with($sql, 'SELECT session_id, media_item_id')) {
+            $window = $this->reclaimWindowSeconds($sql);
             $due = array_values(array_filter(
                 $this->claims,
-                static fn (array $row): bool => $row['state'] === 'queued' && (int) $row['not_before_at'] <= time()
-                    && ($cutoff === null || (int) $row['updated_at'] >= time() - $cutoff),
+                static function (array $row) use ($cutoff, $window): bool {
+                    if ((int) $row['not_before_at'] > time()) {
+                        return false;
+                    }
+                    if ($cutoff !== null && (int) $row['updated_at'] < time() - $cutoff) {
+                        return false;
+                    }
+                    if ($row['state'] === 'queued') {
+                        return true;
+                    }
+
+                    // phlix-lastfm-020: a `submitting` row is due only past
+                    // the declared crash window — a live claim is not.
+                    return $window !== null
+                        && $row['state'] === 'submitting'
+                        && (int) $row['updated_at'] < time() - $window;
+                },
             ));
             usort($due, static fn (array $a, array $b): int => (int) $a['not_before_at'] <=> (int) $b['not_before_at']);
             $limit = preg_match('/LIMIT (\d+)/', $sql, $m) === 1 ? max(1, (int) $m[1]) : 1;
@@ -1007,6 +1051,13 @@ final class LifecycleConnection extends Connection
         }
 
         if (str_contains($sql, "SET state = 'submitting'")) {
+            // The stale-`submitting` reclaim flip (phlix-lastfm-020) carries
+            // the crash-window arm: a row that has not aged past it is a
+            // live claim and the flip affects zero rows.
+            $window = $this->reclaimWindowSeconds($sql);
+            if ($window !== null && (int) $this->claims[$pair]['updated_at'] >= time() - $window) {
+                return 0;
+            }
             $this->claims[$pair]['state'] = 'submitting';
             $this->claims[$pair]['updated_at'] = time();
 

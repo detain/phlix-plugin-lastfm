@@ -15,6 +15,7 @@ use PDO;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
+use Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmPlaybackStateTable;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmMysqlPlaybackStateStore;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmPlaybackStateStore;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmScrobbler;
@@ -325,6 +326,147 @@ final class LastfmPlaybackStateClaimAtomicityTest extends TestCase
         $this->assertSame('submitting', $table->stateOf('s-new', 'm-new'), 'a fresh claim is born owned, exactly as shipped');
         $this->assertFalse($store->claimPair('s-new', 'm-new', 'u1', 'SK', 'Track', 'Artist', null, 1765000000), 'the pair key still admits exactly one winner');
     }
+
+    /**
+     * Law 8 (phlix-lastfm-020): an ORPHANED `submitting` row is reclaimed
+     * and replayed once it has passed the declared crash window.
+     *
+     * Before this cure `dueClaims()` read `queued` only, so a row whose
+     * worker died between the flip and the verdict — or whose verdict write
+     * failed while the store was unreachable — was neither replayable nor
+     * clearable: `readClaimState` reported it to every repeat stop as an
+     * outstanding submission, and the pair sat suppressed for the full 24 h
+     * TTL while nothing on any worker still owed it an answer. The drain
+     * is now the recovery leg, and the row's persisted submit tuple (the
+     * same timestamp) makes the replay Last.fm-dedup-harmless.
+     */
+    public function testAStaleSubmittingRowIsReclaimedAndReplayed(): void
+    {
+        $table = new SharedClaimTable();
+        $stale = time() - LastfmPlaybackStateStore::STALE_SUBMITTING_SECONDS - 60;
+        $table->seed('s-crash', 'm-crash', 'submitting', 1, 0, 'SK', $stale);
+
+        $store = new LastfmMysqlPlaybackStateStore(new ClaimTableConnection($table));
+
+        $due = $store->dueClaims(5);
+        $this->assertCount(1, $due, 'a submitting row past the crash window is due work again, not a 24 h orphan [lastfm-020]');
+        $this->assertSame('s-crash', $due[0]['session_id']);
+        $this->assertSame('SK', $due[0]['session_key'], 'the replay carries the tuple persisted at claim time — same timestamp, dedupe-safe');
+        $this->assertSame('submitting', $table->stateOf('s-crash', 'm-crash'), 'the reclaim re-owns the row through the same flip law');
+
+        // And the new owner's verdict settles it like any other claim.
+        $store->markDone('s-crash', 'm-crash');
+        $this->assertSame('done', $table->stateOf('s-crash', 'm-crash'));
+    }
+
+    /**
+     * Law 8b (phlix-lastfm-020): the reclaim is a CLAIM, not a steal.
+     * A `submitting` row inside the window is a live submission and stays
+     * invisible; and of two drains racing over one stale row, exactly one
+     * wins it — the winner's flip refreshes `updated_at`, which puts the
+     * loser's own predicate out of reach.
+     */
+    public function testTheReclaimNeverStealsALiveClaimAndHasOneWinner(): void
+    {
+        $table = new SharedClaimTable();
+        $table->seed('s-live', 'm-live', 'submitting', 1, 0, 'SK', time());
+        $liveStore = new LastfmMysqlPlaybackStateStore(new ClaimTableConnection($table));
+        $this->assertSame([], $liveStore->dueClaims(5), 'a claim a live worker still holds is not due work [lastfm-020]');
+
+        $table->seed('s-race2', 'm-race2', 'submitting', 1, 0, 'SK', time() - LastfmPlaybackStateStore::STALE_SUBMITTING_SECONDS - 1);
+        $workerA = new LastfmMysqlPlaybackStateStore(new ClaimTableConnection($table));
+        $workerB = new LastfmMysqlPlaybackStateStore(new ClaimTableConnection($table));
+
+        $this->assertCount(1, $workerA->dueClaims(5), 'the first drain wins the stale row');
+        $this->assertCount(0, $workerB->dueClaims(5), 'the second finds the flip already made — the stale row is never signed twice [lastfm-020]');
+    }
+
+    /**
+     * Law 8c (phlix-lastfm-020): the crash window is a DECLARED bound of
+     * the contract, ordered against the clocks it must respect — well
+     * above the longest honest in-flight submission (one event's wall
+     * clock) so a live claim is never stolen, and far inside the TTL so
+     * the suppression the finding measured collapses from days to minutes.
+     */
+    public function testTheCrashWindowIsDeclaredBetweenTheEventClockAndTheTtl(): void
+    {
+        $window = LastfmPlaybackStateStore::STALE_SUBMITTING_SECONDS;
+
+        $this->assertGreaterThan(
+            10.0 * LastfmScrobbler::EVENT_WALL_CLOCK_SECONDS,
+            (float) $window,
+            'a live claim must be an order of magnitude inside the window before anyone may re-take it [lastfm-020]',
+        );
+        $this->assertLessThan(
+            (float) LastfmPlaybackStateStore::CLAIM_TTL_SECONDS,
+            (float) $window,
+            'the reclaim must fire long before the TTL the orphaned row used to wait out [lastfm-020]',
+        );
+    }
+
+    /**
+     * Law 9 (phlix-lastfm-033): the TTL sweep rides the DRAIN too, not only
+     * `recordStart()`. A stop-heavy or quiet host — one that plays more
+     * than it starts — accumulated expired rows against the hourly
+     * throttle its start leg never reached. Same per-worker throttle, so
+     * the drain pays for the sweep at most once per window.
+     */
+    public function testTheDrainSweepsOpportunistically(): void
+    {
+        (new \ReflectionProperty(LastfmMysqlPlaybackStateStore::class, 'lastSweepAt'))
+            ->setValue(null, null);
+
+        $table = new SharedClaimTable();
+        $conn = new ClaimTableConnection($table);
+        $store = new LastfmMysqlPlaybackStateStore($conn);
+
+        $store->dueClaims(5);
+
+        $sweeps = array_values(array_filter(
+            $table->statements,
+            static fn (array $call): bool => str_contains($call[0], 'DELETE FROM') && str_contains($call[0], 'updated_at <'),
+        ));
+        $this->assertCount(2, $sweeps, 'the drain leg pays the sweep pair — both tables [lastfm-033]');
+        $this->assertStringContainsString('`' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`', $sweeps[0][0]);
+        $this->assertStringContainsString('`' . CreateLastfmPlaybackStateTable::NAME_START . '`', $sweeps[1][0]);
+
+        // Throttled like every other caller: the next drain inside the
+        // window does not re-issue it.
+        $store->dueClaims(5);
+        $this->assertCount(2, array_values(array_filter(
+            $table->statements,
+            static fn (array $call): bool => str_contains($call[0], 'DELETE FROM') && str_contains($call[0], 'updated_at <'),
+        )), 'the sweep stays one-per-window across drains [lastfm-010 law preserved]');
+    }
+
+    /**
+     * Law 10 (phlix-lastfm-033): the depth gauge counts what the drain could
+     * actually hand out. The count used to name `state = 'queued'` alone,
+     * which reported rows still on a backoff (and, since 020, hidden
+     * reclaimable rows) as pending work no event would take.
+     */
+    public function testTheQueueDepthSpeaksTheDrainsOwnPredicate(): void
+    {
+        $table = new SharedClaimTable();
+        $table->seed('s-due', 'm-due', 'queued', 1, time() - 10);
+        $table->seed('s-immature', 'm-immature', 'queued', 1, time() + 600);
+        $table->seed('s-live', 'm-live', 'submitting', 1, 0, 'SK', time());
+        $table->seed('s-stale', 'm-stale', 'submitting', 1, time() - 10, 'SK', time() - LastfmPlaybackStateStore::STALE_SUBMITTING_SECONDS - 1);
+
+        $store = new LastfmMysqlPlaybackStateStore(new ClaimTableConnection($table));
+
+        $this->assertSame(2, $store->queuedClaimCount(), 'due queued + stale reclaim, never an immature backoff or a live claim [lastfm-033/020]');
+
+        $countSql = null;
+        foreach ($table->statements as [$sql, $_]) {
+            if (str_starts_with($sql, 'SELECT COUNT(*)')) {
+                $countSql = $sql;
+            }
+        }
+        $this->assertIsString($countSql, 'premise: the gauge queried the table');
+        $this->assertStringContainsString('not_before_at <= UNIX_TIMESTAMP()', $countSql, 'the gauge carries the maturity arm the drain admits on [lastfm-033]');
+        $this->assertStringContainsString("state = 'submitting'", $countSql, 'the gauge spans the same two in-flight states the drain reclaims [lastfm-020]');
+    }
 }
 
 /**
@@ -340,7 +482,7 @@ final class SharedClaimTable
     public array $statements = [];
 
     /** @return $this */
-    public function seed(string $sessionId, string $mediaItemId, string $state, int $attempts = 1, int $notBeforeAt = 0, string $sessionKey = 'SK'): self
+    public function seed(string $sessionId, string $mediaItemId, string $state, int $attempts = 1, int $notBeforeAt = 0, string $sessionKey = 'SK', ?int $updatedAt = null): self
     {
         $this->rows[$sessionId . '|' . $mediaItemId] = [
             'session_id'         => $sessionId,
@@ -354,6 +496,10 @@ final class SharedClaimTable
             'attempts'           => $attempts,
             'not_before_at'      => $notBeforeAt,
             'state'              => $state,
+            // Fresh unless a scenario says otherwise: the TTL leg is not
+            // modelled here, but the stale-`submitting` reclaim window
+            // (phlix-lastfm-020) IS, and it ages on this column.
+            'updated_at'         => $updatedAt ?? time(),
         ];
 
         return $this;
@@ -426,13 +572,80 @@ final class ClaimTableConnection extends Connection
         if (str_starts_with($sql, 'INSERT IGNORE')) {
             return $this->applyInsertIgnore($sql, $binds);
         }
+        // The depth gauge (phlix-lastfm-033): a COUNT answers over the SAME
+        // due predicate the candidate read applies, read out of the
+        // statement's own text — a store whose count drifted from its drain
+        // is convicted by the law below.
+        if (preg_match('/^SELECT COUNT\(\*\) AS n FROM/', $sql) === 1) {
+            $window = $this->reclaimWindowSeconds($sql);
+            $now = time();
+            $n = 0;
+            foreach ($this->claimTable->rows as $row) {
+                if ($this->isDueRow($row, $now, $window)) {
+                    $n++;
+                }
+            }
+
+            return [['n' => $n]];
+        }
+
+        // The opportunistic drain sweep (phlix-lastfm-033) and any other
+        // write: an affected-rows answer over rows this narrow venue does
+        // not age, so nothing is removed.
+        if (str_starts_with($sql, 'DELETE')) {
+            return 0;
+        }
 
         return [];
     }
 
     /**
-     * The candidate read: `queued`, matured, oldest first, capped. The
-     * TTL leg is not modelled — every row this suite seeds is fresh.
+     * The one due predicate this venue models: matured, and either
+     * `queued` or a `submitting` row past the crash window.
+     *
+     * @param array<string, mixed> $row
+     */
+    private function isDueRow(array $row, int $now, ?int $window): bool
+    {
+        if ((int) $row['not_before_at'] > $now) {
+            return false;
+        }
+        if ($row['state'] === 'queued') {
+            return true;
+        }
+
+        // A `submitting` row is due ONLY past the declared crash window
+        // (phlix-lastfm-020); a live claim is never stolen.
+        return $window !== null
+            && $row['state'] === 'submitting'
+            && (int) $row['updated_at'] < $now - $window;
+    }
+
+    /**
+     * The crash-window seconds the statement re-claims stale `submitting`
+     * rows at, read out of its OWN text (phlix-lastfm-020) — never
+     * hardcoded, so a store that aged the reclaim at a different number
+     * than it writes is convicted here.
+     */
+    private function reclaimWindowSeconds(string $sql): ?int
+    {
+        if (
+            preg_match(
+                "/state = 'submitting' AND updated_at < DATE_SUB\(NOW\(\), INTERVAL (\d+) SECOND\)/",
+                $sql,
+                $m,
+            ) !== 1
+        ) {
+            return null;
+        }
+
+        return (int) $m[1];
+    }
+
+    /**
+     * The candidate read: `queued` PLUS the stale-`submitting` reclaim arm
+     * (phlix-lastfm-020), matured, oldest first, capped. The TTL leg is not
+     * modelled — every row this suite seeds is fresh.
      *
      * @return list<array<string, mixed>>
      */
@@ -442,15 +655,32 @@ final class ClaimTableConnection extends Connection
         if (preg_match('/LIMIT (\d+)/', $sql, $matches) === 1) {
             $limit = max(1, (int) $matches[1]);
         }
+        $window = $this->reclaimWindowSeconds($sql);
 
         $now = time();
         $due = array_values(array_filter(
             $this->claimTable->rows,
-            static fn (array $row): bool => $row['state'] === 'queued' && (int) $row['not_before_at'] <= $now,
+            fn (array $row): bool => $this->isDueRow($row, $now, $window),
         ));
         usort($due, static fn (array $a, array $b): int => (int) $a['not_before_at'] <=> (int) $b['not_before_at']);
 
-        return array_slice($due, 0, $limit);
+        return array_map(
+            static fn (array $row): array => [
+                'session_id'         => $row['session_id'],
+                'media_item_id'      => $row['media_item_id'],
+                'user_id'            => $row['user_id'],
+                'session_key'        => $row['session_key'],
+                'track'              => $row['track'],
+                'artist'             => $row['artist'],
+                'album'              => $row['album'],
+                'scrobble_timestamp' => $row['scrobble_timestamp'],
+                'attempts'           => $row['attempts'],
+                // The state travels so the store can pick its flip
+                // predicate (phlix-lastfm-020).
+                'state'              => $row['state'],
+            ],
+            array_slice($due, 0, $limit),
+        );
     }
 
     /**
@@ -474,7 +704,17 @@ final class ClaimTableConnection extends Connection
         }
 
         if (str_contains($sql, "SET state = 'submitting'")) {
+            // The stale-`submitting` reclaim carries an extra predicate arm
+            // (phlix-lastfm-020): the row must have aged past the crash
+            // window. A second drain racing the same stale row finds the
+            // winner's flip already refreshed `updated_at`, so its own
+            // predicate no longer matches and it affects zero rows.
+            $window = $this->reclaimWindowSeconds($sql);
+            if ($window !== null && (int) $this->claimTable->rows[$pair]['updated_at'] >= time() - $window) {
+                return 0;
+            }
             $this->claimTable->rows[$pair]['state'] = 'submitting';
+            $this->claimTable->rows[$pair]['updated_at'] = time();
 
             return 1;
         }
@@ -487,6 +727,11 @@ final class ClaimTableConnection extends Connection
             // for) does the addition and the bind is a DELAY, never an
             // epoch a caller computed on its own clock [lastfm-014].
             $this->claimTable->rows[$pair]['not_before_at'] = time() + max(0, (int) ($binds['not_before_in'] ?? 0));
+            // MySQL's `ON UPDATE CURRENT_TIMESTAMP` on the shipped column:
+            // every state write ages the row afresh, which is what makes
+            // the crash window measure from the LAST write, not from the
+            // enqueue [lastfm-020].
+            $this->claimTable->rows[$pair]['updated_at'] = time();
 
             return 1;
         }
@@ -497,6 +742,7 @@ final class ClaimTableConnection extends Connection
         }
         $this->claimTable->rows[$pair]['state'] = $settled;
         $this->claimTable->rows[$pair]['not_before_at'] = 0;
+        $this->claimTable->rows[$pair]['updated_at'] = time();
 
         return 1;
     }

@@ -75,6 +75,31 @@ interface LastfmPlaybackStateStore
     public const REFUSAL_BACKOFF_SECONDS = 900;
 
     /**
+     * The declared crash window: a `submitting` row whose `updated_at` is
+     * older than this is a submission whose worker is GONE, and the drain
+     * re-claims and replays it exactly like a `queued` one
+     * (phlix-lastfm-020).
+     *
+     * Before this window existed, `dueClaims()` read `queued` only, so an
+     * orphaned `submitting` row — a worker killed mid-request, or a verdict
+     * write that failed while the store was unreachable — was neither
+     * replayable nor clearable: `readClaimState` reported it to every
+     * repeat stop as "an outstanding submission awaiting replay", which
+     * suppressed the pair for the full 24 h TTL while nothing on any worker
+     * still owed it an answer.
+     *
+     * The window must exceed the longest HONEST in-flight submission so a
+     * live claim is never stolen: one playback event blocks at most
+     * {@see LastfmScrobbler::EVENT_WALL_CLOCK_SECONDS} (17 s), and the
+     * deferred seam clamps every await to its own budget — so 300 s sits an
+     * order of magnitude above the worst case while returning a crashed
+     * pair to the queue in minutes, not days. The replay is safe by the
+     * queue's own law: the submit tuple persisted at claim time carries the
+     * original timestamp, and Last.fm dedupes same-timestamp replays.
+     */
+    public const STALE_SUBMITTING_SECONDS = 300;
+
+    /**
      * Upsert the durable resume offset for a pair and settle the verdicts a
      * new start supersedes — a new start is authoritative for the offset
      * (mirrors the in-process rule that {@see PlaybackStarted} clears the
@@ -181,14 +206,25 @@ interface LastfmPlaybackStateStore
      * dispatches what a plain SELECT returned lets two workers sign the
      * same listen.
      *
+     * The due set spans BOTH in-flight states (phlix-lastfm-020): a
+     * `submitting` row whose `updated_at` has passed
+     * {@see self::STALE_SUBMITTING_SECONDS} is a claim whose worker died
+     * before writing a verdict, and an implementation must re-claim and
+     * replay it under the same flip law — otherwise the pair is neither
+     * replayable nor clearable, and `readClaimState` keeps reporting the
+     * dead row as an outstanding submission that suppresses every repeat
+     * stop until the TTL. A `submitting` row YOUNGER than the window is a
+     * live claim and must stay invisible here.
+     *
      * A row the implementation claims and then declines to use is a
      * REFUSAL, and a refusal must cost the row something (phlix-lastfm-009
      * r1): it goes back to `queued` with one attempt spent and a maturity
      * at least {@see self::REFUSAL_BACKOFF_SECONDS} ahead, and once it has
      * spent {@see self::MAX_CLAIM_REFUSALS} it settles `terminal` instead.
      * Handing it back at the maturity it was found at is not neutral — the
-     * drain admits the single oldest-due row per event, so a row refused at
-     * its own maturity re-takes that slot on every event forever, starving
+     * drain admits the oldest-due rows per event in a bounded batch, so a
+     * row refused at
+     * its own maturity re-takes a head slot on every event forever, starving
      * the whole queue and never aging out (the refresh also keeps it inside
      * the TTL window it would otherwise escape through).
      *
@@ -213,9 +249,17 @@ interface LastfmPlaybackStateStore
     public function deleteClaimsForUser(string $userId): void;
 
     /**
-     * Count of live queued rows — reported by the disable-path
-     * disposition log (a durable queue survives the disable; an
-     * in-process one does not).
+     * Depth of the DUE set — rows a drain could actually hand out right
+     * now, reported by the disable-path disposition log and the drain's
+     * depth gauge (a durable queue survives the disable; an in-process
+     * one does not).
+     *
+     * An implementation must apply {@see self::dueClaims()}'s own
+     * predicate, not a bare state count (phlix-lastfm-033): rows still on
+     * a backoff and rows the TTL has aged out are not pending work, and
+     * the stale-`submitting` reclaim rows ARE (phlix-lastfm-020). A count
+     * that drifts from the drain's reach overstates the queue to whoever
+     * reads the gauge.
      */
     public function queuedClaimCount(): int;
 }

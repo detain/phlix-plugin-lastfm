@@ -77,15 +77,18 @@ use Psr\Log\NullLogger;
  * {@see self::BREAKER_COOLDOWN_SECONDS}; the gate touches no queue entry
  * and marks no pair, so everything in flight simply waits for the window.
  *
- * Drain budget law (021, tightened by 004, made a WALL CLOCK by 018): the
- * replay portion of a stop event runs only AFTER the session gate (an
- * unconnected user's stop pays for nobody else's retries) and under TWIN
- * budgets — at most {@see self::MAX_DRAIN_PER_EVENT} dispatch (the count
- * budget is ONE per event, so a single dispatch is the whole replay share)
- * and at most {@see self::MAX_DRAIN_SECONDS} of monotonic time, whichever
- * bound is hit first. Once the window is spent the drain admits nothing
- * further: in-process jobs stay queued with their attempts untouched and
- * durable rows simply remain due for a later event. Since S-lastfm-018 that
+ * Drain budget law (021, tightened by 004, made a WALL CLOCK by 018, batched
+ * again by 019/020): the replay portion of a stop event runs only AFTER the
+ * session gate (an unconnected user's stop pays for nobody else's retries)
+ * and under TWIN budgets — at most {@see self::MAX_DRAIN_PER_EVENT} dispatch
+ * (the ceiling-1 era of 004 ended with 020: one admission per event made a
+ * sparse-stop host lose durable backlog to the 24 h TTL un-replayed,
+ * phlix-lastfm-035) and at most {@see self::MAX_DRAIN_SECONDS} of monotonic
+ * time, whichever bound is hit first. Once the window is spent the drain
+ * admits nothing further: in-process jobs stay queued with their attempts
+ * untouched and durable rows handed out past the window are handed BACK
+ * cost-free (attempts and maturity as found — phlix-lastfm-020), so a
+ * stopped drain leaves nothing stranded in `submitting`. Since S-lastfm-018 that
  * window is no longer merely an admission gate: a REPLAY await is clamped to
  * it (the drain leg's `$deadlineAt` is the tighter of this window and the
  * event clock, {@see self::dispatchDeadline()}), so a slow upstream can no
@@ -184,10 +187,14 @@ class LastfmScrobbler
      * Pairs (`sessionId|mediaItemId`) handed to the in-process retry queue
      * without completion — a repeat stop must not enqueue a duplicate
      * submission, but this is NOT a permanent verdict: every path that
-     * loses the queue entry (drain success marks first, exhausted drop,
-     * overflow eviction, session purge) clears the marker, so the next
-     * stop re-admits the pair honestly. Durable mode has no marker — the
-     * claim row carries the same role atomically across workers.
+     * LOSES the queue entry without a verdict (drain success marks first,
+     * transient-exhausted drop, overflow eviction, session purge) clears
+     * the marker, so the next stop re-admits the pair honestly. A drained
+     * job that earns a PERMANENT rejection keeps its suppression instead
+     * (phlix-lastfm-020): the marker hands over to the terminal map, the
+     * in-process twin of the durable drain's `markTerminal`.
+     * Durable mode has no marker — the claim row carries the same role
+     * atomically across workers.
      *
      * @var array<string, true>
      */
@@ -230,24 +237,30 @@ class LastfmScrobbler
     public const MAX_SCROBBLE_ATTEMPTS = 3;
 
     /**
-     * Replay COUNT budget per stop event. Tightened to ONE under 004: the
-     * drain now runs after the session gate and serves at most a single
-     * queued submission per event, so no stop request ever pays for a
-     * batch of other users' retries. Paired with the
-     * {@see self::MAX_DRAIN_SECONDS} time budget (021): since S-lastfm-018
-     * that window clamps the admitted replay's own await, so one slow
-     * upstream can no longer hold the stop callback past the window; later
-     * events re-enter under a fresh one.
+     * Replay COUNT budget per stop event. The ceiling-1 era (004) ended
+     * with S-lastfm-019/020: a single admission made the durable queue
+     * drain one row per stop, so a host with a real backlog and sparse
+     * stops lost rows to the 24 h TTL un-replayed (phlix-lastfm-035).
+     * The bound is now a BATCH the time window actually fits: the drain
+     * fetches at most this many due claims and admits no further dispatch
+     * once {@see self::MAX_DRAIN_SECONDS} is spent, so a stop event pays
+     * for a bounded queue in bounded time — min(batch, budget-fitting)
+     * replays, never an unbounded burst. Eight is the documented cap
+     * decision: at the 2 s window and the post-018 clamped await it is
+     * unreachable in an honest drain (each admitted replay costs real
+     * seconds), so it bounds the fetch and the row-strand surface while
+     * the wall clock does the actual admitting.
      */
-    private const MAX_DRAIN_PER_EVENT = 1;
+    public const MAX_DRAIN_PER_EVENT = 8;
 
     /**
      * Total-time budget for the drain portion of ONE stop event, in seconds
      * measured on the monotonic clock ({@see LastfmApi::monotonicSeconds()},
      * the same hrtime seam as queue maturity and the breaker window, so a
      * wall-clock step can neither cut the window short nor stretch it).
-     * The count budget (004: one admission) caps how much work an event
-     * admits; this caps how long even a single admitted replay chain may
+     * The count budget (004's one admission, batched to
+     * {@see self::MAX_DRAIN_PER_EVENT} by 020) caps how much work an event
+     * admits; this caps how long even an admitted replay chain may
      * take: during a slow-timeout brownout sequential requests (the host
      * HTTP timeout is 10 s each) would otherwise wedge the resident worker
      * per stop event. Since S-lastfm-018 this window is enforced ACROSS THE
@@ -288,9 +301,10 @@ class LastfmScrobbler
      *
      * The clock is composed, not asserted: the drain window plus ONE honest
      * request allowance plus {@see self::EVENT_WALL_CLOCK_MARGIN_SECONDS}.
-     * Those are the legs a single event can actually run — a stop event holds
-     * one replay (clamped tightly to {@see self::MAX_DRAIN_SECONDS}, see above)
-     * and its own submission, and a start event holds only its now-playing
+     * Those are the legs a single event can actually run — a stop event's
+     * replay share is a BATCH bounded by {@see self::MAX_DRAIN_SECONDS}
+     * itself, however many admissions fit inside it (020), plus its own
+     * submission, and a start event holds only its now-playing
      * post. A bound smaller than one full request would truncate the live
      * scrobble and lose the listen; a bound of two full requests (as an earlier
      * draft of this step had it) would be 30 s against a pre-fix worst case of
@@ -1486,16 +1500,38 @@ class LastfmScrobbler
                 try {
                     $store->markDone($sessionId, $mediaItemId);
                 } catch (\Throwable $t) {
-                    // The API ACCEPTED the scrobble; a lost mark costs at
-                    // most one re-submission later (Last.fm dedups same-
-                    // timestamp replays) — never a crash path.
-                    $this->logger->warning('Last.fm scrobble state store unavailable — falling back to in-process state', [
+                    // The API ACCEPTED the scrobble but the durable verdict
+                    // did not land — and the fallback used to be
+                    // `markPairScrobbled($pairKey)`, a map the durable
+                    // head-gate NEVER reads (phlix-lastfm-020): it bought
+                    // nothing. The cure acts on the ROW: re-queue it with
+                    // its attempts spent, so the next drain replays the
+                    // SAME persisted tuple — same timestamp, Last.fm-dedup
+                    // harmless — and whatever answer lands then writes. A
+                    // re-queue that also throws leaves the row
+                    // `submitting`, where the stale-`submitting` reclaim
+                    // window (LastfmPlaybackStateStore::
+                    // STALE_SUBMITTING_SECONDS) returns it to a later drain
+                    // instead of the 24 h TTL — the loss this step exists
+                    // to close. Never a crash path.
+                    $this->logger->warning('Last.fm scrobble accepted but the durable done-mark failed — the row is re-queued for a dedupe-safe replay', [
                         'hook'      => 'scrobble.mark-done',
                         'user_id'   => $userId,
                         'exception' => get_class($t),
                         'error'     => LogSafety::boundedMessage($t),
                     ]);
-                    $this->markPairScrobbled($pairKey);
+                    try {
+                        $store->markQueued(
+                            $sessionId,
+                            $mediaItemId,
+                            self::MAX_SCROBBLE_ATTEMPTS,
+                            (int) ceil(self::retryBackoffSeconds(null)),
+                        );
+                    } catch (\Throwable) {
+                        // Store still down: the reclaim window is the
+                        // documented backstop — nothing to add to the
+                        // warning that already fired.
+                    }
                 }
             } else {
                 $this->markPairScrobbled($pairKey);
@@ -1582,13 +1618,33 @@ class LastfmScrobbler
             try {
                 $store->markTerminal($sessionId, $mediaItemId);
             } catch (\Throwable $t) {
-                $this->logger->warning('Last.fm scrobble state store unavailable — falling back to in-process state', [
+                // Same law as the accepted-mark catch above
+                // (phlix-lastfm-020): the durable head-gate reads the ROW,
+                // never the in-process map, so `markPairScrobbled` here
+                // suppressed nothing — the pair would have re-submitted on
+                // every stop until the TTL. Re-queue the row instead: the
+                // next drain replays the same tuple, and the wire's own
+                // verdict (rejected again → terminal, store now healthy →
+                // terminal) settles it; attempts are pre-spent so the
+                // replay cannot loop. A re-queue that also throws leaves
+                // the row to the stale-`submitting` reclaim window.
+                $this->logger->warning('Last.fm scrobble terminal-mark failed — the row is re-queued to settle its verdict on replay', [
                     'hook'      => 'scrobble.mark-terminal',
                     'user_id'   => $userId,
                     'exception' => get_class($t),
                     'error'     => LogSafety::boundedMessage($t),
                 ]);
-                $this->markPairScrobbled($pairKey);
+                try {
+                    $store->markQueued(
+                        $sessionId,
+                        $mediaItemId,
+                        self::MAX_SCROBBLE_ATTEMPTS,
+                        (int) ceil(self::retryBackoffSeconds(null)),
+                    );
+                } catch (\Throwable) {
+                    // Store still down: the reclaim window is the
+                    // documented backstop.
+                }
             }
         } else {
             $this->markPairScrobbled($pairKey);
@@ -1913,12 +1969,39 @@ class LastfmScrobbler
 
             return;
         }
-        // Dropped: the scrobble is LOST, so it must NOT stay suppressed
-        // — clear the marker and let a future stop re-admit honestly
-        // (018: suppression outliving the queue entry was the bug).
         if (isset($job['pair_key'])) {
             unset($this->queuedPairs[$job['pair_key']]);
         }
+        if (!$outcome->transient) {
+            // Permanent rejection (phlix-lastfm-020): this is the same
+            // verdict the LIVE in-process path reaches in
+            // applyScrobbleVerdict and the durable drain persists as
+            // `markTerminal` — a doomed track must not re-dispatch on
+            // every later stop, so the pair takes the terminal marker
+            // (the start-re-arm law clears it for a genuinely new listen).
+            // The old code fell through to the exhaustion line below,
+            // which claimed "dropped after exhausting retries" for a job
+            // that never exhausted anything, and left the pair unmarked so
+            // the next stop re-submitted the doomed track — the in-process
+            // half of the divergence this step closes.
+            if (isset($job['pair_key'])) {
+                $this->markPairScrobbled($job['pair_key']);
+            }
+            $this->logger->warning('Last.fm queued scrobble permanently rejected — the pair takes its terminal verdict', [
+                'user_id'       => $job['user_id'],
+                'attempts'      => $job['attempts'],
+                'media_item_id' => $job['media_item_id'],
+            ]);
+
+            return;
+        }
+        // Transient exhaustion: the scrobble is LOST, so it must NOT stay
+        // suppressed — clear the marker and let a future stop re-admit
+        // honestly (018: suppression outliving the queue entry was the
+        // bug). This is the one leg the "exhausting retries" line is true
+        // of; it matches the durable drain, which persists the same
+        // exhaustion verdict as `markTerminal` because its row IS the
+        // suppression memory the TTL will age out.
         $this->logger->warning('Last.fm queued scrobble dropped after exhausting retries', [
             'user_id'       => $job['user_id'],
             'attempts'      => $job['attempts'],
@@ -1931,16 +2014,21 @@ class LastfmScrobbler
      * Replay due claims from the durable queue (store mode).
      *
      * Rows survive worker death and restarts — any worker drains them.
-     * Twin budgets per event (021): the batch is capped at
-     * {@see self::MAX_DRAIN_PER_EVENT} due claims and the loop admits no
-     * dispatch once the {@see self::MAX_DRAIN_SECONDS} window is spent —
-     * the excess past the cap was never handed out, so it simply stays
-     * due. What this call DID hand out it also owns: dueClaims claims
-     * each row it returns (phlix-lastfm-009), so a row skipped by the
-     * mid-drain guards below sits `submitting` for this worker's verdict
-     * (or the TTL) rather than riding back into another drain; what a row
-     * this call fails to ANSWER costs is stated on
-     * {@see self::handBackUnansweredClaim()}.
+     * Twin budgets per event (021, batched by 020): the batch is capped
+     * at {@see self::MAX_DRAIN_PER_EVENT} due claims and the loop admits
+     * no dispatch once the {@see self::MAX_DRAIN_SECONDS} window is spent.
+     * Rows past the cap were never handed out, so they simply stay due;
+     * rows this call DID hand out but will not dispatch (the window closed
+     * mid-batch, phlix-lastfm-020) are handed BACK to `queued` cost-free —
+     * attempts and maturity exactly as found, because an over-budget skip
+     * is not a failure: the next event replays them in order. (Refusals
+     * inside dueClaims are costed by the store's own law; a row this call
+     * fails to ANSWER is costed by
+     * {@see self::handBackUnansweredClaim()}.) A drain that stops on a
+     * full batch logs the durable queue DEPTH first — the gauge that makes
+     * the documented cap decision observable (a quiet host whose backlog
+     * outruns min(batch, budget) loses rows to the TTL, and the operator
+     * should see that coming).
      * Attempt semantics mirror {@see self::drainRetryQueue()}; the submit
      * tuple (session-key snapshot, timestamp) persisted at queueing time
      * makes the replay Last.fm-dedup-identical. A throw inside one row's
@@ -1948,8 +2036,9 @@ class LastfmScrobbler
      * flipped is handed back to `queued` with an attempt spent by
      * {@see self::handBackUnansweredClaim()}, because after the ownership
      * flip an un-answered claim is not merely pending — nothing ever
-     * re-claims a `submitting` row, so losing the answer loses the row
-     * until the TTL deletes it. Only a throw that outlives THAT write (the
+     * re-claims a `submitting` row until the stale-`submitting` reclaim
+     * window (phlix-lastfm-020), so losing the answer delays the listen
+     * for that whole window. Only a throw that outlives THAT write (the
      * store itself is unreachable) falls to the outer containment.
      */
     private function drainDurableClaims(): void
@@ -1961,6 +2050,25 @@ class LastfmScrobbler
         try {
             $this->drainDeadlineAt = LastfmApi::monotonicSeconds() + self::MAX_DRAIN_SECONDS;
             $due = $store->dueClaims(self::MAX_DRAIN_PER_EVENT);
+            if (count($due) >= self::MAX_DRAIN_PER_EVENT) {
+                // The batch was full, so the queue may hold more than this
+                // event can pay for — read the depth from the store's own
+                // due predicate (phlix-lastfm-020/033) and announce it.
+                // Best-effort: a depth probe that fails must never stop the
+                // drain this call already owns rows of.
+                try {
+                    $depth = $store->queuedClaimCount();
+                } catch (\Throwable) {
+                    $depth = -1;
+                }
+                if ($depth !== 0) {
+                    $this->logger->warning('Last.fm durable scrobble queue depth beyond this event\'s batch', [
+                        'batch'          => self::MAX_DRAIN_PER_EVENT,
+                        'due_remaining'  => $depth,
+                        'budget_seconds' => self::MAX_DRAIN_SECONDS,
+                    ]);
+                }
+            }
             // Same mid-batch law as the in-process drain (phlix-lastfm-014):
             // once a user's session is purged, their remaining due claims
             // this batch are doomed — skip dispatch, the purge already
@@ -1976,12 +2084,28 @@ class LastfmScrobbler
                 }
                 if (self::drainDeadlineReached($this->drainDeadlineAt, LastfmApi::monotonicSeconds())) {
                     // Window spent. Rows past the cap were never handed out
-                    // by dueClaims, so they stay 'queued' and a later stop
-                    // re-fetches them; the row this call DID take (index 0,
-                    // the only one the 004 cap admits) is claimed and stays
-                    // 'submitting' for this worker's verdict or the TTL —
-                    // unreachable while the cap is one, kept as the belt for
-                    // any future count relaxation.
+                    // by dueClaims, so they stay 'queued'; the rows this
+                    // call DID hand out and will not dispatch are handed
+                    // back now (phlix-lastfm-020) — left `submitting` they
+                    // would idle until the stale-claim reclaim window,
+                    // and a due row the drain merely outran has earned
+                    // nothing: no attempt spent, no maturity moved.
+                    $remaining = array_slice($due, $index);
+                    foreach ($remaining as $skipped) {
+                        try {
+                            $store->markQueued(
+                                $skipped['session_id'],
+                                $skipped['media_item_id'],
+                                $skipped['attempts'],
+                                0,
+                            );
+                        } catch (\Throwable) {
+                            // Store went down mid-hand-back: the row rides
+                            // the reclaim window, and the outer containment
+                            // below is what the next statement's failure
+                            // will reach anyway.
+                        }
+                    }
                     $this->logger->debug('Last.fm durable claim drain stopped: total-time budget spent', [
                         'dispatched'     => $index,
                         'remaining'      => count($due) - $index,
@@ -2141,11 +2265,18 @@ class LastfmScrobbler
 
             return false;
         }
-        // Terminal / exhausted: mark so the pair stops re-dispatching
-        // (019 law); the WARNING carries NO track/artist (privacy
-        // pins mirrored from the in-process drain).
+        // Terminal / exhausted (019 law): persist the suppression — the row
+        // IS the dedupe memory here, and both verdicts mean "this pair
+        // stops re-dispatching until the TTL ages it out" (phlix-lastfm-020
+        // gives the in-process drain the same semantics through the
+        // terminal marker). The WARNING carries NO track/artist (privacy
+        // pins mirrored from the in-process drain), and now names WHICH
+        // verdict closed the row — a permanent rejection never "exhausted
+        // retries", and the old shared line said it had (lastfm-020).
         $store->markTerminal($job['session_id'], $job['media_item_id']);
-        $this->logger->warning('Last.fm queued scrobble dropped after exhausting retries', [
+        $this->logger->warning($outcome->transient
+            ? 'Last.fm queued scrobble dropped after exhausting retries'
+            : 'Last.fm queued scrobble permanently rejected — the row takes its terminal verdict', [
             'user_id'       => $job['user_id'],
             'attempts'      => $job['attempts'],
             'media_item_id' => $job['media_item_id'],
