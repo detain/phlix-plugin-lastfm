@@ -853,7 +853,7 @@ final class LastfmSessionsRealDbTest extends TestCase
             // listen's submit tuple, so the pair-keyed delete used to lose
             // the scrobble outright.
             self::assertTrue($store->claimPair('cl011-queued', $mid, $user, 'sk-queued', 'Queued Track', 'Artist', null, 1765000000));
-            $store->markQueued('cl011-queued', $mid, 1, time() + 6000);
+            $store->markQueued('cl011-queued', $mid, 1, 6000);
             $store->recordStart('cl011-queued', $mid, $user, 100, time());
 
             $survivor = self::claimRowOf('cl011-queued', $mid);
@@ -893,7 +893,7 @@ final class LastfmSessionsRealDbTest extends TestCase
 
         try {
             self::assertTrue($store->claimPair('cl015-pending', $mid, $user, 'sk-pending', 'Pending Track', 'Artist', null, 1765000000));
-            $store->markQueued('cl015-pending', $mid, 1, time() + 6000);
+            $store->markQueued('cl015-pending', $mid, 1, 6000);
             self::assertTrue($store->claimPair('cl015-flight', $mid, $user, 'sk-flight', 'Flight Track', 'Artist', null, 1765000000));
             self::assertTrue($store->claimPair('cl015-kept', $mid, $user, 'sk-kept', 'Kept Track', 'Artist', null, 1765000000));
             $store->markDone('cl015-kept', $mid);
@@ -988,7 +988,102 @@ final class LastfmSessionsRealDbTest extends TestCase
     }
 
     /**
-     * Row cleanup for the three lifecycle legs: both durable tables, scoped
+     * S-lastfm-014 / phlix-lastfm-014: ONE clock domain, executed against
+     * a live server by FAKING the skew. MySQL's session `timestamp`
+     * variable freezes NOW()/UNIX_TIMESTAMP() at any instant, so the
+     * store's own connection can be made to run a mysqld clock hours away
+     * from this PHP process's clock — the estate's recorded host case —
+     * deterministically and without touching the server.
+     *
+     * Pre-fix, `markQueued()` wrote a PHP-computed epoch (`time() + N`)
+     * into `not_before_at` while the due test compares that column
+     * against the DATABASE clock (`not_before_at <= UNIX_TIMESTAMP()`):
+     * under a mysqld 2 h AHEAD of PHP the row read as due 7200 s ago and
+     * early-fired straight through its backoff on the next drain; under a
+     * mysqld 2 h BEHIND it the row read as maturing 7200 s late —
+     * stranded, invisible to every drain until the skew elapsed. The fix
+     * composes the maturity server-side (`UNIX_TIMESTAMP() + :delay`)
+     * from a caller-supplied DELAY, so the row matures exactly on the
+     * clock the drain reads no matter what PHP's clock says. Both skew
+     * directions run the shipped statements here.
+     */
+    public function test_clock_skew_between_php_and_mysqld_cannot_strand_or_early_fire_a_retry(): void
+    {
+        $this->ensureSchema();
+
+        $mid = 'clk014-m';
+        $user = $this->uid('clk014');
+        $phpNow = time();
+        $ahead = $phpNow + 7200;
+        $behind = $phpNow - 7200;
+
+        // The freeze is SESSION-scoped, so one connection carries both the
+        // `SET TIMESTAMP` and the store whose statements must run under it.
+        $conn = $this->storeConnection();
+        $store = new LastfmMysqlPlaybackStateStore($conn);
+
+        try {
+            // Leg 1 — the early-fire shape: mysqld 2 h AHEAD of PHP.
+            $conn->query('SET TIMESTAMP = ' . $ahead);
+            self::assertTrue($store->claimPair('clk014-ahead', $mid, $user, 'sk-ahead', 'Ahead Track', 'Artist', null, 1765000000));
+            $store->markQueued('clk014-ahead', $mid, 1, 60);
+
+            $row = self::claimRowOf('clk014-ahead', $mid);
+            self::assertIsArray($row);
+            self::assertSame(
+                $ahead + 60,
+                (int) $row['not_before_at'],
+                'the maturity is the DB clock plus the delay — a PHP-stamped epoch (time() + 60) is exactly the pre-014 skew this pin convicts [lastfm-014]',
+            );
+
+            // The due test runs on the same frozen clock: 60 s short of
+            // maturity there, even though PHP time() says it is hours due.
+            $due = array_values(array_filter(
+                $store->dueClaims(50),
+                static fn (array $job): bool => $job['session_id'] === 'clk014-ahead',
+            ));
+            self::assertCount(0, $due, 'a row parked 60 s out on the DB clock does not early-fire through its backoff because PHP disagrees by 2 h [lastfm-014]');
+
+            $conn->query('SET TIMESTAMP = ' . ($ahead + 61));
+            $due = array_values(array_filter(
+                $store->dueClaims(50),
+                static fn (array $job): bool => $job['session_id'] === 'clk014-ahead',
+            ));
+            self::assertCount(1, $due, 'the retry fires exactly once its DB-clock delay elapses — neither stretched by PHP being ahead nor skipped [lastfm-014]');
+
+            // Leg 2 — the stranding shape: mysqld 2 h BEHIND PHP. Pre-fix
+            // the PHP epoch parked this row 7200 s past its real maturity.
+            $conn->query('SET TIMESTAMP = ' . $behind);
+            self::assertTrue($store->claimPair('clk014-behind', $mid, $user, 'sk-behind', 'Behind Track', 'Artist', null, 1765000000));
+            $store->markQueued('clk014-behind', $mid, 1, 60);
+
+            $row = self::claimRowOf('clk014-behind', $mid);
+            self::assertIsArray($row);
+            self::assertSame(
+                $behind + 60,
+                (int) $row['not_before_at'],
+                'the behind-skew leg stamps on the DB clock too — the row is NOT parked at time() + 60 while the drain compares against a clock 2 h younger [lastfm-014]',
+            );
+
+            $due = array_values(array_filter(
+                $store->dueClaims(50),
+                static fn (array $job): bool => $job['session_id'] === 'clk014-behind',
+            ));
+            self::assertCount(0, $due, 'premise: 60 s short of maturity on the DB clock');
+
+            $conn->query('SET TIMESTAMP = ' . ($behind + 61));
+            $due = array_values(array_filter(
+                $store->dueClaims(50),
+                static fn (array $job): bool => $job['session_id'] === 'clk014-behind',
+            ));
+            self::assertCount(1, $due, 'a host whose mysqld runs behind PHP drains the retry on the backoff it asked for — the stranding half of the finding is closed [lastfm-014]');
+        } finally {
+            $this->dropLifecycleRows('clk014');
+        }
+    }
+
+    /**
+     * Row cleanup for the lifecycle legs: both durable tables, scoped
      * to the caller's session-id prefix.
      */
     private function dropLifecycleRows(string $prefix): void

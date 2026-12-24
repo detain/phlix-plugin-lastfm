@@ -313,22 +313,35 @@ final class LastfmMysqlPlaybackStateStoreBindingTest extends TestCase
     }
 
     /**
-     * Law 3, the re-queue leg: attempts and maturity are named binds and
-     * the `state = 'submitting'` ownership predicate is intact.
+     * Law 3, the re-queue leg: attempts and the maturity DELAY are named
+     * binds and the `state = 'submitting'` ownership predicate is intact.
+     *
+     * The maturity arm is the one phlix-lastfm-014 moved: the column is
+     * stamped DB-side (`UNIX_TIMESTAMP() + :not_before_in`), because the
+     * due test compares it against the database clock and a caller-side
+     * epoch would sit off that comparison by whatever the host PHP and
+     * mysqld clocks disagree by. The pin is the SHAPE — a bare
+     * `not_before_at = :not_before_at` (the pre-014 write, an epoch handed
+     * in from PHP) is exactly what must not come back.
      */
     public function testRequeueLegBindsAttemptsAndMaturityByName(): void
     {
         $recorder = new StoreBindingRecorder();
         $store = $this->probe($recorder);
 
-        $store->markQueued('s-2', 'm-2', 3, 1765000900);
+        $store->markQueued('s-2', 'm-2', 3, 900);
 
         $this->assertMatchesRegularExpression(
-            "/SET state = 'queued', attempts = :attempts, not_before_at = :not_before_at\s+WHERE session_id = :session_id AND media_item_id = :media_item_id\s+AND state = 'submitting'/",
+            "/SET state = 'queued', attempts = :attempts, not_before_at = UNIX_TIMESTAMP\(\) \+ :not_before_in\s+WHERE session_id = :session_id AND media_item_id = :media_item_id\s+AND state = 'submitting'/",
             $recorder->prepareCalls[0]
         );
+        $this->assertStringNotContainsString(
+            'not_before_at = :not_before_at',
+            $recorder->prepareCalls[0],
+            'no caller-computed epoch may be written into the durable column [lastfm-014]'
+        );
         $this->assertSame(
-            [[':attempts', 3], [':not_before_at', 1765000900], [':session_id', 's-2'], [':media_item_id', 'm-2']],
+            [[':attempts', 3], [':not_before_in', 900], [':session_id', 's-2'], [':media_item_id', 'm-2']],
             $recorder->binds
         );
     }

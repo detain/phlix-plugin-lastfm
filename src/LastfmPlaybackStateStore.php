@@ -125,14 +125,25 @@ interface LastfmPlaybackStateStore
 
     /**
      * Move a claim this worker holds into the durable retry set with the
-     * next eligible moment (epoch seconds) and the attempt count spent so
-     * far.
+     * wait until it is next eligible (seconds from the store's own now)
+     * and the attempt count spent so far.
+     *
+     * The maturity is a DELAY, not an epoch, and that is load-bearing
+     * (phlix-lastfm-014): the due test compares the column against the
+     * DATABASE clock (`not_before_at <= UNIX_TIMESTAMP()`), so an
+     * implementation must compute the maturity in that same domain —
+     * server-side, e.g. `UNIX_TIMESTAMP() + N` — never from a PHP-side
+     * `time() + N` stamp. Where the two clocks disagree (the estate's
+     * recorded host case), a PHP-stamped retry is systematically late or
+     * early by the skew: parked past its own backoff it strands (the row
+     * is invisible to every drain until the skew elapses), and read
+     * against a lagging PHP clock it early-fires. One domain, one truth.
      *
      * The write is predicated on the `submitting` state: a pair that
      * already settled carries someone else's verdict and is left alone
      * (phlix-lastfm-009), so a late answer can never re-open a `done`.
      */
-    public function markQueued(string $sessionId, string $mediaItemId, int $attempts, int $notBeforeAt): void;
+    public function markQueued(string $sessionId, string $mediaItemId, int $attempts, int $notBeforeIn): void;
 
     /**
      * Mark the pair's scrobble accepted — the cross-worker dedupe verdict.

@@ -65,6 +65,19 @@ use Workerman\MySQL\Connection;
  * every fetched column (emulated prepares can hand back stringified
  * scalars), shaped-array returns.
  *
+ * The queue's clock domain is the DATABASE's (phlix-lastfm-014): the due
+ * test (`not_before_at <= UNIX_TIMESTAMP()`) and the TTL cutoff
+ * (`DATE_SUB(NOW(), …)`) both read mysqld's clock, so every durable
+ * MATURITY is composed on that same clock — `markQueued()` writes
+ * `UNIX_TIMESTAMP() + :not_before_in` from a caller-supplied DELAY, never
+ * an epoch a worker's PHP `time()` computed. Where host PHP and mysqld
+ * disagree (this estate's recorded skew case), a PHP-stamped maturity is
+ * off the drain's comparison by exactly the difference: parked past its
+ * own backoff it strands, read against a lagging PHP clock it early-fires.
+ * The listen-time columns (`scrobble_timestamp`, `started_at`) are NOT
+ * durability clocks — they are the user-facing epoch Last.fm dedupes on —
+ * and stay PHP values by design.
+ *
  * At-rest posture of the queued retry row (PLATE2-LASTFM-QUEUE): the
  * session key a claim persists is the SAME secret `lastfm_sessions`
  * holds, so it gets the SAME optional cipher seam. A configured cipher
@@ -375,17 +388,28 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
      * `submitting` (phlix-lastfm-009), so a verdict that arrives after the
      * pair already settled elsewhere affects zero rows — a late answer
      * cannot pull a persisted `done` back into the retry set.
+     *
+     * The maturity is a DELAY and it is stamped SERVER-SIDE
+     * (`UNIX_TIMESTAMP() + :not_before_in`, phlix-lastfm-014): the due test
+     * in {@see self::dueClaims()} compares the column against the database
+     * clock, so the write must live in that same domain. A PHP-side
+     * `time() + N` epoch compared against `UNIX_TIMESTAMP()` is off by
+     * whatever the host's PHP-vs-mysqld clock skew is — an hour ahead and
+     * the row early-fires (a still-down endpoint gets hammered through its
+     * whole backoff), an hour behind and it strands, invisible to every
+     * drain until the skew elapses. One domain, one truth: the row matures
+     * N store-seconds after this write ON THE CLOCK THE DRAIN READS.
      */
-    public function markQueued(string $sessionId, string $mediaItemId, int $attempts, int $notBeforeAt): void
+    public function markQueued(string $sessionId, string $mediaItemId, int $attempts, int $notBeforeIn): void
     {
         $this->db->query(
             'UPDATE `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`
-             SET state = \'queued\', attempts = :attempts, not_before_at = :not_before_at
+             SET state = \'queued\', attempts = :attempts, not_before_at = UNIX_TIMESTAMP() + :not_before_in
              WHERE session_id = :session_id AND media_item_id = :media_item_id
                AND state = \'submitting\'',
             [
                 'attempts'      => $attempts,
-                'not_before_at' => $notBeforeAt,
+                'not_before_in' => max(0, $notBeforeIn),
                 'session_id'    => $sessionId,
                 'media_item_id' => $mediaItemId,
             ],
@@ -724,7 +748,7 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
             $sessionId,
             $mediaItemId,
             $refusals,
-            time() + self::REFUSAL_BACKOFF_SECONDS,
+            self::REFUSAL_BACKOFF_SECONDS,
         );
     }
 

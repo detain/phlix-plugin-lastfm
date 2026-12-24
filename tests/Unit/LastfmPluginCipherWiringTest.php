@@ -1038,7 +1038,7 @@ final class PassivePlaybackStateStore implements \Phlix\Plugins\Scrobbler\Lastfm
         return null;
     }
 
-    public function markQueued(string $sessionId, string $mediaItemId, int $attempts, int $notBeforeAt): void
+    public function markQueued(string $sessionId, string $mediaItemId, int $attempts, int $notBeforeIn): void
     {
     }
 

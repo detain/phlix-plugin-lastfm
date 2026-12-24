@@ -807,7 +807,11 @@ final class LifecycleConnection extends Connection
         if (str_contains($sql, "SET state = 'queued'")) {
             $this->claims[$pair]['state'] = 'queued';
             $this->claims[$pair]['attempts'] = (int) ($binds['attempts'] ?? 0);
-            $this->claims[$pair]['not_before_at'] = (int) ($binds['not_before_at'] ?? 0);
+            // The shipped statement stamps the maturity server-side:
+            // `not_before_at = UNIX_TIMESTAMP() + :not_before_in`
+            // (phlix-lastfm-014) — this venue's clock is the database's,
+            // and the bind is a delay, never a caller-computed epoch.
+            $this->claims[$pair]['not_before_at'] = time() + max(0, (int) ($binds['not_before_in'] ?? 0));
             $this->claims[$pair]['updated_at'] = time();
 
             return 1;

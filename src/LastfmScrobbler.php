@@ -1306,11 +1306,15 @@ class LastfmScrobbler
         if ($outcome->transient) {
             if ($store !== null) {
                 try {
+                    // A DELAY, never a PHP epoch (phlix-lastfm-014): the
+                    // store stamps the maturity on the DB clock the due
+                    // test reads, so host-vs-mysqld skew cannot park the
+                    // row out of reach or jump it ahead of its backoff.
                     $store->markQueued(
                         $sessionId,
                         $mediaItemId,
                         1,
-                        (int) ceil(time() + self::retryBackoffSeconds($outcome->retryAfterSeconds)),
+                        (int) ceil(self::retryBackoffSeconds($outcome->retryAfterSeconds)),
                     );
                 } catch (\Throwable $t) {
                     $this->logger->warning('Last.fm scrobble state store unavailable — queue entry lost', [
@@ -1698,11 +1702,14 @@ class LastfmScrobbler
                         continue;
                     }
                     if ($outcome->transient && $job['attempts'] < self::MAX_SCROBBLE_ATTEMPTS) {
+                        // The delay, not an epoch — see the DB-clock law on
+                        // LastfmPlaybackStateStore::markQueued()
+                        // (phlix-lastfm-014).
                         $store->markQueued(
                             $job['session_id'],
                             $job['media_item_id'],
                             $job['attempts'] + 1,
-                            (int) ceil(time() + self::retryBackoffSeconds($outcome->retryAfterSeconds)),
+                            (int) ceil(self::retryBackoffSeconds($outcome->retryAfterSeconds)),
                         );
                         continue;
                     }
@@ -1758,11 +1765,13 @@ class LastfmScrobbler
         if ($exhausted) {
             $store->markTerminal($job['session_id'], $job['media_item_id']);
         } else {
+            // A delay stamped on the DB clock, like every other
+            // maturity this file hands the store (phlix-lastfm-014).
             $store->markQueued(
                 $job['session_id'],
                 $job['media_item_id'],
                 $attempts,
-                (int) ceil(time() + self::retryBackoffSeconds(null)),
+                (int) ceil(self::retryBackoffSeconds(null)),
             );
         }
 

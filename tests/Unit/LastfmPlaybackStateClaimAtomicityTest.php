@@ -106,7 +106,7 @@ final class LastfmPlaybackStateClaimAtomicityTest extends TestCase
         // row to take), yet it still answers for the pair — the out-of-
         // order verdict the finding names.
         $this->assertCount(0, $late->dueClaims(5), 'the settled pair is not claimable a second time');
-        $late->markQueued('s-late', 'm-late', 2, time() + 60);
+        $late->markQueued('s-late', 'm-late', 2, 60);
         $this->assertSame('done', $table->stateOf('s-late', 'm-late'), 'a verdict written after the pair settled writes NOTHING — done is the last word [lastfm-009]');
 
         // The same inversion attempt through every other verdict leg.
@@ -286,7 +286,7 @@ final class LastfmPlaybackStateClaimAtomicityTest extends TestCase
         $store = new LastfmMysqlPlaybackStateStore(new ClaimTableConnection($table));
 
         $this->assertCount(1, $store->dueClaims(5));
-        $store->markQueued('s-requeue', 'm-requeue', 2, time() + 60);
+        $store->markQueued('s-requeue', 'm-requeue', 2, 60);
 
         $this->assertSame('queued', $table->stateOf('s-requeue', 'm-requeue'));
         $this->assertSame(2, $table->attemptsOf('s-requeue', 'm-requeue'));
@@ -481,7 +481,12 @@ final class ClaimTableConnection extends Connection
         if (str_contains($sql, "SET state = 'queued'")) {
             $this->claimTable->rows[$pair]['state'] = 'queued';
             $this->claimTable->rows[$pair]['attempts'] = (int) ($binds['attempts'] ?? 0);
-            $this->claimTable->rows[$pair]['not_before_at'] = (int) ($binds['not_before_at'] ?? 0);
+            // The maturity is DB-side: the shipped statement reads
+            // `not_before_at = UNIX_TIMESTAMP() + :not_before_in`, so this
+            // venue's server clock (here, the process clock it stands in
+            // for) does the addition and the bind is a DELAY, never an
+            // epoch a caller computed on its own clock [lastfm-014].
+            $this->claimTable->rows[$pair]['not_before_at'] = time() + max(0, (int) ($binds['not_before_in'] ?? 0));
 
             return 1;
         }

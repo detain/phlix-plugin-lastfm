@@ -3225,7 +3225,7 @@ final class InMemoryPlaybackStateStore implements LastfmPlaybackStateStore
         return is_string($state) ? $state : null;
     }
 
-    public function markQueued(string $sessionId, string $mediaItemId, int $attempts, int $notBeforeAt): void
+    public function markQueued(string $sessionId, string $mediaItemId, int $attempts, int $notBeforeIn): void
     {
         $key = $sessionId . '|' . $mediaItemId;
         // Predicated like the MySQL store (phlix-lastfm-009): only a claim
@@ -3236,7 +3236,11 @@ final class InMemoryPlaybackStateStore implements LastfmPlaybackStateStore
         }
         $this->claims[$key]['state'] = 'queued';
         $this->claims[$key]['attempts'] = $attempts;
-        $this->claims[$key]['not_before_at'] = $notBeforeAt;
+        // The maturity is a DELAY stamped by the STORE, not an epoch handed
+        // in by the caller (phlix-lastfm-014): the MySQL write composes
+        // `UNIX_TIMESTAMP() + :not_before_in`, so this venue's clock — which
+        // the due test below reads too — does the addition.
+        $this->claims[$key]['not_before_at'] = time() + max(0, $notBeforeIn);
     }
 
     public function markDone(string $sessionId, string $mediaItemId): void
