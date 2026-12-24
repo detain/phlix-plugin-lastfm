@@ -88,7 +88,7 @@ Configure these in the Phlix admin **Plugins → Configure** dialog.
 | `enabled` | boolean | no | `false` | Master on/off for Last.fm scrobbling. Parsing is strict. A real boolean, or a canonical true string (`'true'`, `'1'`, `'on'`, `'yes'` — case-insensitive), enables it. The canonical false strings (`'false'`, `'0'`, `'off'`, `'no'`, `''`) disable it. Anything else — junk strings such as `'banana'`, numbers other than `1`/`0`, `null`, arrays — stays disabled. |
 | `api_key` | string | **yes** | — | Your Last.fm API key. Create a free API account at [last.fm/api/account/create](https://www.last.fm/api/account/create). The scrobbler reads this key only from this dialog; until the legacy global lastfm.api_key host overlay is retired, both stores must hold the same value. |
 | `shared_secret` | string (secret) | **yes** | — | The "Shared secret" shown next to your API key on your [Last.fm API accounts](https://www.last.fm/api/accounts) page. Used to sign authenticated requests. The scrobbler signs with this secret only from this dialog; if it diverges from the legacy global lastfm.shared_secret host overlay, scrobbles fail with Last.fm error 13 (INVALID_SIGNATURE). |
-| `cleanup_orphan_state` | boolean | no | `false` | **Advanced.** Opt-in delete of durable playback-state rows a *previous install* left behind. Default off: the enable-time orphan leg keeps the rows and logs one warning naming the counts. Turn it on and the leg deletes them — scoped to rows this install provably cannot own (older than the host's `plugins.installed_at` for this plugin) that can still suppress a new listen; live `queued`/`submitting` retry rows and in-window resume offsets are never removed, and the host-owned `lastfm_sessions` table is never touched. See "Uninstall and orphaned durable state" below. |
+| `cleanup_orphan_state` | boolean | no | `false` | **Advanced.** Opt-in delete of durable playback-state rows a *previous install* left behind. Default off: the enable-time orphan leg keeps the rows and logs one warning naming the counts. Turn it on and the leg deletes them — scoped to rows this install provably cannot own (older than the host's `plugins.installed_at` for this plugin) that can still suppress a new listen; live `queued`/`submitting` retry rows and in-window resume offsets are never removed, and the host-owned `lastfm_sessions` table is never touched. See "Uninstall and orphaned durable state" under Development. This setting is unreleased post-`1.2.0` master — see the release-boundary marker under "Durable retry queue and playback state". |
 
 > **Interim credential contract — read before debugging a divergence.** The
 > dialog values above are the **only** source the scrobbler reads: the plugin
@@ -188,10 +188,12 @@ Row removal is therefore owned by code, not the storage engine:
   `lastfm_sessions` without a live `user_id` — and sweeping such rows is a
   host-side cleanup duty, not something this plugin does to the host's table.
 
-### Session-key at-rest storage (cipher leg — host-led activation)
+### Session-key at-rest storage (cipher leg — auto-activation at enable)
 
-`lastfm_sessions.session_key` holds long-lived Last.fm bearer keys. The
-plugin's repository carries an OPTIONAL at-rest cipher leg —
+`lastfm_sessions.session_key` holds long-lived Last.fm bearer keys, and the
+durable retry queue persists the same secret in
+`lastfm_scrobble_claim.session_key`. The plugin's repository carries an
+OPTIONAL at-rest cipher leg —
 the shared v0.60.0 `TokenCipherInterface` SSOT
 (`Phlix\Shared\Security\SodiumTokenCipher`): with a cipher wired, writes are
 stored under the frozen `v1:` envelope and reads decrypt transparently;
@@ -202,23 +204,159 @@ ciphertext to Last.fm, and a cipher-less read refuses `v1:` rows outright —
 a short-plaintext envelope would otherwise slip through the 64-byte
 session-field boundary.
 
-The DEFAULT wiring remains cipher-less, and the host's live writer still
-constructs the repository without a cipher, so today's rows are **plaintext
-as the disclosed transitional state**: activation
-is host-led, a cross-repo decision covering key custody — now on the shared
-SSOT interface rather than a server-internal class. The column is
-VARCHAR(255): the owner widened the live host table (proven 2026-12-12) and
-phlix-server forward migration 145 mirrors that widening in the server repo
-(a guarded MODIFY over the 089 create, whose bytes stay verbatim history),
-so a real-length `v1:` envelope fits on live and fresh boxes alike, and this
-plugin issues no ALTER against the host-owned table either way. The parity
-guard rosters migration 145's exact shape and declares no lag (its own
-staleness law retired the transitional SHAPE_LAG entry when 145 landed). A cipher-less
-wiring leaves today's plaintext shape fully honest either way. Until the
-cipher is wired, anyone with database read access can read these session
-keys — protect the database accordingly, and note that revoking access on
-the Last.fm account page invalidates a leaked key (the plugin's self-heal
-and the host's reconnect paths delete or replace the row).
+**Activation is automatic at enable — no host cooperation.** Whenever the
+key ladder below yields a usable key, `onEnable()` rebinds BOTH the session
+repository and the durable state store onto the shared cipher before the
+scrobbler is built (`src/LastfmPlugin.php`: `resolveTokenCipher()`,
+`wireTokenCipher()`, `wireStoreTokenCipher()`). The resolution ladder is
+file-first, env-fallback — the same idiom the server's own trakt wiring uses
+(`TraktOperatorConfig`):
+
+1. **Host file tier** — the `token_encryption_key` entry of the host's
+   `config/scrobblers/trakt.php`, located by a bounded upward probe from
+   this plugin's install directory (four candidates deep, covering both the
+   `var/plugins` and `vendor/detain` install shapes; a local include of a
+   host-owned config file — never DB, never network). The shipped host file
+   seeds that entry from the env var below at include time, so
+   env-provisioned installs resolve byte-identically while operators who
+   hardcoded the file literal are reached too (finding lastfm-017).
+2. **Env fallback** — `TRAKT_TOKEN_ENCRYPTION_KEY`.
+
+The verdict is memoized once per enable (one file read, at most one shared
+`fromConfig()` billing), and the fail-closed posture holds: absent, empty,
+unusable, unreadable or unbindable key material leaves the
+container-resolved wiring cipher-less — byte-identical legacy
+plaintext-at-rest writes, `v1:` rows refused loudly on read, and the wire
+step never queries, never throws, never crashes boot. The cipher-less steady
+state is loud, not silent: an enable whose durable store reaches the
+scrobbler without a cipher logs exactly one plugin-side operator warning
+naming the failed arm (see Troubleshooting; on the unusable-key arm the
+shared cipher's own throttle adds a second once-per-channel line, so that
+arm shows two).
+
+**This is the Trakt key — shared, and rotation is cross-service.** The env
+var and the file entry carry the Trakt plugin's token-encryption key:
+sharing one key across the scrobbler token stores is the server's chosen
+posture, and S-lastfm-016 kept the sharing (a LASTFM-specific variable would
+be an owner decision, not a silent drift). The consequence to plan around is
+rotation: `v1:` envelopes are bound to the key that sealed them, so rotating
+`TRAKT_TOKEN_ENCRYPTION_KEY` rotates every scrobbler's stored tokens at once.
+Session rows sealed under the old key decrypt-fail and read as "not
+connected" until an admin runs Connect again; queued durable claims sealed
+under the old key refuse at each drain — costing an attempt each time —
+until they settle `terminal` or the 24 h TTL makes them invisible. Drain (or
+accept the loss of) the durable backlog before a rotation, and reconnect
+sessions after it.
+
+**Per-table width truth (both lag legs closed).** The `v1:` envelope needs
+column width: the worst case for a 64-byte-capped session key measures 143
+bytes (`v1:` + base64 of a 24-byte nonce + 64 bytes of ciphertext + a
+16-byte tag).
+
+- `lastfm_sessions.session_key` is VARCHAR(255): the owner widened the live
+  host table (proven 2026-12-12) and phlix-server forward migration 145
+  mirrors that widening in the server repo (a guarded MODIFY over the 089
+  create, whose bytes stay verbatim history), so a real-length `v1:`
+  envelope fits on live and fresh boxes alike. The table is host-owned: the
+  plugin issues exactly one guarded `MODIFY user_id` against it (the
+  023-era `CHAR(36)` repair) and no ALTER against the session-key column
+  either way — a legacy host that has not run 145 is a host-side gap. The
+  parity guard rosters 145's exact shape (`HOST_LATE_ALTERS`) and carries
+  one NEW declared `SHAPE_LAG` on this table: the plugin's create spells
+  `session_key` `COLLATE utf8mb4_bin` (binary-safe opaque keys) as a
+  create-side lead over the host's case-insensitive default — legacy
+  convergence there belongs to a host forward migration, not to a plugin
+  ALTER.
+- `lastfm_scrobble_claim.session_key` is VARCHAR(255) too — and a legacy
+  64-char claim column is repaired **by the plugin itself**, no owner ALTER
+  required: the S-lastfm-006 shape-parity batch widens it at the first
+  schema-ensure (see Durable retry queue below). Before that leg shipped,
+  keying a lagged box was a durability hazard: the 89–143-byte envelope
+  INSERT IGNOREd into a 64-char column was silently TRUNCATEd — the
+  ciphertext destroyed (never a plaintext leak), the queued scrobble
+  stranded until the TTL. That hazard is closed.
+
+A cipher-less wiring leaves today's plaintext shape fully honest either
+way: until a key is provisioned, anyone with database read access can read
+these session keys — protect the database accordingly, and note that
+revoking access on the Last.fm account page invalidates a leaked key (the
+plugin's self-heal and the host's reconnect paths delete or replace the
+row).
+
+> **Release boundary.** The cipher leg described here is **unreleased**: the
+> `1.2.0` tag (2026-11-02) predates it and the manifest still reads `1.2.0`.
+> A v1.2.0-tagged consumer has neither the cipher nor the durable queue.
+> Both ship with the next owner cut (proposed `1.3.0`); delete this marker
+> when that release lands.
+
+### Durable retry queue and playback state (operator truth)
+
+> **Release boundary.** Everything in this section is **unreleased**
+> post-`1.2.0` master (proposed cut: `1.3.0`). A v1.2.0-tagged consumer has
+> no durable state at all; delete this marker when the release lands.
+
+Two plugin-owned tables back the cross-worker scrobble state, created
+lazily on the first playback event by the same deferred schema-ensure that
+mirrors `lastfm_sessions` (never at boot):
+
+- `lastfm_playback_start` — the resume offset for an in-progress
+  (session, item) play, so a stop landing on a DIFFERENT worker measures
+  watched time from the stored offset instead of assuming zero.
+- `lastfm_scrobble_claim` — one verdict row per (session, item) pair:
+  `queued` (transient failure awaiting replay), `submitting` (a worker owns
+  the in-flight submission), `done` (accepted), `terminal` (rejected for
+  good). The pair key admits exactly one live row — the cutoff-guarded
+  INSERT is the atomic cross-worker dedupe.
+
+**The 24 h claim TTL.** One expiry instant governs every leg of the store:
+`CLAIM_TTL_SECONDS = 86400`. A row whose `updated_at` is older than 24 h is
+invisible to every read and free to be overwritten by the next listen for
+the same pair (the upsert is guarded by the same cutoff — phlix-lastfm-034
+closed the window where a dead standing row silently swallowed a new
+listen). What that means at the keyboard: a stale `done`/`terminal` verdict
+suppresses an identical new listen for up to 24 h, and a row orphaned in
+`submitting` by a worker crash is neither replayable (the drain admits only
+`queued`) nor replaceable until the same window passes. A throttled sweep
+(`SWEEP_THROTTLE_SECONDS = 3600`, at most once per hour per worker) deletes
+expired rows to bound the tables between the TTL reads that already make
+them invisible.
+
+**The ALTERs the plugin issues itself.** `CREATE TABLE IF NOT EXISTS`
+cannot revise a present table, so legacy boxes ride guarded, replay-safe
+ALTER legs on the schema-ensure — each latched once per process behind a
+named `GET_LOCK`, issued as one grouped statement per deviating table, zero
+DDL on a fresh install. The full roster, stated in the repo so it never
+again lives only in a side register:
+
+- TTL-sweep index on the claim table (S-lastfm-010):
+  `ALTER TABLE lastfm_scrobble_claim ADD KEY idx_claim_updated_at (updated_at)`
+- column-shape batch (S-lastfm-006, curing findings lastfm-005 / -031 /
+  -032):
+  `ALTER TABLE lastfm_playback_start MODIFY session_id VARCHAR(64) COLLATE utf8mb4_bin NOT NULL, MODIFY started_at BIGINT NOT NULL DEFAULT 0`
+  and
+  `ALTER TABLE lastfm_scrobble_claim MODIFY session_id VARCHAR(64) COLLATE utf8mb4_bin NOT NULL, MODIFY session_key VARCHAR(255) COLLATE utf8mb4_bin NOT NULL DEFAULT '', MODIFY scrobble_timestamp BIGINT NOT NULL DEFAULT 0, MODIFY not_before_at BIGINT NOT NULL DEFAULT 0`
+  — the claim `session_key` widening is the cipher-fit leg; the BIGINT moves
+  take the three epoch columns off signed INT (the 2038 ceiling); the
+  collation revisions put the opaque pair-anchor and key columns on
+  binary-safe `utf8mb4_bin` (under the case-insensitive table default, two
+  keys differing only by case or accent collapse into the same PK row).
+  `utf8mb4_bin`, not `ascii_bin`: narrowing a live column's CHARSET
+  converts data and can throw on a corrupt non-ASCII row, poisoning the
+  schema-ensure forever.
+- The sessions side is the one repair the plugin does **not** issue against
+  a present host table beyond its single 023-era `user_id` MODIFY: the
+  width leg is host forward migration 145 (see the cipher section above).
+
+Provisioning consequence: the server DB user needs `ALTER` privilege on
+legacy installs, not just `CREATE` — without it the ensure throws, the
+scrobbler latches a not-ready verdict with a 5-minute backoff, and
+scrobbling stays off loudly until the grant is fixed (see Troubleshooting).
+
+**Uninstall inherits these rows.** The host's uninstall path performs zero
+table handling, so a reinstall adopts the previous install's durable state;
+the enable-time orphan leg detects that and by default keeps the rows and
+logs one warning. See "Uninstall and orphaned durable state" under
+Development.
 
 ## Connect (admin-only Web Auth)
 
@@ -333,7 +471,9 @@ ages out on the same TTL.
   warning. Durable queue claims wait in the state store across workers and
   drain with a bounded budget per playback event (at most
   `MAX_DRAIN_PER_EVENT = 1` claim, capped by `MAX_DRAIN_SECONDS = 2.0` of wall
-  time) so backlog can never stall the event loop.
+  time) so backlog can never stall the event loop. Durable rows live under
+  the 24 h claim TTL (`CLAIM_TTL_SECONDS = 86400`) — see "Durable retry
+  queue and playback state" above (unreleased post-`1.2.0` master).
 - **Circuit breaker** — `BREAKER_FAILURE_THRESHOLD` (5) consecutive transient
   scrobble failures open a per-process breaker for
   `BREAKER_COOLDOWN_SECONDS` (300 s): dispatch pauses while it is open and
@@ -350,8 +490,8 @@ quoted verbatim from `src/`):
 |---|---|---|
 | `Last.fm plugin not enabled: config incomplete or disabled` (debug) | `enabled` off, or `api_key`/`shared_secret` empty — `LastfmConfig::isUsable()` is false, and `onEnable()` bails before resolving anything | Complete the settings and re-enable; see Settings above |
 | `Last.fm plugin not enabled: session storage unavailable (no LastfmSessionRepository binding) — scrobbling stays off until the host provides it` (warning) | The host container cannot serve the session repository the connect flow writes into, so the plugin refuses to half-enable | Host-side wiring/upgrade problem — the host must bind `LastfmSessionRepository`; scrobbling stays off until it does |
-| `Last.fm migration runner not registered in container, skipping` (debug) | No DDL runner in the container, so the deferred schema-ensure is skipped entirely | Host-side registration problem; tables are never ensured for this deployment |
-| `Last.fm migration runner failed — schema ensure stays pending for the next event` (warning) | The lazy `CREATE TABLE` for `lastfm_sessions` failed on the first playback event — most commonly the server's DB user lacks `CREATE` privilege (reconciling a legacy `CHAR(36)` `user_id` also needs `ALTER`) | Grant `CREATE` (plus `ALTER` on legacy installs) to the server DB user; the ensure retries on the next event and never blocks boot |
+| `Last.fm migration runner not registered in container, skipping` (debug) | No DDL runner in the container, so the deferred schema-ensure is skipped entirely — none of the plugin's three tables is ensured here. `lastfm_sessions` exists only if the host's own migrations created it (it is host-mirrored); the plugin-owned pair `lastfm_playback_start` / `lastfm_scrobble_claim` is never created, so the scrobbler degrades to process-local state | Host-side registration problem; register `LastfmMigrationRunner` (or fix the container wiring) before durable scrobbling can activate |
+| `Last.fm migration runner failed — schema ensure stays pending for the next event` (warning) | The lazy schema-ensure threw on a playback event. The ensure covers three tables: the host-mirrored `lastfm_sessions` (CREATE only when absent, plus its one guarded `user_id` MODIFY) and the plugin-owned pair `lastfm_playback_start` / `lastfm_scrobble_claim` (CREATE plus the TTL-index and column-shape ALTER legs). Most commonly the server's DB user lacks `CREATE` (fresh install) or `ALTER` (a legacy box running the parity legs) | Grant `CREATE` — and on any install predating the durable/shape legs, `ALTER` — to the server DB user; a throwing run latches a not-ready verdict replayed at most once per 5-minute backoff window, and never blocks boot |
 | `Last.fm scrobble refused: start offset unknown — refusing to credit the full playhead` (warning) | A stop arrived with no recorded start for that (session, item) pair — e.g. the server restarted mid-play, the in-process start LRU (`MAX_START_CACHE`, 256 entries) rolled over, or the durable store lost the row | Expected for orphaned stops; a fresh play start re-seeds the offset and scrobbles normally |
 | `Last.fm session cleared — the API rejected the stored session key; reconnect required` (warning) | Last.fm returned invalid-session envelope error 9, 17 or 88: the stored key is dead (revoked or out of sync), so the plugin deletes the row and drops that user's queued scrobbles and claims | Have an admin run Connect again — the row is re-minted for whoever initiates the handshake, and the handshake is admin-only (see Connect above); after the reconnect, expect up to the 60 s negative-cache window above |
 | `Last.fm INVALID_SIGNATURE — configured API secret pairing is broken; fix config, no reconnect can heal it; stored session NOT purged` (error) | Envelope error 13: the configured `shared_secret` does not pair with `api_key` (or was rotated on Last.fm without updating here). The session is deliberately **not** purged — reconnecting cannot fix a config fault | Re-copy the shared secret from the Last.fm API account page into `shared_secret` |
@@ -359,6 +499,12 @@ quoted verbatim from `src/`):
 | `Last.fm scrobble retry queue overflow — oldest submission dropped` (warning) | More than 50 failed submissions were pending in one worker's in-process queue | Reduce per-key pressure (fewer workers per Last.fm account, or accept drops); see Limits above |
 | `Last.fm queued scrobble dropped after exhausting retries` (warning) | A queued scrobble used all `MAX_SCROBBLE_ATTEMPTS` (3) attempts | Check the preceding `Last.fm queued scrobble attempt failed` lines for the Last.fm reason |
 | `Last.fm scrobble state store unavailable — falling back to in-process state` (warning; variants end `— submission skipped`, `— queue entry lost`) | The durable state store (start offsets / cross-worker queue) is unreachable, so behaviour degrades to process-local state and the named action is lost | Check database connectivity; scrobbles in flight during the outage may not survive the worker |
+| `Last.fm durable playback state from a previous install detected — rows kept (set cleanup_orphan_state=true to delete them; stale verdicts suppress identical listens until the 24h TTL)` (warning) | A reinstall inherited durable rows from a previous install that can still bite a new listen — settled `done`/`terminal` verdicts inside the 24 h window, plus aged-out start rows (see "Uninstall and orphaned durable state" under Development) | Expected after a reinstall; the 24 h claim TTL (`CLAIM_TTL_SECONDS = 86400`) ages them out on its own — or set `cleanup_orphan_state=true` to have the next enable delete them transactionally |
+| `Last.fm durable playback state is active with NO token cipher — session keys persist PLAINTEXT at rest: …to envelope them.` (warning) | The durable store reached the scrobbler without a cipher. The line names the failed arm: `unset` / `empty` / `unreadable` / `missing-class` / `unusable` key material, or `connection-unbound` / `connection-foreign` (a usable key resolved but the host MySQL binding could not take the rebind). Exactly one plugin-side line per enable, with a `cipher_arm` context field; on the `unusable` arm the shared cipher's throttle adds its own once-per-channel line, so that arm shows two | Provision the key — the `token_encryption_key` entry in the host's `config/scrobblers/trakt.php` (file tier) or `TRAKT_TOKEN_ENCRYPTION_KEY` (env fallback) — and re-enable; a missing/foreign `Connection` binding is host wiring. Plaintext at rest is the disclosed steady state until then |
+| `Last.fm playback state cipher wiring skipped: no Connection binding for a keyed rebind — the scrobble queue stays cipher-less` (debug) | A usable key resolved, but the host container binds no `Workerman\MySQL\Connection`, so the durable queue could not be rebound onto the cipher | Host-side container wiring; the queue rests keys plaintext meanwhile — the operator warning row above names this arm (`connection-unbound`) |
+| `Last.fm playback state cipher wiring skipped: Connection binding is not a Workerman MySQL Connection — the scrobble queue stays cipher-less` (debug) | A usable key resolved, but the host's `Connection` binding is a foreign object, so the durable queue could not be rebound | Host-side container wiring; rides with the operator warning (`connection-foreign`) |
+| `Last.fm session repository cipher wiring skipped: no Connection binding for a keyed rebind — sessions stay cipher-less` (debug) | A usable key resolved, but no `Workerman\MySQL\Connection` binding exists, so `lastfm_sessions` writes stay cipher-less | Host-side container wiring; sessions rest plaintext at the same disclosed posture |
+| `Last.fm session repository cipher wiring skipped: Connection binding is not a Workerman MySQL Connection — sessions stay cipher-less` (debug) | A usable key resolved, but the host's `Connection` binding is a foreign object, so the repository rebind was refused | Host-side container wiring |
 
 Connect has one **log-free** silent disable: a bounce landing on
 `/app/admin/services?lastfm=not_configured` means either the config is not
@@ -397,12 +543,20 @@ The entry class is `Phlix\Plugins\Scrobbler\Lastfm\LastfmPlugin` (implements
 `Phlix\Shared\Plugin\LifecycleInterface` and
 `Phlix\Shared\Plugin\ConfigurableInterface`). It runs inside a Phlix server host,
 which provides the playback/library services at runtime. `onEnable()` is
-boot-safe — it only wires collaborators and subscribes events — so the
-`lastfm_sessions` schema is ensured lazily on the first playback event, when
+boot-safe — it only wires collaborators and subscribes events (the one
+sanctioned exception: the cipher ladder's local include of the host's
+`config/scrobblers/trakt.php`, memoized to one read per enable) — so the
+plugin schema is ensured lazily on the first playback event, when
 `LastfmScrobbler` invokes the deferred `LastfmMigrationRunner` closure.
-The runner also reconciles a legacy `CHAR(36)` `user_id` column to the
-canonical `VARCHAR(36)` host shape (replay-safe, fires at most once). Only
+The runner covers all three tables: the host-mirrored `lastfm_sessions` —
+which also reconciles a legacy `CHAR(36)` `user_id` column to the canonical
+`VARCHAR(36)` host shape (replay-safe, fires at most once) — and the two
+plugin-owned durable tables with their TTL-index and column-shape ALTER
+legs (see "Durable retry queue and playback state" above). Only
 per-user session keys are persisted; disabling the plugin removes nothing.
+
+#### Uninstall and orphaned durable state
+
 Uninstall truth, stated honestly: the host's uninstall path performs zero
 table handling and never invokes the migrations' `down()` legs, so no
 plugin table is dropped by uninstall today. `down()` exists for a future
@@ -415,7 +569,9 @@ identical new listens until the 24 h TTL ages them out. The enable-time
 (orphan) leg detects this and by default keeps the rows and logs one
 warning naming the counts; set the `cleanup_orphan_state` setting (off by
 default) to have the plugin delete its own durable rows when such orphans
-are found. It never touches `lastfm_sessions`.
+are found. It never touches `lastfm_sessions`. The whole durable surface
+in this block is unreleased post-`1.2.0` master — see the release-boundary
+marker under "Durable retry queue and playback state".
 
 **What "orphan" means here, precisely (S-lastfm-004 r1).** The leg is a
 comparison, not a row count: it reads the host's `plugins.installed_at`
