@@ -823,6 +823,180 @@ final class LastfmSessionsRealDbTest extends TestCase
     }
 
     /**
+     * S-lastfm-011 / -015 / -034: the claim-row lifecycle executed against
+     * the real column, one method per finding so each convicts on its own.
+     *
+     * The unit venue mirrors MySQL's write semantics; these legs are where
+     * those mirrors meet a server, because every one of the three findings
+     * is a claim about what the ENGINE does with a filtered DELETE or a
+     * guarded upsert. The -034 arm is the one a mock cannot carry honestly
+     * at all: the verdict depends on MySQL counting a no-op `ON DUPLICATE
+     * KEY UPDATE` as ZERO affected rows (which the vendor reports as null
+     * and the store reads as a lost claim) and a real rewrite as TWO.
+     *
+     * The transaction half of -011 (the offset write and the filtered
+     * delete are ONE window) is pinned on the statement/verb sequence in
+     * the unit suite; a single connection cannot observe its own committed
+     * window, so no live leg belongs to that half here.
+     */
+    public function test_a_new_start_spares_live_claims_and_settles_superseded_verdicts(): void
+    {
+        $this->ensureSchema();
+
+        $store = new LastfmMysqlPlaybackStateStore($this->storeConnection());
+        $mid = 'cl011-m';
+        $user = $this->uid('cl011');
+
+        try {
+            // A live retry on a backoff: the row is the ONLY copy of that
+            // listen's submit tuple, so the pair-keyed delete used to lose
+            // the scrobble outright.
+            self::assertTrue($store->claimPair('cl011-queued', $mid, $user, 'sk-queued', 'Queued Track', 'Artist', null, 1765000000));
+            $store->markQueued('cl011-queued', $mid, 1, time() + 6000);
+            $store->recordStart('cl011-queued', $mid, $user, 100, time());
+
+            $survivor = self::claimRowOf('cl011-queued', $mid);
+            self::assertIsArray($survivor, 'a queued retry on a live backoff survives a new start on the real table [lastfm-011]');
+            self::assertSame('queued', $survivor['state']);
+            self::assertSame(1, (int) $survivor['attempts'], 'and its attempt history is not the new start\'s to reset');
+
+            // The other live state is another worker's: clearing it makes
+            // the pair claimable again while a submission is on the wire.
+            self::assertTrue($store->claimPair('cl011-flight', $mid, $user, 'sk-flight', 'In Flight', 'Artist', null, 1765000000));
+            $store->recordStart('cl011-flight', $mid, $user, 100, time());
+            $inFlight = self::claimRowOf('cl011-flight', $mid);
+            self::assertIsArray($inFlight, 'a claim another worker holds is not this event\'s to release [lastfm-011]');
+            self::assertSame('submitting', $inFlight['state']);
+
+            // What a new start DOES settle is the pair's superseded verdict.
+            self::assertTrue($store->claimPair('cl011-done', $mid, $user, 'sk-done', 'Done Track', 'Artist', null, 1765000000));
+            $store->markDone('cl011-done', $mid);
+            $settled = self::claimRowOf('cl011-done', $mid);
+            self::assertIsArray($settled, 'premise: the pair settled accepted');
+            self::assertSame('done', $settled['state']);
+            $store->recordStart('cl011-done', $mid, $user, 100, time());
+            self::assertNull(self::claimRowOf('cl011-done', $mid), 'the superseded verdict is cleared, so the new listen is not held back by it [lastfm-011]');
+            self::assertIsArray($store->lookupStart('cl011-done', $mid), 'and the offset for that same pair landed — both legs applied together');
+        } finally {
+            $this->dropLifecycleRows('cl011');
+        }
+    }
+
+    public function test_a_session_purge_keeps_settled_verdicts_so_history_is_not_re_submitted(): void
+    {
+        $this->ensureSchema();
+
+        $store = new LastfmMysqlPlaybackStateStore($this->storeConnection());
+        $mid = 'cl015-m';
+        $user = $this->uid('cl015');
+
+        try {
+            self::assertTrue($store->claimPair('cl015-pending', $mid, $user, 'sk-pending', 'Pending Track', 'Artist', null, 1765000000));
+            $store->markQueued('cl015-pending', $mid, 1, time() + 6000);
+            self::assertTrue($store->claimPair('cl015-flight', $mid, $user, 'sk-flight', 'Flight Track', 'Artist', null, 1765000000));
+            self::assertTrue($store->claimPair('cl015-kept', $mid, $user, 'sk-kept', 'Kept Track', 'Artist', null, 1765000000));
+            $store->markDone('cl015-kept', $mid);
+            self::assertTrue($store->claimPair('cl015-term', $mid, $user, 'sk-term', 'Term Track', 'Artist', null, 1765000000));
+            $store->markTerminal('cl015-term', $mid);
+            self::assertTrue($store->claimPair('cl015-other', $mid, $this->uid('cl015-keep'), 'sk-other', 'Other Track', 'Artist', null, 1765000000));
+
+            $store->deleteClaimsForUser($user);
+
+            self::assertNull(self::claimRowOf('cl015-pending', $mid), 'a doomed replay of a dead credential goes');
+            self::assertNull(self::claimRowOf('cl015-flight', $mid), 'and so does an in-flight claim that can no longer be answered');
+            $kept = self::claimRowOf('cl015-kept', $mid);
+            self::assertIsArray($kept, 'the accepted verdict survives the purge — a dead session key does not un-scrobble a listen [lastfm-015]');
+            self::assertSame('done', $kept['state']);
+            $term = self::claimRowOf('cl015-term', $mid);
+            self::assertIsArray($term, 'and the terminal verdict keeps its bounded life on the TTL');
+            self::assertSame('terminal', $term['state']);
+            self::assertNotNull(self::claimRowOf('cl015-other', $mid), 'premise: the purge is scoped to its user');
+
+            // The acceptance question the finding is about: reconnect, play
+            // the same thing, with a FRESH timestamp and a live key.
+            $reconnected = $store->claimPair('cl015-kept', $mid, $user, $this->sessionKey('reconnected'), 'Kept Track', 'Artist', null, time());
+            self::assertFalse($reconnected, 'post-reconnect the identical listen must NOT win a fresh claim — that is the duplicate-history window [lastfm-015]');
+            $untouched = self::claimRowOf('cl015-kept', $mid);
+            self::assertIsArray($untouched);
+            self::assertSame('done', $untouched['state'], 'the verdict stands, unwritten by the lost claim');
+            // claimRowOf() answers state/attempts/not_before_at only, so the
+            // key needs its own read — this is the suite observing a column
+            // the store never selected.
+            $keyRows = self::db()->query(
+                'SELECT session_key FROM `lastfm_scrobble_claim` WHERE session_id = :s AND media_item_id = :m',
+                ['s' => 'cl015-kept', 'm' => $mid],
+            );
+            self::assertIsArray($keyRows);
+            self::assertSame('sk-kept', (string) $keyRows[0]['session_key'], 'and the reconnected key never lands in a row that is not its to own');
+        } finally {
+            $this->dropLifecycleRows('cl015');
+        }
+    }
+
+    public function test_an_expired_claim_row_is_overwritten_while_a_live_one_still_admits_one_winner(): void
+    {
+        $this->ensureSchema();
+
+        $store = new LastfmMysqlPlaybackStateStore($this->storeConnection());
+        $mid = 'cl034-m';
+        $user = $this->uid('cl034');
+
+        try {
+            self::assertTrue($store->claimPair('cl034-pair', $mid, $user, 'sk-dead', 'Dead Track', 'Artist', null, 1765000000));
+            $store->markDone('cl034-pair', $mid);
+            self::db()->query(
+                'UPDATE `lastfm_scrobble_claim` SET updated_at = DATE_SUB(NOW(), INTERVAL ' . (LastfmPlaybackStateStore::CLAIM_TTL_SECONDS + 600) . ' SECOND) WHERE session_id = :s',
+                ['s' => 'cl034-pair'],
+            );
+            self::assertNull($store->readClaimState('cl034-pair', $mid), 'premise: every read already calls the aged row absent — that is the asymmetry the finding names');
+
+            self::assertTrue(
+                $store->claimPair('cl034-pair', $mid, $user, 'sk-alive', 'New Track', 'Artist', 'New Album', 1765000123),
+                'a dead pair key must not swallow a new identical claim until a sweep happens to run [lastfm-034]',
+            );
+            $rewritten = self::db()->query(
+                'SELECT state, session_key, track, scrobble_timestamp, attempts FROM `lastfm_scrobble_claim` WHERE session_id = :s',
+                ['s' => 'cl034-pair'],
+            );
+            self::assertIsArray($rewritten);
+            self::assertCount(1, $rewritten, 'the expired row was REWRITTEN, not added beside');
+            self::assertSame('submitting', $rewritten[0]['state'], 'the new claim owns the pair');
+            self::assertSame('sk-alive', $rewritten[0]['session_key'], 'with the new submit tuple');
+            self::assertSame(1765000123, (int) $rewritten[0]['scrobble_timestamp']);
+            self::assertSame(0, (int) $rewritten[0]['attempts'], 'and a whole attempt budget');
+            self::assertSame('submitting', $store->readClaimState('cl034-pair', $mid), 'the rewrite took the row back inside the TTL window every read already uses');
+
+            // The guard is what keeps the one-winner law rather than
+            // replacing it: a LIVE duplicate is a no-op update, and MySQL
+            // counts a no-op as zero affected rows — the vendor's null,
+            // which the store reads as the lost claim it must be.
+            self::assertFalse(
+                $store->claimPair('cl034-pair', $mid, $user, 'sk-thief', 'Stolen', 'Artist', null, 1765000999),
+                'a live pair still admits exactly one winner — the upsert completed the claim law, it did not replace it [lastfm-034]',
+            );
+            $stillMine = self::db()->query(
+                'SELECT session_key, track FROM `lastfm_scrobble_claim` WHERE session_id = :s',
+                ['s' => 'cl034-pair'],
+            );
+            self::assertIsArray($stillMine);
+            self::assertSame('sk-alive', $stillMine[0]['session_key'], 'a lost claim rewrites NOTHING on the winner\'s row');
+            self::assertSame('New Track', $stillMine[0]['track']);
+        } finally {
+            $this->dropLifecycleRows('cl034');
+        }
+    }
+
+    /**
+     * Row cleanup for the three lifecycle legs: both durable tables, scoped
+     * to the caller's session-id prefix.
+     */
+    private function dropLifecycleRows(string $prefix): void
+    {
+        self::db()->query('DELETE FROM `lastfm_scrobble_claim` WHERE session_id LIKE :p', ['p' => $prefix . '%']);
+        self::db()->query('DELETE FROM `lastfm_playback_start` WHERE session_id LIKE :p', ['p' => $prefix . '%']);
+    }
+
+    /**
      * A store driver on the PRODUCTION connection shape: the pristine
      * vendor `workerman/mysql` Connection feeds positional LIST binds as
      * raw 0-based offsets that a PHP 8 PDOStatement rejects outright

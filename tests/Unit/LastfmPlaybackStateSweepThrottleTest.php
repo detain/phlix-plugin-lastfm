@@ -85,13 +85,40 @@ final class LastfmPlaybackStateSweepThrottleTest extends TestCase
 
                 return [];
             }
+
+            /**
+             * recordStart writes its pair inside ONE transaction (the
+             * S-lastfm-011 leg), so the recorder must answer the verbs too.
+             * The vendor's open them against a PDO handle this double never
+             * has — the statement log below is what this suite observes, so
+             * the verbs pass through as the no-ops a working connection
+             * would not notice.
+             */
+            public function beginTrans(): bool
+            {
+                return true;
+            }
+
+            public function commitTrans(): bool
+            {
+                return true;
+            }
+
+            public function rollBackTrans(): bool
+            {
+                return true;
+            }
         };
     }
 
     /**
      * The sweep's two range deletes, picked out of a statement log by
-     * their `updated_at <` predicate (recordStart's own pair-key claim
-     * DELETE never matches it).
+     * their `updated_at <` predicate.
+     *
+     * recordStart's own claim delete carries that predicate too since
+     * S-lastfm-011 (its expired-row arm), so the pair-keyed bind is what
+     * separates them: a true sweep delete is a bind-free range delete over
+     * the whole table, and a pair delete names the pair it settles.
      *
      * @param list<array{0: string, 1: list<mixed>}> $statements
      *
@@ -101,7 +128,7 @@ final class LastfmPlaybackStateSweepThrottleTest extends TestCase
     {
         $deletes = [];
         foreach ($statements as [$sql, $params]) {
-            if (str_contains($sql, 'DELETE FROM') && str_contains($sql, 'updated_at <')) {
+            if (str_contains($sql, 'DELETE FROM') && str_contains($sql, 'updated_at <') && $params === []) {
                 $deletes[] = $sql;
             }
         }

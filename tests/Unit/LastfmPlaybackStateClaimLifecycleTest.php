@@ -1,0 +1,935 @@
+<?php
+
+/**
+ * Unit::LastfmPlaybackStateClaimLifecycleTest.
+ *
+ * @copyright 2026 Joe Huss <detain@interserver.net>
+ * @license   MIT
+ */
+
+declare(strict_types=1);
+
+namespace Phlix\Tests\Unit\Plugins\Scrobbler\Lastfm;
+
+use PDO;
+use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
+use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\TestCase;
+use Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmPlaybackStateTable;
+use Phlix\Plugins\Scrobbler\Lastfm\LastfmMysqlPlaybackStateStore;
+use Phlix\Plugins\Scrobbler\Lastfm\LastfmPlaybackStateStore;
+use Phlix\Shared\Security\TokenCipherInterface;
+use RuntimeException;
+use Throwable;
+use Workerman\MySQL\Connection;
+
+/**
+ * phlix-lastfm-011, -015 and -034 — the three legs that decide WHEN a
+ * claim row may die, which used to be "whenever a bigger statement
+ * happened to name its pair or its user".
+ *
+ * The durable claim row is the only copy of two different things, and the
+ * old writes treated them as one: the submit tuple of a listen that still
+ * has to reach Last.fm, and the verdict on a listen that already did.
+ *
+ *  - law 1 (-011): `recordStart()` deleted by PAIR ALONE, so a new start
+ *    destroyed a `queued` retry sitting on a live backoff (that listen is
+ *    never scrobbled again — the row was the only copy of its tuple) and
+ *    another worker's in-flight `submitting` row (the pair goes claimable a
+ *    second time while a submission for it is on the wire). A new start
+ *    settles only the verdicts it supersedes.
+ *  - law 2 (-011): the offset write and that delete are ONE transaction —
+ *    half of a new start is a state no reader should be left in.
+ *  - law 3 (-015): `deleteClaimsForUser()` wiped `done` with the doomed
+ *    replays, and a `done` row IS the dedupe memory. Purge the credential,
+ *    reconnect, play the same thing: the listen re-submitted with a FRESH
+ *    timestamp — the one duplicate shape Last.fm's own same-timestamp
+ *    dedupe cannot catch.
+ *  - law 4 (-034): every READ aged a row out at the TTL cutoff while the
+ *    submit leg still deferred to it, so an expired row — invisible,
+ *    undrainable, not yet swept — silently swallowed a new identical claim
+ *    for the whole sweep window. The write now guards on the SAME cutoff
+ *    the reads use: expired means overwritable, not merely unread.
+ *
+ * Laws 1, 3 and 4 are red-first on the pre-cure store: the pair delete
+ * takes the queued row (law 1), the user delete takes the `done` row and
+ * the second `claimPair()` then reports a WON claim (law 3), and the second
+ * `claimPair()` over a dead row reports null while the dead tuple stands
+ * (law 4).
+ *
+ * The venue is a row table with the two shapes behind it and MySQL's own
+ * write semantics mirrored, because every law here IS a semantic detail:
+ * an UPDATE/DELETE answers with the affected-row count, a no-op
+ * `ON DUPLICATE KEY UPDATE` answers with ZERO affected rows (which the
+ * vendor reports as null, and the store reads as a lost claim), and a
+ * transaction's ROLLBACK puts the tables back as they were. The cutoff each
+ * statement ages against is READ OUT OF THE STATEMENT TEXT rather than
+ * assumed, which is what makes law 4's asymmetry convictable at all: a
+ * store that aged its writes at a different instant than its reads would
+ * otherwise pass a venue that hardcoded the shared constant.
+ *
+ * @package Phlix\Tests\Unit\Plugins\Scrobbler\Lastfm
+ */
+#[CoversClass(LastfmMysqlPlaybackStateStore::class)]
+#[AllowMockObjectsWithoutExpectations]
+final class LastfmPlaybackStateClaimLifecycleTest extends TestCase
+{
+    protected function setUp(): void
+    {
+        // The TTL sweep rides a process-wide static: start every scenario as
+        // a fresh worker does so the statement logs stay about THIS write.
+        (new \ReflectionProperty(LastfmMysqlPlaybackStateStore::class, 'lastSweepAt'))
+            ->setValue(null, null);
+    }
+
+    /**
+     * Law 1 (red-first): a new start must NOT destroy a live retry. The
+     * row is the only copy of that listen's submit tuple — deleting it on a
+     * pair-keyed `playback.started` loses the scrobble outright.
+     */
+    public function testANewStartSparesALiveQueuedRetry(): void
+    {
+        $db = new LifecycleConnection();
+        $db->seedClaim('s-1', 'm-1', 'u-1', 'queued', 2, time() + 600);
+        $store = new LastfmMysqlPlaybackStateStore($db);
+
+        $store->recordStart('s-1', 'm-1', 'u-1', 100, time());
+
+        $row = $db->claimRow('s-1', 'm-1');
+        $this->assertIsArray($row, 'a queued retry on a live backoff survives a new start — the row is the only copy of its submit tuple [lastfm-011]');
+        $this->assertSame('queued', $row['state']);
+        $this->assertSame(2, (int) $row['attempts'], 'the refusal/retry history the row carries is not the new start\'s to reset');
+        $this->assertSame('sk-old', $row['session_key'], 'and neither is its persisted submit tuple');
+    }
+
+    /**
+     * Law 1b: the other live state is another worker's. A `submitting` row
+     * is a submission on the wire RIGHT NOW; clearing it makes the pair
+     * claimable a second time while the first answer is still owed.
+     */
+    public function testANewStartSparesAnotherWorkersInFlightClaim(): void
+    {
+        $db = new LifecycleConnection();
+        $db->seedClaim('s-2', 'm-2', 'u-1', 'submitting', 1, 0);
+        $store = new LastfmMysqlPlaybackStateStore($db);
+
+        $store->recordStart('s-2', 'm-2', 'u-1', 100, time());
+
+        $this->assertSame(
+            'submitting',
+            $db->claimRow('s-2', 'm-2')['state'] ?? 'missing',
+            'a claim another worker holds is not this event\'s to release [lastfm-011]',
+        );
+    }
+
+    /**
+     * Law 1c: what a new start DOES settle is the pair's settled verdicts —
+     * the old `done` is exactly the stale memory that must not suppress the
+     * new listen, and a `terminal` rejection describes a listen that is
+     * over, not this one.
+     */
+    public function testANewStartSettlesTheVerdictsItSupersedes(): void
+    {
+        $db = new LifecycleConnection();
+        $db->seedClaim('s-3', 'm-3', 'u-1', 'done', 1, 0);
+        $db->seedClaim('s-4', 'm-4', 'u-1', 'terminal', 3, 0);
+        $store = new LastfmMysqlPlaybackStateStore($db);
+
+        $store->recordStart('s-3', 'm-3', 'u-1', 100, time());
+        $store->recordStart('s-4', 'm-4', 'u-1', 100, time());
+
+        $this->assertNull($db->claimRow('s-3', 'm-3'), 'a superseded done verdict must not hold the new listen back');
+        $this->assertNull($db->claimRow('s-4', 'm-4'), 'nor may a terminal verdict from the previous play');
+    }
+
+    /**
+     * Law 2 (red-first): the two writes are one transaction. The offset and
+     * the verdict it supersedes describe one fact — "this pair started
+     * again" — and a reader must never see one without the other.
+     */
+    public function testTheStartWriteAndTheClaimDeleteShareOneTransaction(): void
+    {
+        $db = new LifecycleConnection();
+        $db->seedClaim('s-5', 'm-5', 'u-1', 'done', 1, 0);
+        $store = new LastfmMysqlPlaybackStateStore($db);
+
+        $store->recordStart('s-5', 'm-5', 'u-1', 100, time());
+
+        $this->assertTrue($db->transactionCommitted, 'recordStart() must commit the pair it wrote [lastfm-011]');
+        $this->assertFalse($db->transactionRolledBack, 'premise: the happy path opens and closes one window');
+        $this->assertSame(
+            ['begin', 'start-upsert', 'claim-delete', 'commit'],
+            $db->transactionLegs(),
+            'BEGIN, both writes, COMMIT — and the verbs, never a raw START TRANSACTION, which the host connection cannot see (PhlixMySQLConnection::query)',
+        );
+        $this->assertSame([], $db->rawStartTransactionStatements, 'no leg opens a transaction behind the host connection\'s back');
+    }
+
+    /**
+     * Law 2b: a throw between the two writes rolls the pair back. The
+     * caller's containment degrades THIS event to in-process state; what it
+     * must not inherit is a half-applied durable change.
+     */
+    public function testAFailingClaimDeleteRollsTheStartWriteBack(): void
+    {
+        $db = new LifecycleConnection();
+        $db->seedClaim('s-6', 'm-6', 'u-1', 'done', 1, 0);
+        $db->failOnClaimDelete = new RuntimeException('store down mid-write');
+        $store = new LastfmMysqlPlaybackStateStore($db);
+
+        try {
+            $store->recordStart('s-6', 'm-6', 'u-1', 100, time());
+            $this->fail('the store failure must ride out to the caller\'s own containment');
+        } catch (RuntimeException $t) {
+            $this->assertSame('store down mid-write', $t->getMessage(), 'the original exception, never the rollback\'s');
+        }
+
+        $this->assertTrue($db->transactionRolledBack, 'the window was closed by a ROLLBACK');
+        $this->assertFalse($db->transactionCommitted);
+        $this->assertNull($db->startRow('s-6', 'm-6'), 'the offset written before the failure is gone with it — no half-applied new start [lastfm-011]');
+        $this->assertSame('done', $db->claimRow('s-6', 'm-6')['state'] ?? 'missing', 'and the verdict the delete never completed is still standing');
+    }
+
+    /**
+     * Law 3 (red-first): a session purge drops the PENDING claims — whose
+     * submit tuple carries the now-dead key — and keeps the settled
+     * verdicts to their TTL. Wiping `done` is wiping the dedupe memory.
+     */
+    public function testAPurgeDropsPendingClaimsAndKeepsSettledVerdicts(): void
+    {
+        $db = new LifecycleConnection();
+        $db->seedClaim('s-7', 'm-7', 'purge-me', 'queued', 1, time() + 60);
+        $db->seedClaim('s-8', 'm-8', 'purge-me', 'submitting', 0, 0);
+        $db->seedClaim('s-9', 'm-9', 'purge-me', 'done', 1, 0);
+        $db->seedClaim('s-10', 'm-10', 'purge-me', 'terminal', 3, 0);
+        $db->seedClaim('s-11', 'm-11', 'someone-else', 'queued', 0, 0);
+        $store = new LastfmMysqlPlaybackStateStore($db);
+
+        $store->deleteClaimsForUser('purge-me');
+
+        $this->assertNull($db->claimRow('s-7', 'm-7'), 'a doomed replay of a dead credential goes');
+        $this->assertNull($db->claimRow('s-8', 'm-8'), 'and so does an in-flight claim that can no longer be answered');
+        $this->assertSame('done', $db->claimRow('s-9', 'm-9')['state'] ?? 'missing', 'the accepted verdict is the dedupe memory — a purge does not un-scrobble a listen [lastfm-015]');
+        $this->assertSame('terminal', $db->claimRow('s-10', 'm-10')['state'] ?? 'missing', 'and the terminal verdict keeps its bounded life on the TTL');
+        $this->assertSame('queued', $db->claimRow('s-11', 'm-11')['state'] ?? 'missing', 'premise: the purge is scoped to its user');
+    }
+
+    /**
+     * Law 3b — the acceptance test the finding is actually about: after a
+     * purge and a reconnect, the SAME listen must not re-submit with a
+     * fresh timestamp. The kept `done` row is what the submit leg defers to,
+     * so the purge leaving it is what makes the dedupe survive the
+     * reconnect.
+     */
+    public function testAListenScrobbledBeforeAPurgeIsNotReSubmittedAfterIt(): void
+    {
+        $db = new LifecycleConnection();
+        $db->seedClaim('s-12', 'm-12', 'purge-me', 'done', 1, 0);
+        $store = new LastfmMysqlPlaybackStateStore($db);
+
+        $store->deleteClaimsForUser('purge-me');
+
+        $freshTimestamp = time();
+        $this->assertFalse(
+            $store->claimPair('s-12', 'm-12', 'purge-me', 'sk-reconnected', 'Track', 'Artist', null, $freshTimestamp),
+            'the reconnect must NOT win a claim over a listen already accepted — that is the duplicate-history window [lastfm-015]',
+        );
+        $row = $db->claimRow('s-12', 'm-12');
+        $this->assertIsArray($row);
+        $this->assertSame('done', $row['state'], 'the verdict stands untouched');
+        $this->assertSame(1765000000, (int) $row['scrobble_timestamp'], 'with the timestamp it was accepted at, never the new one');
+        $this->assertSame('sk-old', $row['session_key'], 'and the reconnected key never lands in a row that is not its to own');
+    }
+
+    /**
+     * Law 4 (red-first): an expired row must be OVERWRITABLE, not merely
+     * unread. The reads already aged it out, so the pair key was the one
+     * place a dead row still had power — and `INSERT IGNORE` deferred to
+     * it, losing the new listen until the hourly sweep happened to run.
+     */
+    public function testAnExpiredClaimRowIsOverwrittenByANewClaim(): void
+    {
+        $db = new LifecycleConnection();
+        $expired = $db->seedClaim('s-13', 'm-13', 'u-1', 'done', 1, 0);
+        $db->ageClaim($expired, LastfmPlaybackStateStore::CLAIM_TTL_SECONDS + 600);
+
+        $store = new LastfmMysqlPlaybackStateStore($db);
+        $won = $store->claimPair('s-13', 'm-13', 'u-1', 'sk-fresh', 'New Track', 'New Artist', 'New Album', 1765000123);
+
+        $this->assertTrue($won, 'a row every read already calls absent must not swallow a new identical claim [lastfm-034]');
+        $row = $db->claimRow('s-13', 'm-13');
+        $this->assertIsArray($row);
+        $this->assertSame('submitting', $row['state'], 'the dead verdict is replaced by the live claim, not left standing behind it');
+        $this->assertSame('sk-fresh', $row['session_key'], 'and the new submit tuple is what a later drain replays');
+        $this->assertSame('New Track', $row['track']);
+        $this->assertSame(1765000123, (int) $row['scrobble_timestamp']);
+        $this->assertSame(0, (int) $row['attempts'], 'a new listen starts with its whole attempt budget');
+        $this->assertGreaterThanOrEqual(
+            time() - 2,
+            (int) $row['updated_at'],
+            'the rewrite refreshes updated_at — that is what takes the row back inside the TTL window every read already uses',
+        );
+    }
+
+    /**
+     * Law 4b: the guard is what keeps the ONE-WINNER verdict alive. A live
+     * row must still lose the second claim, and lose it without touching
+     * the winner's bytes — an unguarded upsert would hand both workers a
+     * `true` and sign the listen twice.
+     */
+    public function testALiveClaimRowStillAdmitsExactlyOneWinner(): void
+    {
+        $db = new LifecycleConnection();
+        $db->seedClaim('s-14', 'm-14', 'u-1', 'submitting', 0, 0);
+
+        $store = new LastfmMysqlPlaybackStateStore($db);
+        $won = $store->claimPair('s-14', 'm-14', 'u-2', 'sk-thief', 'Stolen', 'Artist', null, 1765000999);
+
+        $this->assertFalse($won, 'a live pair still admits exactly one winner — the upsert guard is the whole of it [lastfm-034]');
+        $row = $db->claimRow('s-14', 'm-14');
+        $this->assertIsArray($row);
+        $this->assertSame('u-1', $row['user_id'], 'a lost claim rewrites NOTHING on the winner\'s row');
+        $this->assertSame('sk-old', $row['session_key']);
+        $this->assertSame('Track s-14', $row['track']);
+        $this->assertSame('submitting', $row['state']);
+    }
+
+    /**
+     * Law 4c: the fresh-pair INSERT (no duplicate at all) still reports a
+     * won claim on the upsert shape — the common road cannot regress into a
+     * lost one.
+     */
+    public function testAFreshPairIsStillClaimedOnTheUpsertShape(): void
+    {
+        $db = new LifecycleConnection();
+        $store = new LastfmMysqlPlaybackStateStore($db);
+
+        $this->assertTrue($store->claimPair('s-15', 'm-15', 'u-1', 'sk-15', 'Track', 'Artist', null, 1765000000));
+        $this->assertSame('submitting', $db->claimRow('s-15', 'm-15')['state'] ?? 'missing', 'a fresh claim is born owned, exactly as shipped');
+    }
+
+    /**
+     * Law 5: the shape that makes laws 1 and 4 one story instead of two
+     * patches. Every leg that ages a row at all — both reads, the drain,
+     * the sweep, both filtered deletes, the upsert guard — must name the
+     * SAME interval the contract declares, and the three write legs must
+     * name it at all. -034 was precisely the asymmetry: the reads aged at
+     * the cutoff, the submit leg did not.
+     */
+    public function testEveryTtlLegSpeaksTheOneCutoff(): void
+    {
+        $db = new LifecycleConnection();
+        $db->seedClaim('s-16', 'm-16', 'u-1', 'done', 1, 0);
+        $store = new LastfmMysqlPlaybackStateStore($db);
+
+        $store->recordStart('s-16', 'm-16', 'u-1', 100, time());
+        $store->lookupStart('s-16', 'm-16');
+        $store->readClaimState('s-16', 'm-16');
+        $store->dueClaims(5);
+        $store->deleteClaimsForUser('u-1');
+        $store->claimPair('s-16', 'm-16', 'u-1', 'sk-16', 'Track', 'Artist', null, 1765000000);
+
+        $this->assertSame([], $db->intervalsOtherThanTheTtl(), 'every DATE_SUB(NOW(), INTERVAL n SECOND) in the store speaks CLAIM_TTL_SECONDS — one cutoff, never two [lastfm-034]');
+
+        $ttl = (string) LastfmPlaybackStateStore::CLAIM_TTL_SECONDS;
+        $legs = [
+            'the start-pair delete'  => 'DELETE FROM `lastfm_scrobble_claim` WHERE session_id = ?',
+            'the user purge delete'  => 'DELETE FROM `lastfm_scrobble_claim` WHERE user_id = ?',
+            'the submit upsert'      => 'INTO `lastfm_scrobble_claim`',
+        ];
+        foreach ($legs as $label => $needle) {
+            $carrying = array_values(array_filter(
+                $db->statementsMatching($needle),
+                static fn (string $sql): bool => str_contains($sql, 'updated_at'),
+            ));
+            $this->assertNotSame(
+                [],
+                $carrying,
+                "$label must age against the shared cutoff — a write that ignores it is the read/write asymmetry this finding is about [lastfm-034]",
+            );
+            foreach ($carrying as $sql) {
+                $this->assertStringContainsString(
+                    'INTERVAL ' . $ttl . ' SECOND',
+                    $sql,
+                    "$label speaks the contract TTL, not its own number",
+                );
+            }
+        }
+    }
+
+    /**
+     * Scope guard: the drain's ownership law (S-lastfm-009) is untouched by
+     * this change — a live queued row still hands out to exactly one
+     * worker, and the verdict legs keep their state predicates.
+     */
+    public function testTheClaimLawOfThePreviousStepStillHolds(): void
+    {
+        $db = new LifecycleConnection();
+        $db->seedClaim('s-17', 'm-17', 'u-1', 'queued', 1, 0);
+        $store = new LastfmMysqlPlaybackStateStore($db);
+
+        $due = $store->dueClaims(5);
+        $this->assertCount(1, $due, 'a live queued row is still handed to the drain that takes it');
+        $this->assertSame('submitting', $db->claimRow('s-17', 'm-17')['state'] ?? 'missing');
+        $this->assertCount(0, $store->dueClaims(5), 'and not to a second one');
+
+        $store->markDone('s-17', 'm-17');
+        $this->assertSame('done', $db->claimRow('s-17', 'm-17')['state'] ?? 'missing');
+        $store->markQueued('s-17', 'm-17', 2, 0);
+        $this->assertSame('done', $db->claimRow('s-17', 'm-17')['state'] ?? 'missing', 'a late verdict still cannot invert a settled one [lastfm-009]');
+    }
+
+    /**
+     * Belt for the cipher leg this file also touches by way of claimPair:
+     * the envelope a keyed store writes into the OVERWRITE arm is the
+     * envelope, not the plaintext — the guard must not smuggle a raw key
+     * past the at-rest law.
+     */
+    public function testTheOverwriteArmStillWritesTheEnvelope(): void
+    {
+        $cipher = new RecordingCipher();
+        $db = new LifecycleConnection();
+        $expired = $db->seedClaim('s-18', 'm-18', 'u-1', 'done', 1, 0);
+        $db->ageClaim($expired, LastfmPlaybackStateStore::CLAIM_TTL_SECONDS + 600);
+
+        (new LastfmMysqlPlaybackStateStore($db, $cipher))
+            ->claimPair('s-18', 'm-18', 'u-1', 'sk-secret', 'Track', 'Artist', null, 1765000000);
+
+        $row = $db->claimRow('s-18', 'm-18');
+        $this->assertIsArray($row);
+        $this->assertSame('rec:1', $row['session_key'], 'the expired-row rewrite carries the envelope the cipher produced, not the key');
+        $this->assertSame('sk-secret', $cipher->decrypt((string) $row['session_key']), 'and the column value opens under the very cipher that wrote it');
+        $this->assertStringNotContainsString('sk-secret', serialize($db->statements), 'the plaintext key never reaches the server on any leg');
+    }
+}
+
+/**
+ * The cipher seam's recording arm: an OPAQUE envelope (a counter token, with
+ * the plaintext held only in this object's map) so the test can prove the
+ * key bytes never reach the server. A reversible-but-verbatim fake would
+ * make that assertion meaningless, and the SSOT's real `v1:` prefix is
+ * private to SodiumTokenCipher anyway.
+ */
+final class RecordingCipher implements TokenCipherInterface
+{
+    private const MARKER = 'rec:';
+
+    /** @var array<string, string> envelope => plaintext */
+    private array $opened = [];
+
+    private int $serial = 0;
+
+    public function encrypt(string $plain): string
+    {
+        $envelope = self::MARKER . (++$this->serial);
+        $this->opened[$envelope] = $plain;
+
+        return $envelope;
+    }
+
+    public function decrypt(string $cipher): ?string
+    {
+        return $this->opened[$cipher] ?? null;
+    }
+}
+
+/**
+ * Both durable tables, with the write semantics the three laws depend on.
+ *
+ * Mirrors vendor `Workerman\MySQL\Connection::query()`: a SELECT answers a
+ * row list, an UPDATE/DELETE answers the affected-row COUNT, and an INSERT
+ * answers the insert id ONLY when it wrote something — a no-op
+ * `ON DUPLICATE KEY UPDATE` therefore answers null, which is exactly the
+ * lost-claim verdict the store's `!== null` reads.
+ *
+ * The TTL cutoff is parsed out of each statement rather than hardcoded, so
+ * a store that aged one leg differently is convicted instead of accommodated.
+ */
+final class LifecycleConnection extends Connection
+{
+    /** @var array<string, array<string, mixed>> pair-keyed claim rows */
+    public array $claims = [];
+
+    /** @var array<string, array<string, mixed>> pair-keyed start rows */
+    public array $starts = [];
+
+    /** @var list<array{0: string, 1: list<mixed>}> every statement, whitespace-normalised */
+    public array $statements = [];
+
+    /** @var list<string> every statement and verb, in the order they arrived */
+    public array $journal = [];
+
+    public bool $transactionCommitted = false;
+
+    public bool $transactionRolledBack = false;
+
+    /** @var list<string> statements that opened a transaction in raw SQL */
+    public array $rawStartTransactionStatements = [];
+
+    /** A throwable to fire the moment the claim-pair delete arrives. */
+    public ?Throwable $failOnClaimDelete = null;
+
+    /** @var array<string, mixed>|null tables as they stood at BEGIN */
+    private ?array $snapshot = null;
+
+    public function __construct()
+    {
+        // Deliberately skip the parent ctor: no PDO handle is ever opened.
+    }
+
+    /**
+     * @param string $state     queued|submitting|done|terminal
+     * @param int    $notBefore the row's retry maturity
+     *
+     * @return string the pair key, for {@see self::ageClaim()}
+     */
+    public function seedClaim(string $sessionId, string $mediaItemId, string $userId, string $state, int $attempts, int $notBefore): string
+    {
+        $this->claims[$sessionId . '|' . $mediaItemId] = [
+            'session_id'         => $sessionId,
+            'media_item_id'      => $mediaItemId,
+            'user_id'            => $userId,
+            'state'              => $state,
+            'session_key'        => 'sk-old',
+            'track'              => 'Track ' . $sessionId,
+            'artist'             => 'Artist',
+            'album'              => null,
+            'scrobble_timestamp' => 1765000000,
+            'attempts'           => $attempts,
+            'not_before_at'      => $notBefore,
+            'updated_at'         => time(),
+        ];
+
+        return $sessionId . '|' . $mediaItemId;
+    }
+
+    /** Push a row's `updated_at` past the cutoff — what every read already calls absent. */
+    public function ageClaim(string $pairKey, int $seconds): void
+    {
+        $this->claims[$pairKey]['updated_at'] = time() - $seconds;
+    }
+
+    /** @return array<string, mixed>|null */
+    public function claimRow(string $sessionId, string $mediaItemId): ?array
+    {
+        return $this->claims[$sessionId . '|' . $mediaItemId] ?? null;
+    }
+
+    /** @return array<string, mixed>|null */
+    public function startRow(string $sessionId, string $mediaItemId): ?array
+    {
+        return $this->starts[$sessionId . '|' . $mediaItemId] ?? null;
+    }
+
+    /**
+     * The recordStart sequence as ordered labels — the shape law 2 pins.
+     *
+     * @return list<string>
+     */
+    public function transactionLegs(): array
+    {
+        $ordered = [];
+        foreach ($this->journal as $entry) {
+            if ($entry === 'BEGIN') {
+                $ordered[] = 'begin';
+                continue;
+            }
+            if ($entry === 'COMMIT') {
+                $ordered[] = 'commit';
+                continue;
+            }
+            if ($entry === 'ROLLBACK') {
+                $ordered[] = 'rollback';
+                continue;
+            }
+            if (str_contains($entry, 'INSERT INTO `' . CreateLastfmPlaybackStateTable::NAME_START . '`')) {
+                $ordered[] = 'start-upsert';
+                continue;
+            }
+            if (str_contains($entry, 'DELETE FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`') && str_contains($entry, 'session_id = ?')) {
+                $ordered[] = 'claim-delete';
+            }
+        }
+
+        return $ordered;
+    }
+
+    /** Statements carrying a DATE_SUB interval that is NOT the contract TTL. @return list<string> */
+    public function intervalsOtherThanTheTtl(): array
+    {
+        $out = [];
+        foreach ($this->statements as [$sql, $_]) {
+            $seconds = $this->cutoffSeconds($sql);
+            if ($seconds !== null && $seconds !== LastfmPlaybackStateStore::CLAIM_TTL_SECONDS) {
+                $out[] = $sql;
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * The interval a statement ages `updated_at` at, read out of its own
+     * text, or null when it carries no TTL comparison.
+     */
+    private function cutoffSeconds(string $sql): ?int
+    {
+        if (preg_match('/updated_at\s*(?:<|>=)\s*DATE_SUB\(NOW\(\), INTERVAL (\d+) SECOND\)/', $sql, $m) === 1) {
+            return (int) $m[1];
+        }
+
+        return null;
+    }
+
+    public function query($query = '', $params = null, $fetchmode = PDO::FETCH_ASSOC)
+    {
+        $sql = (string) preg_replace('/\s+/', ' ', trim((string) $query));
+        $binds = is_array($params) ? array_values($params) : [];
+        $this->statements[] = [$sql, $binds];
+        $this->journal[] = $sql;
+
+        if (preg_match('/^\s*(START\s+TRANSACTION|BEGIN)/i', $sql) === 1) {
+            $this->rawStartTransactionStatements[] = $sql;
+        }
+
+        if (str_starts_with($sql, 'SELECT')) {
+            return $this->answerSelect($sql, $binds);
+        }
+        if (str_starts_with($sql, 'INSERT')) {
+            return $this->answerInsert($sql, $binds);
+        }
+        if (str_starts_with($sql, 'UPDATE')) {
+            return $this->answerUpdate($sql, $binds);
+        }
+        if (str_starts_with($sql, 'DELETE')) {
+            return $this->answerDelete($sql, $binds);
+        }
+
+        return [];
+    }
+
+    public function beginTrans(): bool
+    {
+        $this->journal[] = 'BEGIN';
+        $this->snapshot = ['claims' => $this->claims, 'starts' => $this->starts];
+
+        return true;
+    }
+
+    public function commitTrans(): bool
+    {
+        $this->journal[] = 'COMMIT';
+        $this->snapshot = null;
+        $this->transactionCommitted = true;
+
+        return true;
+    }
+
+    public function rollBackTrans(): bool
+    {
+        $this->journal[] = 'ROLLBACK';
+        $this->transactionRolledBack = true;
+        if (is_array($this->snapshot)) {
+            /** @var array{claims: array<string, array<string, mixed>>, starts: array<string, array<string, mixed>>} $snapshot */
+            $snapshot = $this->snapshot;
+            $this->claims = $snapshot['claims'];
+            $this->starts = $snapshot['starts'];
+        }
+        $this->snapshot = null;
+
+        return true;
+    }
+
+    /**
+     * @param list<mixed> $binds
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function answerSelect(string $sql, array $binds): array
+    {
+        $cutoff = $this->cutoffSeconds($sql);
+
+        if (str_contains($sql, 'SELECT state FROM')) {
+            $pair = $this->pairOf($sql, $binds);
+            $row = $pair === null ? null : ($this->claims[$pair] ?? null);
+            if ($row === null || ($cutoff !== null && (int) $row['updated_at'] < time() - $cutoff)) {
+                return [];
+            }
+
+            return [['state' => $row['state']]];
+        }
+
+        if (str_contains($sql, 'SELECT start_ticks, started_at FROM')) {
+            $pair = $this->pairOf($sql, $binds);
+            $row = $pair === null ? null : ($this->starts[$pair] ?? null);
+            if ($row === null || ($cutoff !== null && (int) $row['updated_at'] < time() - $cutoff)) {
+                return [];
+            }
+
+            return [['start_ticks' => $row['start_ticks'], 'started_at' => $row['started_at']]];
+        }
+
+        if (str_contains($sql, 'FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '` WHERE state = \'queued\'')) {
+            $due = array_values(array_filter(
+                $this->claims,
+                static fn (array $row): bool => $row['state'] === 'queued' && (int) $row['not_before_at'] <= time()
+                    && ($cutoff === null || (int) $row['updated_at'] >= time() - $cutoff),
+            ));
+            usort($due, static fn (array $a, array $b): int => (int) $a['not_before_at'] <=> (int) $b['not_before_at']);
+            $limit = preg_match('/LIMIT (\d+)/', $sql, $m) === 1 ? max(1, (int) $m[1]) : 1;
+
+            return array_slice($due, 0, $limit);
+        }
+
+        return [];
+    }
+
+    /**
+     * The submit leg and the start leg. Both are upserts; only the claim
+     * table's carries the expired-row GUARD, and this is where law 4 lives:
+     * a live duplicate is a no-op (zero affected rows -> the vendor's null),
+     * an expired one is rewritten.
+     *
+     * @param list<mixed> $binds
+     */
+    private function answerInsert(string $sql, array $binds): ?int
+    {
+        if (str_contains($sql, 'INSERT INTO `' . CreateLastfmPlaybackStateTable::NAME_START . '`')) {
+            $pair = $binds[0] . '|' . $binds[1];
+            $wrote = !isset($this->starts[$pair]);
+            $this->starts[$pair] = [
+                'session_id'  => (string) $binds[0],
+                'media_item_id' => (string) $binds[1],
+                'user_id'     => (string) $binds[2],
+                'start_ticks' => (int) $binds[3],
+                'started_at'  => (int) $binds[4],
+                'updated_at'  => time(),
+            ];
+
+            return $wrote ? 1 : 2;
+        }
+
+        if (!str_contains($sql, 'INTO `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`')) {
+            return null;
+        }
+
+        // Column order of the shipped statement; the VALUES list mixes
+        // placeholders with literals, which is what the loop below walks.
+        // The `AS new` row-alias is OPTIONAL here on purpose: the pre-cure
+        // statement had none, and the venue must parse it too so the
+        // red-first run convicts the missing GUARD rather than a parse miss.
+        preg_match('/VALUES \((.*?)\)(?: AS new)?/s', $sql, $matches);
+        $values = array_map('trim', explode(',', $matches[1] ?? ''));
+        $tuple = [];
+        $bindIndex = 0;
+        foreach ($values as $value) {
+            $tuple[] = $value === '?' ? ($binds[$bindIndex++] ?? null) : trim($value, "'");
+        }
+
+        $pair = (string) ($tuple[0] ?? '') . '|' . (string) ($tuple[1] ?? '');
+        $standing = $this->claims[$pair] ?? null;
+        if ($standing === null) {
+            $this->claims[$pair] = $this->claimFromTuple($tuple);
+
+            return 0;
+        }
+
+        // The guard, read out of the statement the store composed: every
+        // assignment is conditioned on the standing row's age. A statement
+        // that carries no such condition (the pre-cure `INSERT IGNORE`) is
+        // the asymmetry law 4 convicts — the row was unreadable by every
+        // read yet still owned the key.
+        $guard = $this->cutoffSeconds($sql);
+        $expired = $guard !== null && (int) $standing['updated_at'] < time() - $guard;
+        if (!$expired) {
+            // A no-op ON DUPLICATE KEY UPDATE: zero affected rows, and the
+            // vendor answers an INSERT that wrote nothing with null.
+            return null;
+        }
+
+        $this->claims[$pair] = $this->claimFromTuple($tuple);
+
+        return 2;
+    }
+
+    /**
+     * @param list<mixed> $tuple
+     *
+     * @return array<string, mixed>
+     */
+    private function claimFromTuple(array $tuple): array
+    {
+        return [
+            'session_id'         => (string) ($tuple[0] ?? ''),
+            'media_item_id'      => (string) ($tuple[1] ?? ''),
+            'user_id'            => (string) ($tuple[2] ?? ''),
+            'state'              => (string) ($tuple[3] ?? 'submitting'),
+            'session_key'        => (string) ($tuple[4] ?? ''),
+            'track'              => (string) ($tuple[5] ?? ''),
+            'artist'             => (string) ($tuple[6] ?? ''),
+            'album'              => isset($tuple[7]) && is_string($tuple[7]) ? $tuple[7] : null,
+            'scrobble_timestamp' => (int) ($tuple[8] ?? 0),
+            'attempts'           => (int) ($tuple[9] ?? 0),
+            'not_before_at'      => (int) ($tuple[10] ?? 0),
+            'updated_at'         => time(),
+        ];
+    }
+
+    /**
+     * @param list<mixed> $binds
+     */
+    private function answerUpdate(string $sql, array $binds): int
+    {
+        $pair = $this->pairOf($sql, $binds);
+        if ($pair === null || !isset($this->claims[$pair])) {
+            return 0;
+        }
+
+        $required = null;
+        if (preg_match("/AND state = '([a-z]+)'/", $sql, $matches) === 1) {
+            $required = $matches[1];
+        }
+        if ($required !== null && $this->claims[$pair]['state'] !== $required) {
+            return 0;
+        }
+
+        if (str_contains($sql, "SET state = 'submitting'")) {
+            $this->claims[$pair]['state'] = 'submitting';
+            $this->claims[$pair]['updated_at'] = time();
+
+            return 1;
+        }
+        if (str_contains($sql, "SET state = 'queued'")) {
+            $this->claims[$pair]['state'] = 'queued';
+            $this->claims[$pair]['attempts'] = (int) ($binds[0] ?? 0);
+            $this->claims[$pair]['not_before_at'] = (int) ($binds[1] ?? 0);
+            $this->claims[$pair]['updated_at'] = time();
+
+            return 1;
+        }
+
+        $settled = $binds[0] ?? null;
+        if (!is_string($settled) || $settled === '') {
+            return 0;
+        }
+        $this->claims[$pair]['state'] = $settled;
+        $this->claims[$pair]['not_before_at'] = 0;
+        $this->claims[$pair]['updated_at'] = time();
+
+        return 1;
+    }
+
+    /**
+     * The three claim deletes, each with its own predicate: the pair-keyed
+     * one law 1 filters, the user-keyed one law 3 filters, and the sweep's
+     * pure range delete.
+     *
+     * @param list<mixed> $binds
+     */
+    private function answerDelete(string $sql, array $binds): int
+    {
+        if (!str_contains($sql, 'DELETE FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`')) {
+            return 0;
+        }
+
+        if ($this->failOnClaimDelete !== null && str_contains($sql, 'session_id = ?')) {
+            throw $this->failOnClaimDelete;
+        }
+
+        $cutoff = $this->cutoffSeconds($sql);
+        $states = $this->deletedStates($sql);
+        $pair = str_contains($sql, 'session_id = ?') ? $this->pairOf($sql, $binds) : null;
+        $user = str_contains($sql, 'user_id = ?') ? (string) ($binds[$this->bindOffset($sql, 'user_id = ?')] ?? '') : null;
+
+        // A delete naming NEITHER a state list NOR the cutoff is
+        // unfiltered: it removes every row in its scope, which is exactly
+        // the pre-cure shape. Modelling it as a no-op would let the venue
+        // spare the old code the very behavior the findings convict.
+        $unfiltered = $states === [] && $cutoff === null;
+
+        $removed = 0;
+        foreach ($this->claims as $key => $row) {
+            if ($pair !== null && $key !== $pair) {
+                continue;
+            }
+            if ($user !== null && $row['user_id'] !== $user) {
+                continue;
+            }
+            if ($pair === null && $user === null) {
+                // The sweep's pure range delete: scope is the cutoff alone.
+                $expired = $cutoff !== null && (int) $row['updated_at'] < time() - $cutoff;
+                if (!$expired) {
+                    continue;
+                }
+            } elseif (!$unfiltered) {
+                $expired = $cutoff !== null && (int) $row['updated_at'] < time() - $cutoff;
+                if (!in_array((string) $row['state'], $states, true) && !$expired) {
+                    continue;
+                }
+            }
+            unset($this->claims[$key]);
+            $removed++;
+        }
+
+        return $removed;
+    }
+
+    /** Every statement whose normalised text carries $needle. @return list<string> */
+    public function statementsMatching(string $needle): array
+    {
+        $out = [];
+        foreach ($this->statements as [$sql, $_]) {
+            if (str_contains($sql, $needle)) {
+                $out[] = $sql;
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * The states a filtered delete names — `state IN ('a', 'b')`. The sweep
+     * delete names none, and is the range-only leg.
+     *
+     * @return list<string>
+     */
+    private function deletedStates(string $sql): array
+    {
+        if (preg_match("/state IN \((.*?)\)/s", $sql, $matches) !== 1) {
+            return [];
+        }
+        $states = [];
+        foreach (explode(',', $matches[1]) as $literal) {
+            $states[] = trim($literal, " '");
+        }
+
+        return $states;
+    }
+
+    /**
+     * @param list<mixed> $binds
+     */
+    private function pairOf(string $sql, array $binds): ?string
+    {
+        $position = strpos($sql, 'session_id = ?');
+        if ($position === false) {
+            return null;
+        }
+        $offset = substr_count(substr($sql, 0, $position), '?');
+        $sessionId = $binds[$offset] ?? null;
+        $mediaItemId = $binds[$offset + 1] ?? null;
+        if (!is_string($sessionId) || !is_string($mediaItemId)) {
+            return null;
+        }
+
+        return $sessionId . '|' . $mediaItemId;
+    }
+
+    /** Which `?` slot the named predicate occupies. */
+    private function bindOffset(string $sql, string $predicate): int
+    {
+        $position = strpos($sql, $predicate);
+
+        return $position === false ? 0 : substr_count(substr($sql, 0, $position), '?');
+    }
+}

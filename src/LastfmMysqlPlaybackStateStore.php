@@ -21,10 +21,30 @@ use Workerman\MySQL\Connection;
  * MySQL-backed durable playback state (the plugin-owned tables created
  * by {@see CreateLastfmPlaybackStateTable}).
  *
- * Claim atomicity relies on the pair primary key on the submit leg:
- * `INSERT IGNORE` reports exactly one winner across every worker
- * (`query()` returns a non-null insert id only when a row was actually
- * written). The queue leg is atomic the same way but by PREDICATE
+ * Claim atomicity relies on the pair primary key on the submit leg: the
+ * write reports exactly one winner across every worker (`query()` returns
+ * a non-null insert id only when a row was actually written). What that
+ * winner wins AGAINST is the live row, though — `INSERT IGNORE` deferred
+ * to any row at all, including one the TTL had already made invisible, so
+ * a new identical listen was swallowed by a dead pair key until the sweep
+ * happened to run. The submit leg is now a guarded `ON DUPLICATE KEY
+ * UPDATE`: an expired standing row is rewritten with the new tuple, a live
+ * one has its own values written back, which MySQL counts as zero
+ * affected rows and the vendor reports as null. Same one-winner verdict,
+ * without the dead-row stranding (phlix-lastfm-034).
+ *
+ * The row DELETES are state-filtered for the mirror-image reason: a delete
+ * that named only the pair (or only the user) destroyed live retry state —
+ * a `queued` row on a live backoff, another worker's in-flight
+ * `submitting` — in the same breath as the settled verdicts, and a purge
+ * that removed a `done` row deleted the memory that a listen had already
+ * reached Last.fm, so the identical listen re-submitted after a reconnect
+ * with a fresh timestamp. Both legs now name the states they are allowed
+ * to remove and leave the rest to the TTL (phlix-lastfm-011,
+ * phlix-lastfm-015); recordStart's two writes also share one transaction,
+ * so no reader can ever meet half of a new start.
+ *
+ * The queue leg is atomic the same way but by PREDICATE
  * (phlix-lastfm-009): `dueClaims()` hands a row out only after its own
  * `UPDATE … SET state = 'submitting' … WHERE … AND state = 'queued'`
  * reported that row (the affected-rows select), and every verdict write
@@ -71,6 +91,21 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
      * ciphertext flow upstream as a permanently-failing scrobble.
      */
     private const ENVELOPE_PREFIX = 'v1:';
+
+    /**
+     * The ONE expiry instant every leg of this store speaks: a row whose
+     * `updated_at` is older than this is expired — invisible to every read
+     * here, and free to be removed or overwritten by every write here.
+     *
+     * It used to be spelled inline at each site, which is how
+     * phlix-lastfm-034 got in: the READ legs aged a claim out at the cutoff
+     * while the submit leg (`INSERT IGNORE`) still deferred to the dead row
+     * until the sweep happened to run, so a new identical listen was
+     * silently lost for the whole sweep window. One constant, one meaning:
+     * `expired` and `invisible` are now the same fact by construction, on
+     * both sides of every statement.
+     */
+    private const TTL_CUTOFF_SQL = 'DATE_SUB(NOW(), INTERVAL ' . self::CLAIM_TTL_SECONDS . ' SECOND)';
 
     /**
      * Minimum seconds between TTL sweeps in ONE worker (phlix-lastfm-010).
@@ -127,25 +162,63 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
         $this->logger = $logger ?? new NullLogger();
     }
 
+    /**
+     * Record the resume offset for a pair and settle the verdicts a new
+     * start supersedes — inside ONE transaction.
+     *
+     * A new start is authoritative for the offset, and it is the moment the
+     * pair's OLD settled verdict stops describing it. It is not the moment
+     * a LIVE claim stops describing it, and that distinction is the whole
+     * finding (phlix-lastfm-011): the delete used to name the pair alone,
+     * so it destroyed a `queued` retry sitting on a live backoff (that
+     * listen is never scrobbled again — a silent durability loss, the row
+     * was the only copy of the submit tuple) and another worker's
+     * in-flight `submitting` row (the pair becomes claimable a second time
+     * while a submission for it is on the wire). The delete now names the
+     * states a new start really does settle — `done` and `terminal` — plus
+     * anything the shared cutoff has already made invisible.
+     *
+     * The two writes are one transaction because half of them is not a
+     * state anyone should be left in: an offset written with the old
+     * verdict still standing is a pair whose new listen is suppressed by a
+     * stale `done`, and a verdict deleted with no offset written is a pair
+     * the stop leg refuses to credit. The transaction opens through the
+     * host's own verbs (`beginTrans()`, never a raw `START TRANSACTION`,
+     * which leaves the host connection's nesting flag at 0 and hides the
+     * window from its lock machinery — see `PhlixMySQLConnection::query()`).
+     * A throw between the two statements rolls the pair back and rides the
+     * caller's existing store-down containment, which degrades THIS event
+     * to in-process state rather than persisting half of it.
+     */
     public function recordStart(string $sessionId, string $mediaItemId, string $userId, int $startTicks, int $startedAt): void
     {
         $this->sweepExpired();
 
-        $this->db->query(
-            'INSERT INTO `' . CreateLastfmPlaybackStateTable::NAME_START . '`
-                (session_id, media_item_id, user_id, start_ticks, started_at)
-             VALUES (?, ?, ?, ?, ?) AS new
-             ON DUPLICATE KEY UPDATE user_id = new.user_id,
-                                     start_ticks = new.start_ticks,
-                                     started_at = new.started_at',
-            [$sessionId, $mediaItemId, $userId, max(0, $startTicks), $startedAt],
-        );
+        $this->db->beginTrans();
+        try {
+            $this->db->query(
+                'INSERT INTO `' . CreateLastfmPlaybackStateTable::NAME_START . '`
+                    (session_id, media_item_id, user_id, start_ticks, started_at)
+                 VALUES (?, ?, ?, ?, ?) AS new
+                 ON DUPLICATE KEY UPDATE user_id = new.user_id,
+                                         start_ticks = new.start_ticks,
+                                         started_at = new.started_at',
+                [$sessionId, $mediaItemId, $userId, max(0, $startTicks), $startedAt],
+            );
 
-        $this->db->query(
-            'DELETE FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`
-             WHERE session_id = ? AND media_item_id = ?',
-            [$sessionId, $mediaItemId],
-        );
+            $this->db->query(
+                'DELETE FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`
+                 WHERE session_id = ? AND media_item_id = ?
+                   AND (state IN (\'done\', \'terminal\') OR updated_at < ' . self::TTL_CUTOFF_SQL . ')',
+                [$sessionId, $mediaItemId],
+            );
+
+            $this->db->commitTrans();
+        } catch (\Throwable $t) {
+            $this->rollBackQuietly();
+
+            throw $t;
+        }
     }
 
     /**
@@ -156,7 +229,7 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
         $rows = $this->db->query(
             'SELECT start_ticks, started_at FROM `' . CreateLastfmPlaybackStateTable::NAME_START . '`
              WHERE session_id = ? AND media_item_id = ?
-               AND updated_at >= DATE_SUB(NOW(), INTERVAL ' . self::CLAIM_TTL_SECONDS . ' SECOND)',
+               AND updated_at >= ' . self::TTL_CUTOFF_SQL,
             [$sessionId, $mediaItemId],
         );
 
@@ -191,14 +264,57 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
         // a secret the sessions table already envelopes.
         $stored = $this->cipher !== null ? $this->cipher->encrypt($sessionKey) : $sessionKey;
 
-        // vendor workerman/mysql: an INSERT that writes a row returns
-        // the auto-increment id (never null — the tables have no AI
-        // column, so lastInsertId() is 0 which is still non-null); the
-        // IGNORE-dropped duplicate falls through to null.
+        // The pair key admits exactly one LIVE row, and `INSERT IGNORE`
+        // alone could only express half of that: it reports the one winner
+        // among live claims, but it also deferred to a row the TTL had
+        // already made invisible — never read, never drained, not yet
+        // swept — so a new identical listen was silently lost for the whole
+        // sweep window (phlix-lastfm-034). The fix is an upsert GUARDED BY
+        // THE SAME CUTOFF every read uses: an expired standing row is
+        // overwritten with the new tuple, a live one has every column
+        // written back as its own value.
+        //
+        // The guard is what preserves the one-winner verdict rather than
+        // replacing it: MySQL counts a no-op `ON DUPLICATE KEY UPDATE` as
+        // ZERO affected rows, so the vendor `query()` answers null for a
+        // live pair exactly as it answered null for the IGNORE-dropped
+        // duplicate, and `!== null` still means "this caller won". The row
+        // being overwritten reports 2 — and its `updated_at = NOW()` arm is
+        // what guarantees the rewrite is never a no-op, so a dead row can
+        // never strand a new listen. `updated_at` is assigned LAST: MySQL
+        // evaluates these assignments left to right and a column reference
+        // sees the value it holds at that point, so every guard above must
+        // read the standing row's age, not the fresh one.
+        //
+        // IGNORE is KEPT, deliberately: the SHAPE_LAG hazard the migration
+        // docblock documents rides it (a host whose column predates the
+        // widening must go on truncating an over-long envelope into a
+        // warning rather than start throwing 1406 out of a telemetry leg).
+        // Dropping it here would change that story as a side effect of a
+        // dedupe fix, which is not this write's business.
+        // The standing row must be named, not implied: a row alias puts TWO
+        // tables in the update clause's scope, so a bare `user_id` there is
+        // error 1052 (Column … is ambiguous) — measured on a live server.
+        // The repo's other row-alias upsert (LastfmSessionRepository::save)
+        // never met this only because its arms read `new.x` alone.
+        $claim = '`' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`.';
+        $expired = $claim . 'updated_at < ' . self::TTL_CUTOFF_SQL;
+
         return $this->db->query(
             'INSERT IGNORE INTO `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`
                 (session_id, media_item_id, user_id, state, session_key, track, artist, album, scrobble_timestamp, attempts, not_before_at)
-             VALUES (?, ?, ?, \'submitting\', ?, ?, ?, ?, ?, 0, 0)',
+             VALUES (?, ?, ?, \'submitting\', ?, ?, ?, ?, ?, 0, 0) AS new
+             ON DUPLICATE KEY UPDATE
+                 user_id            = IF(' . $expired . ', new.user_id, ' . $claim . 'user_id),
+                 state              = IF(' . $expired . ', new.state, ' . $claim . 'state),
+                 session_key        = IF(' . $expired . ', new.session_key, ' . $claim . 'session_key),
+                 track              = IF(' . $expired . ', new.track, ' . $claim . 'track),
+                 artist             = IF(' . $expired . ', new.artist, ' . $claim . 'artist),
+                 album              = IF(' . $expired . ', new.album, ' . $claim . 'album),
+                 scrobble_timestamp = IF(' . $expired . ', new.scrobble_timestamp, ' . $claim . 'scrobble_timestamp),
+                 attempts           = IF(' . $expired . ', new.attempts, ' . $claim . 'attempts),
+                 not_before_at      = IF(' . $expired . ', new.not_before_at, ' . $claim . 'not_before_at),
+                 updated_at         = IF(' . $expired . ', NOW(), ' . $claim . 'updated_at)',
             [$sessionId, $mediaItemId, $userId, $stored, $track, $artist, $album, $timestamp],
         ) !== null;
     }
@@ -208,7 +324,7 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
         $rows = $this->db->query(
             'SELECT state FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`
              WHERE session_id = ? AND media_item_id = ?
-               AND updated_at >= DATE_SUB(NOW(), INTERVAL ' . self::CLAIM_TTL_SECONDS . ' SECOND)',
+               AND updated_at >= ' . self::TTL_CUTOFF_SQL,
             [$sessionId, $mediaItemId],
         );
 
@@ -321,7 +437,7 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
              FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`
              WHERE state = \'queued\'
                AND not_before_at <= UNIX_TIMESTAMP()
-               AND updated_at >= DATE_SUB(NOW(), INTERVAL ' . self::CLAIM_TTL_SECONDS . ' SECOND)
+               AND updated_at >= ' . self::TTL_CUTOFF_SQL . '
              ORDER BY not_before_at ASC
              LIMIT ' . max(1, $limit),
         );
@@ -459,10 +575,27 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
         return $due;
     }
 
+    /**
+     * Drop a purged user's PENDING claims — and keep their verdicts.
+     *
+     * The leg used to name `user_id` alone, which threw out the dedupe
+     * memory with the doomed replays (phlix-lastfm-015). A `done` row is
+     * the record that this listen already reached Last.fm, and a session
+     * purge does not un-scrobble it: after a reconnect the identical
+     * listen re-submitted with a FRESH timestamp — the one shape of
+     * duplicate history Last.fm's own same-timestamp dedupe cannot catch.
+     * What a dead credential does lose is its pending work, so the delete
+     * names the states whose submit tuple carries the now-useless session
+     * key (`queued`, `submitting`) plus anything past the shared cutoff,
+     * which reads absent anyway. A kept verdict ages out on the TTL like
+     * every other one — the lifetime the -019 law gives it.
+     */
     public function deleteClaimsForUser(string $userId): void
     {
         $this->db->query(
-            'DELETE FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '` WHERE user_id = ?',
+            'DELETE FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`
+             WHERE user_id = ?
+               AND (state IN (\'queued\', \'submitting\') OR updated_at < ' . self::TTL_CUTOFF_SQL . ')',
             [$userId],
         );
     }
@@ -584,6 +717,22 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
     }
 
     /**
+     * Close an open transaction leg without letting the cleanup mask the
+     * failure that caused it. A ROLLBACK can itself throw (the connection
+     * is gone, and then there is nothing left to roll back); the caller's
+     * own containment is what degrades the event, and it must ride the
+     * ORIGINAL exception, not this one.
+     */
+    private function rollBackQuietly(): void
+    {
+        try {
+            $this->db->rollBackTrans();
+        } catch (\Throwable) {
+            // Deliberately silent: see the docblock.
+        }
+    }
+
+    /**
      * Opportunistic TTL sweep: discard verdicts and abandoned starts
      * older than the TTL. Runs on writes only, throttled per worker to
      * at most one issued sweep per {@see self::SWEEP_THROTTLE_SECONDS}
@@ -608,7 +757,7 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
         }
         self::$lastSweepAt = $now;
 
-        $cutoff = 'DATE_SUB(NOW(), INTERVAL ' . self::CLAIM_TTL_SECONDS . ' SECOND)';
+        $cutoff = self::TTL_CUTOFF_SQL;
 
         $this->db->query(
             'DELETE FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '` WHERE updated_at < ' . $cutoff,

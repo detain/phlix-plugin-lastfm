@@ -75,11 +75,18 @@ interface LastfmPlaybackStateStore
     public const REFUSAL_BACKOFF_SECONDS = 900;
 
     /**
-     * Upsert the durable resume offset for a pair and release any prior
-     * claim — a new start is authoritative (mirrors the in-process
-     * rule that {@see PlaybackStarted} clears the dedupe flag). Also
-     * attempts the opportunistic TTL sweep (the MySQL store issues it at
-     * most once per worker per throttle window, phlix-lastfm-010).
+     * Upsert the durable resume offset for a pair and settle the verdicts a
+     * new start supersedes — a new start is authoritative for the offset
+     * (mirrors the in-process rule that {@see PlaybackStarted} clears the
+     * dedupe flag), but the claims it supersedes are the SETTLED ones: an
+     * implementation must leave a live `queued` retry and another worker's
+     * in-flight `submitting` row standing, and may remove only `done` /
+     * `terminal` verdicts and rows the TTL has already aged out
+     * (phlix-lastfm-011). The MySQL store writes the offset and that
+     * filtered delete as ONE transaction, so no reader can meet half of a
+     * new start. Also attempts the opportunistic TTL sweep (the MySQL store
+     * issues it at most once per worker per throttle window,
+     * phlix-lastfm-010).
      */
     public function recordStart(string $sessionId, string $mediaItemId, string $userId, int $startTicks, int $startedAt): void;
 
@@ -93,16 +100,19 @@ interface LastfmPlaybackStateStore
     /**
      * Atomically take ownership of a pair's scrobble submission.
      *
-     * Backed by INSERT IGNORE on the pair primary key: exactly one
-     * caller among all concurrent workers observes `true`. The submit
-     * tuple is stored with the claim so a later crash cannot lose it
-     * and any worker's drain can replay the SAME timestamp (Last.fm's
-     * own dedupe makes replay idempotent).
+     * Backed by the pair primary key: exactly one caller among all
+     * concurrent LIVE claims observes `true`. A row the TTL has already
+     * aged out is not a live claim — it reads absent everywhere else in the
+     * store, so an implementation must let a new submission overwrite it
+     * rather than lose the listen to it until a sweep happens to run
+     * (phlix-lastfm-034). The submit tuple is stored with the claim so a
+     * later crash cannot lose it and any worker's drain can replay the SAME
+     * timestamp (Last.fm's own dedupe makes replay idempotent).
      *
      * @param string|null $album Album name, or null when the item has none.
      *
-     * @return bool True when this caller won the claim; false when a row
-     *               already exists (another worker owns the submission).
+     * @return bool True when this caller won the claim; false when a LIVE
+     *               row already exists (another worker owns the submission).
      */
     public function claimPair(string $sessionId, string $mediaItemId, string $userId, string $sessionKey, string $track, string $artist, ?string $album, int $timestamp): bool;
 
@@ -176,9 +186,18 @@ interface LastfmPlaybackStateStore
     public function dueClaims(int $limit): array;
 
     /**
-     * Drop ALL durable claims for a user — called when their session is
+     * Drop a user's PENDING durable claims — called when their session is
      * purged as invalid: a dead credential's pending replays are dead
      * too (symmetric with the in-process queue drop).
+     *
+     * The settled verdicts are NOT part of that drop (phlix-lastfm-015): a
+     * `done` row is the memory that a listen already reached Last.fm, and
+     * purging the credential does not un-scrobble it. Deleting it lets the
+     * identical listen re-submit after a reconnect with a fresh timestamp —
+     * the duplicate shape Last.fm's own same-timestamp dedupe cannot catch.
+     * An implementation keeps done/terminal rows to their TTL and removes
+     * only what carried the now-useless key (plus anything already aged
+     * out).
      */
     public function deleteClaimsForUser(string $userId): void;
 
