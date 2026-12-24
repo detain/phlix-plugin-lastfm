@@ -88,6 +88,7 @@ Configure these in the Phlix admin **Plugins → Configure** dialog.
 | `enabled` | boolean | no | `false` | Master on/off for Last.fm scrobbling. Parsing is strict. A real boolean, or a canonical true string (`'true'`, `'1'`, `'on'`, `'yes'` — case-insensitive), enables it. The canonical false strings (`'false'`, `'0'`, `'off'`, `'no'`, `''`) disable it. Anything else — junk strings such as `'banana'`, numbers other than `1`/`0`, `null`, arrays — stays disabled. |
 | `api_key` | string | **yes** | — | Your Last.fm API key. Create a free API account at [last.fm/api/account/create](https://www.last.fm/api/account/create). The scrobbler reads this key only from this dialog; until the legacy global lastfm.api_key host overlay is retired, both stores must hold the same value. |
 | `shared_secret` | string (secret) | **yes** | — | The "Shared secret" shown next to your API key on your [Last.fm API accounts](https://www.last.fm/api/accounts) page. Used to sign authenticated requests. The scrobbler signs with this secret only from this dialog; if it diverges from the legacy global lastfm.shared_secret host overlay, scrobbles fail with Last.fm error 13 (INVALID_SIGNATURE). |
+| `cleanup_orphan_state` | boolean | no | `false` | **Advanced.** Opt-in delete of durable playback-state rows a *previous install* left behind. Default off: the enable-time orphan leg keeps the rows and logs one warning naming the counts. Turn it on and the leg deletes them — scoped to rows this install provably cannot own (older than the host's `plugins.installed_at` for this plugin) that can still suppress a new listen; live `queued`/`submitting` retry rows and in-window resume offsets are never removed, and the host-owned `lastfm_sessions` table is never touched. See "Uninstall and orphaned durable state" below. |
 
 > **Interim credential contract — read before debugging a divergence.** The
 > dialog values above are the **only** source the scrobbler reads: the plugin
@@ -415,6 +416,21 @@ identical new listens until the 24 h TTL ages them out. The enable-time
 warning naming the counts; set the `cleanup_orphan_state` setting (off by
 default) to have the plugin delete its own durable rows when such orphans
 are found. It never touches `lastfm_sessions`.
+
+**What "orphan" means here, precisely (S-lastfm-004 r1).** The leg is a
+comparison, not a row count: it reads the host's `plugins.installed_at`
+for this plugin as an *install floor* and counts only rows stamped before
+that floor **and** still able to bite a new listen — a settled `done` or
+`terminal` verdict inside the 24 h window, plus start rows already aged out
+of the read window. A normal restart of an active box therefore counts zero
+orphans and logs nothing: your own live queue is never misdiagnosed as a
+previous install's. Turning the knob on cannot cost you the pending retry
+queue or a resume offset mid-play — `queued`/`submitting` rows and
+in-window start rows are out of scope by construction — and the two deletes
+run in one transaction, so the cleanup is all-or-nothing. If the host row
+carries no usable `installed_at` (a foreign schema, an unreadable answer, a
+floor the database cannot place in its own past), the leg stands down
+instead of guessing.
 
 ## License
 

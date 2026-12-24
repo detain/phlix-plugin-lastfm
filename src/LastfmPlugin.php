@@ -77,6 +77,15 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
     public const PLUGIN_NAME = 'lastfm';
 
     /**
+     * The manifest `name` this plugin is registered under in the host's
+     * `plugins` table — the key the enable-time orphan leg reads
+     * `installed_at` by (S-lastfm-004 r1). `PLUGIN_NAME` is the lifecycle
+     * name the host hands back and is NOT this key: the row is keyed by
+     * plugin.json's `name`, which is the package name.
+     */
+    public const HOST_ROW_NAME = 'phlix-plugin-lastfm';
+
+    /**
      * Env var carrying the token-encryption key material — the FALLBACK
      * tier of the resolution ladder. The primary tier is the host's file
      * config: {@see self::resolveTokenCipher()} now mirrors the server's
@@ -907,10 +916,29 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
      * what it deletes is the plugin's OWN two tables and nothing else —
      * never `lastfm_sessions`.
      *
+     * "From a previous install" is a COMPARISON, not a count (S-lastfm-004
+     * r1, critical 1 + major 1): the leg first reads the host's
+     * `plugins.installed_at` for this manifest as the install floor
+     * ({@see LastfmMysqlPlaybackStateStore::installFloorAt()}), and only
+     * rows provably stamped below that floor AND still able to bite a new
+     * listen are counted ({@see LastfmMysqlPlaybackStateStore::orphanDurableStateCounts()})
+     * and removed ({@see LastfmMysqlPlaybackStateStore::clearOrphanDurableState()}).
+     * A normal restart of an active box therefore counts 0 and stays
+     * silent instead of logging a false diagnosis, and the opt-in can no
+     * longer cost a live box its pending retry queue or its in-window
+     * resume offsets — the states the r1 verdict named as the damage. When
+     * no provable floor exists (no host `plugins` row, an unreadable
+     * answer, a floor the DB cannot place in its own past) the leg stands
+     * DOWN at debug level: an undiagnosable box is not an orphaned box, and
+     * guessing here is what deletes live rows.
+     *
      * Contained by design: this leg is housekeeping on top of a
      * succeeded schema ensure, so a throw here is logged and swallowed
      * rather than re-thrown — re-throwing would reset the scrobbler's
-     * one-shot guard and replay the DDL legs on the next event.
+     * one-shot guard and replay the DDL legs on the next event. The
+     * cleanup itself is transactional inside the store, so a throw from it
+     * means nothing was removed; the containment line says so instead of
+     * the pre-r1 wording that could be false on a half-applied delete.
      */
     private function handleOrphanDurableState(?LastfmPlaybackStateStore $store): void
     {
@@ -922,7 +950,16 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         try {
-            $counts = $store->durableStateRowCounts();
+            $installFloor = $store->installFloorAt(self::HOST_ROW_NAME);
+            if ($installFloor === null) {
+                $this->logger->debug('Last.fm orphan-state leg stood down — no host install marker to compare durable rows against', [
+                    'plugin_row' => self::HOST_ROW_NAME,
+                ]);
+
+                return;
+            }
+
+            $counts = $store->orphanDurableStateCounts($installFloor);
             $orphanRows = $counts['claim'] + $counts['start'];
             if ($orphanRows === 0) {
                 return;
@@ -930,21 +967,25 @@ final class LastfmPlugin implements LifecycleInterface, ConfigurableInterface
 
             if (!$this->config->cleanupOrphanState) {
                 $this->logger->warning('Last.fm durable playback state from a previous install detected — rows kept (set cleanup_orphan_state=true to delete them; stale verdicts suppress identical listens until the 24h TTL)', [
-                    'claim_rows'   => $counts['claim'],
-                    'start_rows'   => $counts['start'],
+                    'claim_rows'    => $counts['claim'],
+                    'start_rows'    => $counts['start'],
+                    'install_floor' => $installFloor,
                 ]);
 
                 return;
             }
 
-            $deleted = $store->clearAllDurableState();
+            $deleted = $store->clearOrphanDurableState($installFloor);
             $this->logger->warning('Last.fm cleared durable playback state left by a previous install (cleanup_orphan_state opt-in)', [
-                'rows_deleted' => $deleted,
-                'claim_rows'   => $counts['claim'],
-                'start_rows'   => $counts['start'],
+                'rows_deleted'   => $deleted['claim'] + $deleted['start'],
+                'claims_deleted' => $deleted['claim'],
+                'starts_deleted' => $deleted['start'],
+                'claim_rows'     => $counts['claim'],
+                'start_rows'     => $counts['start'],
+                'install_floor'  => $installFloor,
             ]);
         } catch (\Throwable $t) {
-            $this->logger->warning('Last.fm orphan-state leg failed — playback state left untouched', [
+            $this->logger->warning('Last.fm orphan-state leg failed — no orphan cleanup committed (the cleanup leg is transactional, so a throw rolls it back; verify the row counts if the error names a rollback failure)', [
                 'error' => LogSafety::boundedMessage($t),
             ]);
         }

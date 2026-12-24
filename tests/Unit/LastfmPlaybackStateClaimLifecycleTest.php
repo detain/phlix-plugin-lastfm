@@ -407,19 +407,31 @@ final class LastfmPlaybackStateClaimLifecycleTest extends TestCase
      * REINSTALL inherits really do suppress a new listen, and the opt-in
      * cleanup is what un-suppresses them.
      *
-     * The host's uninstall drops no plugin table and invokes no down(),
-     * so the previous install's verdict row is still standing when the
-     * plugin comes back. This scenario walks exactly that state: a `done`
-     * row for the pair, then a fresh identical listen. Before the cleanup
-     * the read reports the inherited verdict and the submit leg loses the
-     * pair — the silent suppression the finding names. After
-     * `clearAllDurableState()` the same listen wins its claim, which is
-     * the whole point of the opt-in arm.
+     * The host's uninstall drops no plugin table and invokes no down(), so
+     * the previous install's verdict row is still standing when the plugin
+     * comes back. This scenario walks exactly that state: a `done` row for
+     * the pair written BEFORE the current install's floor, then a fresh
+     * identical listen. Before the cleanup the read reports the inherited
+     * verdict and the submit leg loses the pair — the silent suppression the
+     * finding names. After `clearOrphanDurableState()` the same listen wins
+     * its claim, which is the whole point of the opt-in arm.
+     *
+     * The r1 cure added the two halves this scenario now pins: the cleanup
+     * is predicated on the install floor (so it can only reach rows this
+     * install provably cannot own) and it spares a live retry row even when
+     * that row sits below the floor (a `queued` row is undelivered work, not
+     * a verdict — destroying it is a lost listen with no re-admission path).
      */
-    public function testAnInheritedVerdictSuppressesANewListenUntilTheOptInCleanupRuns(): void
+    public function testAnInheritedVerdictSuppressesANewListenUntilTheScopedOptInCleanupRuns(): void
     {
         $db = new LifecycleConnection();
-        $db->seedClaim('s-reinstall', 'm-reinstall', 'u-1', 'done', 1, 0);
+        $stale = $db->seedClaim('s-reinstall', 'm-reinstall', 'u-1', 'done', 1, 0);
+        $db->ageClaim($stale, 7200);
+        // A previous install's retry queue: below the floor, but live work.
+        $queued = $db->seedClaim('s-queue', 'm-queue', 'u-1', 'queued', 1, 0);
+        $db->ageClaim($queued, 7200);
+        // The install standing now began a minute ago.
+        $floor = gmdate('Y-m-d H:i:s', time() - 60);
         $store = new LastfmMysqlPlaybackStateStore($db);
 
         $this->assertSame(
@@ -432,8 +444,21 @@ final class LastfmPlaybackStateClaimLifecycleTest extends TestCase
             'and the new identical listen is silently suppressed by it [lastfm-003]',
         );
 
-        $removed = $store->clearAllDurableState();
-        $this->assertSame(1, $removed, 'the opt-in cleanup reports the rows it removed');
+        $counts = $store->orphanDurableStateCounts($floor);
+        $this->assertSame(
+            1,
+            $counts['claim'],
+            'the census counts the inherited VERDICT only — a below-floor queued retry is not an orphan [r1 critical 1]',
+        );
+        $this->assertSame(0, $counts['start'], 'and a start row this install wrote is not one either');
+
+        $removed = $store->clearOrphanDurableState($floor);
+        $this->assertSame(1, $removed['claim'] + $removed['start'], 'the opt-in cleanup reports the rows it removed');
+        $this->assertSame(
+            ['s-queue|m-queue'],
+            array_keys($db->claims),
+            'the durable retry queue survives the cleanup — a deleted queued row is a lost listen [r1 critical 1]',
+        );
         $this->assertNull(
             $store->readClaimState('s-reinstall', 'm-reinstall'),
             'after the cleanup no inherited verdict stands',
@@ -452,12 +477,36 @@ final class LastfmPlaybackStateClaimLifecycleTest extends TestCase
         foreach ($db->statements as [$sql, $_]) {
             $this->assertStringNotContainsString('`lastfm_sessions`', $sql, 'the host-owned sessions table is never part of the plugin cleanup [lastfm-028]');
         }
+
+        // Scoping law: every delete the leg issued predicates on the floor.
+        $cleanupDeletes = array_values(array_filter(
+            $db->statementsMatching('DELETE FROM `'),
+            static fn (string $sql): bool => str_contains($sql, ':install_floor'),
+        ));
+        $this->assertNotSame([], $cleanupDeletes, 'the cleanup legs are visible in the statement log');
+        foreach ($cleanupDeletes as $sql) {
+            $this->assertStringContainsString('WHERE updated_at < :install_floor', $sql, 'no orphan cleanup statement is ever unscoped [r1 critical 1]');
+        }
+        $this->assertSame(
+            [],
+            array_values(array_filter(
+                $db->statementsMatching('DELETE FROM `'),
+                static fn (string $sql): bool => !str_contains($sql, 'WHERE'),
+            )),
+            'and nowhere on this path is a WHERE-less delete issued [r1 critical 1]',
+        );
+        $this->assertSame(
+            ['BEGIN', 'COMMIT'],
+            $db->transactionVerbs(),
+            'the two cleanup deletes are one transaction [r1 minor 3]',
+        );
     }
 
     /**
-     * Scope guard: the cleanup is unfiltered BY DESIGN (an operator
-     * commanded it), so it must never be reachable from a routine write.
-     * A plain recordStart leaves an unrelated pair's rows standing.
+     * Scope guard: the orphan cleanup is predicated BY CONSTRUCTION (an
+     * operator commanded it, and only against rows below the install floor),
+     * so it must never be reachable from a routine write. A plain
+     * recordStart leaves an unrelated pair's rows standing.
      */
     public function testTheCleanupIsNotReachableFromARoutineWrite(): void
     {
@@ -467,7 +516,7 @@ final class LastfmPlaybackStateClaimLifecycleTest extends TestCase
 
         $store->recordStart('s-mine', 'm-mine', 'u-1', 100, time());
 
-        $this->assertIsArray($db->claimRow('s-other', 'm-other'), 'a routine start never sweeps another pair away — only clearAllDurableState() does, and only on command');
+        $this->assertIsArray($db->claimRow('s-other', 'm-other'), 'a routine start never sweeps another pair away — only clearOrphanDurableState() does, and only on command');
         $this->assertSame(
             [],
             array_values(array_filter(
@@ -645,6 +694,78 @@ final class LifecycleConnection extends Connection
     }
 
     /**
+     * The transaction verbs in arrival order — the shape the orphan cleanup's
+     * all-or-nothing law pins.
+     *
+     * @return list<string>
+     */
+    public function transactionVerbs(): array
+    {
+        return array_values(array_filter(
+            $this->journal,
+            static fn (string $entry): bool => in_array($entry, ['BEGIN', 'COMMIT', 'ROLLBACK'], true),
+        ));
+    }
+
+    /**
+     * The rows the statement's own orphan predicate selects, computed from
+     * the row tables: below the install floor, and — for a claim — a state
+     * the statement names that is still inside the TTL window, or — for a
+     * start — already aged out of it. Reads the predicate out of the SQL
+     * exactly as the venue reads every other cutoff, so a store that drifted
+     * from the law is modelled as it actually behaves.
+     *
+     * @param array<string, mixed> $binds
+     *
+     * @return array<string, array<string, mixed>>
+     */
+    private function orphanVictims(string $table, string $sql, array $binds): array
+    {
+        $floor = $binds['install_floor'] ?? null;
+        if (!is_string($floor) || $floor === '') {
+            return [];
+        }
+        $floorEpoch = strtotime($floor . ' UTC');
+        if ($floorEpoch === false) {
+            return [];
+        }
+
+        $ttl = $this->cutoffSeconds($sql);
+        $states = $this->deletedStates($sql);
+        $rows = $table === CreateLastfmPlaybackStateTable::NAME_CLAIM
+            ? $this->claims
+            : ($table === CreateLastfmPlaybackStateTable::NAME_START ? $this->starts : []);
+
+        $victims = [];
+        foreach ($rows as $key => $row) {
+            $updatedAt = (int) ($row['updated_at'] ?? 0);
+
+            // Provably not this install's: stamped before the floor.
+            if ($updatedAt >= $floorEpoch) {
+                continue;
+            }
+
+            if ($table === CreateLastfmPlaybackStateTable::NAME_CLAIM) {
+                if ($states !== [] && !in_array((string) ($row['state'] ?? ''), $states, true)) {
+                    continue;
+                }
+                // Still biting: inside the window every read consults.
+                if ($ttl !== null && $updatedAt < time() - $ttl) {
+                    continue;
+                }
+            } elseif ($ttl !== null && $updatedAt >= time() - $ttl) {
+                // The start leg is the complement: an in-window offset may
+                // belong to a play that straddled the reinstall.
+                continue;
+            }
+
+            $victims[$key] = $row;
+        }
+
+        return $victims;
+    }
+
+    /**
      * The interval a statement ages `updated_at` at, read out of its own
      * text, or null when it carries no TTL comparison.
      */
@@ -760,18 +881,15 @@ final class LifecycleConnection extends Connection
             return array_slice($due, 0, $limit);
         }
 
-        // S-lastfm-004 orphan detection: a WHERE-less `SELECT COUNT(*) AS n
-        // FROM <table>` is the enable-time census over each plugin-owned
-        // table. It deliberately ignores the TTL — a row a read can no
-        // longer see still owns its pair key, so it is exactly the stale
-        // state a reinstall inherits and must be counted.
-        if (preg_match('/^SELECT COUNT\(\*\) AS n FROM `([^`]+)`$/', $sql, $m) === 1) {
-            $table = $m[1];
-            $rows = $table === CreateLastfmPlaybackStateTable::NAME_CLAIM
-                ? $this->claims
-                : ($table === CreateLastfmPlaybackStateTable::NAME_START ? $this->starts : []);
-
-            return [['n' => count($rows)]];
+        // S-lastfm-004 (r1-scoped) orphan detection: a `SELECT COUNT(*) AS n
+        // FROM <table> WHERE updated_at < :install_floor …` is the enable-time
+        // census over each plugin-owned table. It is computed from the ROWS,
+        // not canned: the whole point of the r1 cure is that a count of every
+        // row is not an orphan test, so the venue applies the statement's own
+        // predicate (floor, state list, TTL direction) to the row table and
+        // answers how many rows actually match it.
+        if (preg_match('/^SELECT COUNT\(\*\) AS n FROM `([^`]+)`/', $sql, $m) === 1) {
+            return [['n' => count($this->orphanVictims($m[1], $sql, $binds))]];
         }
 
         return [];
@@ -927,27 +1045,30 @@ final class LifecycleConnection extends Connection
      */
     private function answerDelete(string $sql, array $binds): int
     {
-        // S-lastfm-004 opt-in orphan cleanup: a WHERE-less
-        // `DELETE FROM <table>` empties one whole plugin-owned table.
-        // It is distinct from the sweep's housekeeping delete, which
-        // always names `WHERE updated_at < …`, and from the pair- and
-        // user-keyed deletes, which name their binds — so the anchor is
-        // the absence of a WHERE, never a guess about intent.
-        if (preg_match('/^DELETE FROM `([^`]+)`$/', $sql, $m) === 1) {
-            if ($m[1] === CreateLastfmPlaybackStateTable::NAME_CLAIM) {
-                $removed = count($this->claims);
-                $this->claims = [];
+        // S-lastfm-004 opt-in orphan cleanup (r1-scoped): a delete that names
+        // `:install_floor` removes exactly the rows its own predicate selects
+        // — never a whole table. The pre-r1 shape here was a WHERE-less
+        // `DELETE FROM <table>` that emptied both row maps, which is the
+        // statement the r1 critical convicted: on any box that had played
+        // anything in the last 24 h it destroyed the live retry queue and the
+        // in-window resume offsets. A WHERE-less delete is no longer modelled
+        // at all, so a store that regressed to it would find nothing removed
+        // and the law-5 scenario would fail loudly rather than pass quietly.
+        if (preg_match('/^DELETE FROM `([^`]+)`/', $sql, $m) === 1 && str_contains($sql, ':install_floor')) {
+            $table = $m[1];
+            $victims = $this->orphanVictims($table, $sql, $binds);
 
-                return $removed;
+            if ($table === CreateLastfmPlaybackStateTable::NAME_CLAIM) {
+                foreach (array_keys($victims) as $key) {
+                    unset($this->claims[$key]);
+                }
+            } elseif ($table === CreateLastfmPlaybackStateTable::NAME_START) {
+                foreach (array_keys($victims) as $key) {
+                    unset($this->starts[$key]);
+                }
             }
-            if ($m[1] === CreateLastfmPlaybackStateTable::NAME_START) {
-                $removed = count($this->starts);
-                $this->starts = [];
 
-                return $removed;
-            }
-
-            return 0;
+            return count($victims);
         }
 
         if (!str_contains($sql, 'DELETE FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`')) {

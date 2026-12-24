@@ -337,10 +337,23 @@ final class LastfmMigrationRunnerTest extends TestCase
         $this->recorder($conn, $queries);
 
         $migration = new \Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable();
+
+        // Record the CREATE leg FIRST so the DROP guard below has statements
+        // to walk. Asserting the guard over a set already proven empty makes
+        // it unable to fail — the r1 review convicted exactly that, and the
+        // shape is still worth pinning: a `DROP TABLE lastfm_sessions` may
+        // not appear anywhere in this migration's output, up or down.
+        $migration->up($conn);
+        $afterUp = $queries;
+        self::assertNotSame([], $afterUp, 'the venue recorded the up() leg, so the guard below is not walking an empty list');
+        foreach ($afterUp as $sql) {
+            self::assertStringNotContainsString('DROP TABLE', $sql, 'the create leg references no DROP either');
+        }
+
         $migration->down($conn);
         $migration->down($conn);
 
-        self::assertSame([], $queries, 'down() is a documented no-op on the host-owned table — it must issue zero queries');
+        self::assertSame($afterUp, $queries, 'down() is a documented no-op on the host-owned table — it must issue zero queries');
         foreach ($queries as $sql) {
             self::assertStringNotContainsString('DROP TABLE', $sql, 'the sessions uninstall leg must never reference a DROP');
         }

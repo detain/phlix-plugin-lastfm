@@ -260,6 +260,13 @@ from git tags; the `1.2.0` tag landed on 2026-11-02.
   `DROP TABLE IF EXISTS lastfm_sessions` — the uninstall leg. The plugin
   runtime never drops the table (`onDisable` only releases the in-memory
   scrobbler); whole-table removal is a host uninstall-rollback action.
+  [Corrected per S-lastfm-004 r1 review: BOTH halves of this entry are
+  superseded. `lastfm_sessions` is host-owned (server migration 089, host
+  writers), so the sessions `down()` is now a documented no-op that issues
+  zero queries — see the `S-lastfm-004` entry at the end of this section.
+  And the host's uninstall path performs zero table handling and invokes no
+  `down()` at all, so whole-table removal is NOT a live host rollback
+  action: today only tests reach these legs.]
 - `LastfmSessionRepository::save()` (reference-only, zero plugin-src callers)
   drops the dead `username` parameter; its INSERT/ODKU now mirrors the host's
   live write exactly (`user_id`, `session_key`, `connected_at`).
@@ -277,6 +284,32 @@ from git tags; the `1.2.0` tag landed on 2026-11-02.
   self-heal); host-side user deletion may leave an orphan, which is inert
   (no read consults the table without a live `user_id`) and whose cleanup is a
   host-side duty.
+- Migration lifecycle truth + opt-in orphan cleanup (`S-lastfm-004`,
+  findings phlix-lastfm-003 / phlix-lastfm-028): `CreateLastfmSessionsTable::down()`
+  no longer issues `DROP TABLE lastfm_sessions` — that table is host-owned
+  (server migration 089, host writers), so the leg is a documented no-op and
+  only `CreateLastfmPlaybackStateTable::down()` drops anything (its two
+  plugin-owned tables). The ownership rule is stated on BOTH `down()`
+  docblocks and on the `MigrationInterface` contract, and every docblock
+  that asserted the host invokes `down()` on uninstall now states the truth
+  (it does zero table handling; only tests reach these legs). Because
+  nothing drops the plugin's durable state, a reinstall inherits the
+  previous install's rows and their stale `done`/`terminal` verdicts
+  suppress identical new listens until the 24 h TTL: the deferred
+  schema-ensure gained an orphan leg that counts them, keeps + warns by
+  default, and removes them only behind the new advanced
+  `cleanup_orphan_state` opt-in (default off). [Scoped per S-lastfm-004 r1
+  review: the first cut counted EVERY row of both tables and deleted both
+  whole tables, so on any box that had played anything in the last 24 h it
+  misdiagnosed a normal restart as a reinstall and — behind the opt-in —
+  destroyed the live durable retry queue and the in-window resume offsets on
+  every restart. The leg now compares against the host's
+  `plugins.installed_at` install floor and counts/removes only rows this
+  install provably cannot own AND that can still bite: settled `done` or
+  `terminal` verdicts inside the TTL window, and start rows already aged out
+  of the read window. `queued`/`submitting` rows and live offsets are never
+  in scope, no provable floor means no action (fail-closed), and the two
+  deletes share one transaction so the leg is all-or-nothing.]
 - Docs: prose and style sweep (phlix-lastfm-042) — README web-auth naming unified (the host's routes keep their literal `oauth` paths), the run-on `enabled` settings cell split into short sentences, the circular step-4 wording fixed, the third Overview bullet given its missing bold lead, and `50 %` normalized to `50%` house-wide; `LogSafety`'s class docblock widened to cover all three guards and `scrubbed()` now fails fast with a response-string worded message (both guard messages pinned by tests); the sessions-table migration docblock gained its `@package` line; `LastfmApi` docblocks dropped the `{@see …()}'s` possessives. No behavior change.
 
 ### Fixed

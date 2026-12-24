@@ -679,18 +679,108 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
     }
 
     /**
-     * Row census of both plugin-owned durable tables (S-lastfm-004
-     * enable-time orphan detection). Two plain COUNTs — the detection
-     * leg is housekeeping, never a hot path, and it deliberately does
-     * NOT apply the TTL cutoff: a row a read can no longer see still
-     * occupies its pair key until swept, so it is exactly the stale
-     * state a reinstall inherits. The host-owned `lastfm_sessions`
-     * table is never counted here, mirroring the down() ownership rule.
+     * The install floor of the host install standing NOW — the instant
+     * before which this install cannot have written a durable row — or
+     * null when no provable floor exists.
+     *
+     * Why a floor is needed (S-lastfm-004 r1, criticals 1 + major 1): the
+     * acceptance rule asks for rows "from a previous install", and a row
+     * COUNT cannot answer that. The host's uninstall deletes its
+     * `plugins` row and a reinstall mints a new one with a fresh
+     * `installed_at` (phlix-server src/Plugins/PluginLoader.php::uninstall()
+     * + Repository/PluginRepository.php::upsert(), whose conflict arm keeps
+     * the ORIGINAL `installed_at` across an over-install — so the value
+     * moves exactly when an install generation is minted, not on every
+     * re-install of the files). That column is therefore the estate's
+     * install-generation marker: a durable row stamped before it was
+     * written by an install that no longer exists, and a row stamped after
+     * it belongs to the install standing now. Without the comparison,
+     * every restart of an active box misdiagnosed its own live queue as an
+     * orphan.
+     *
+     * Clock axis: `plugins.installed_at` is a php-minted, UTC-normalized
+     * DATETIME (phlix-server src/Common/Time/StampClock.php — "Stamps are
+     * UTC-normalized so the php-minted axis equals the DB-clock axis"),
+     * and these tables' `updated_at` is MySQL `CURRENT_TIMESTAMP` on that
+     * same DB-clock axis, so the two compare honestly. The comparison
+     * itself is done server-side in {@see self::orphanDurableStateCounts()}
+     * and {@see self::clearOrphanDurableState()} — this method only reads
+     * the marker and refuses an unusable one.
+     *
+     * Fail-closed by construction: no row, an unreadable shape, or a floor
+     * the database cannot place strictly in its own past all answer null,
+     * and the caller must then count nothing and delete nothing. A host
+     * that does not expose `plugins` (a foreign connection, a schema-less
+     * test venue) reads as "no floor", never as "no orphans".
+     *
+     * Read-only: this is the ONE statement here, it names no plugin table,
+     * and the row key is bound.
+     */
+    public function installFloorAt(string $pluginRowName): ?string
+    {
+        $rows = $this->db->query(
+            'SELECT installed_at AS install_floor, NOW() AS db_now FROM `plugins` WHERE name = :name LIMIT 1',
+            ['name' => $pluginRowName],
+        );
+
+        if (!is_array($rows) || $rows === [] || !is_array($rows[0])) {
+            return null;
+        }
+
+        /** @var mixed $floor */
+        $floor = $rows[0]['install_floor'] ?? null;
+        /** @var mixed $dbNow */
+        $dbNow = $rows[0]['db_now'] ?? null;
+        if (!is_string($floor) || $floor === '' || !is_string($dbNow) || $dbNow === '') {
+            return null;
+        }
+
+        // Belt, and the reason NOW() travels with the marker: a floor the
+        // database cannot place in its own past is not an install marker,
+        // it is a clock disagreement (a session time zone away from the
+        // UTC axis StampClock mints on, or a host row written by a
+        // different clock). Comparing against such a floor reads this
+        // install's LIVE rows as orphans and deletes them behind the
+        // opt-in — the exact damage this leg exists not to do — so an
+        // out-of-place floor stands the whole leg down instead. Both
+        // values are the same zero-padded `Y-m-d H:i:s` grammar, so the
+        // comparison is chronological, not merely lexical.
+        if ($floor >= $dbNow) {
+            return null;
+        }
+
+        return $floor;
+    }
+
+    /**
+     * Census of the durable rows this install provably cannot own AND that
+     * still bite — the two halves of that conjunction are the whole cure
+     * for the r1 finding that a plain COUNT is not an orphan test.
+     *
+     *  - *provably cannot own*: `updated_at` older than the install floor
+     *    from {@see self::installFloorAt()}. A row this install wrote can
+     *    never match, so a normal restart of an active box counts 0 and
+     *    the caller stays silent.
+     *  - *still bites*: for a claim, a SETTLED verdict (`done`/
+     *    `terminal`) that is inside the TTL window — the only state that
+     *    can suppress a new identical listen. A `queued`/`submitting` row
+     *    is undelivered work that survives restarts by contract (see the
+     *    class docblock and LastfmScrobbler), so it is never an orphan to
+     *    remove even below the floor; an already-expired verdict is
+     *    invisible to every read and belongs to the TTL sweep, not here.
+     *    For a start row, the complement: only one the read window has
+     *    ALREADY aged out is countable, because an in-window offset can
+     *    belong to a play that straddled the reinstall.
+     *
+     * The host-owned `lastfm_sessions` table is never counted here,
+     * mirroring the down() ownership rule.
+     *
+     * @param string $installFloorAt floor from {@see self::installFloorAt()}.
      *
      * @return array{claim: int, start: int} rows per plugin-owned table;
      *     an unreadable driver answer counts as 0.
      */
-    public function durableStateRowCounts(): array
+    public function orphanDurableStateCounts(string $installFloorAt): array
     {
         $count = static function (mixed $rows): int {
             if (!is_array($rows) || $rows === [] || !is_array($rows[0])) {
@@ -703,49 +793,117 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
         };
 
         return [
-            'claim' => $count($this->db->query('SELECT COUNT(*) AS n FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '`')),
-            'start' => $count($this->db->query('SELECT COUNT(*) AS n FROM `' . CreateLastfmPlaybackStateTable::NAME_START . '`')),
+            'claim' => $count($this->db->query(
+                'SELECT COUNT(*) AS n FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '` '
+                    . self::orphanClaimPredicateSql(),
+                ['install_floor' => $installFloorAt],
+            )),
+            'start' => $count($this->db->query(
+                'SELECT COUNT(*) AS n FROM `' . CreateLastfmPlaybackStateTable::NAME_START . '` '
+                    . self::orphanStartPredicateSql(),
+                ['install_floor' => $installFloorAt],
+            )),
         ];
     }
 
     /**
      * Opt-in orphan cleanup (S-lastfm-004, finding phlix-lastfm-003):
-     * remove EVERY row of both plugin-owned playback-state tables and
-     * report how many rows were deleted.
+     * remove the rows {@see self::orphanDurableStateCounts()} counted and
+     * NOTHING ELSE, reporting per-table how many rows were deleted.
      *
      * This is the plugin half of the reinstall hazard the finding names:
      * the host's uninstall path performs zero table handling (no down()
      * is ever invoked — see the migration docblocks), so a
      * uninstall→reinstall leaves the previous install's
-     * `lastfm_playback_start` / `lastfm_scrobble_claim` rows standing.
-     * A stale `done`/`terminal` verdict then suppresses a new identical
+     * `lastfm_playback_start` / `lastfm_scrobble_claim` rows standing, and
+     * a stale `done`/`terminal` verdict then suppresses a new identical
      * listen's claim for up to the 24 h TTL, silently. The enable-time
      * detector in {@see \Phlix\Plugins\Scrobbler\Lastfm\LastfmPlugin::handleOrphanDurableState()}
      * warns by default and calls THIS only behind the explicit
-     * `cleanup_orphan_state` opt-in; nothing else ever does. It is
-     * un-throttled (the sweep throttle bounds routine housekeeping, not
-     * an operator-commanded cleanup) and it touches ONLY the two
-     * plugin-owned tables — the host-owned `lastfm_sessions` table is
-     * never named by this statement pair, mirroring the down()
-     * ownership rule.
+     * `cleanup_orphan_state` opt-in; nothing else ever does.
      *
-     * @return int total rows deleted across both tables; an unreadable
-     *     driver answer counts as 0 deleted rows.
+     * The r1 verdict convicted the first cut of this method for deleting
+     * WHOLE tables: with `CLAIM_TTL_SECONDS = 86400` any box that played
+     * anything in the last day has rows, so a WHERE-less pair fired at
+     * every restart behind an opt-in the operator was told was safe —
+     * destroying the durable retry queue (a deleted `queued` row is a lost
+     * listen with no re-admission path) and the resume offsets mid-play.
+     * Both deletes now carry the census's own predicate, so what the
+     * warning counts is exactly what the cleanup removes, and neither can
+     * ever name a live row.
+     *
+     * The two statements share ONE transaction (the `recordStart()`
+     * idiom, through the host's own `beginTrans()` verbs): an operator
+     * commanding a cleanup is entitled to all of it or none of it, never
+     * half — a claim table cleared against a start table still standing
+     * would leave the offsets whose verdicts were removed. A throw between
+     * them rolls back and re-throws into the caller's containment.
+     *
+     * Un-throttled (the sweep throttle bounds routine housekeeping, not an
+     * operator-commanded cleanup) and scoped to the two plugin-owned
+     * tables — the host-owned `lastfm_sessions` table is never named by
+     * this statement pair, mirroring the down() ownership rule.
+     *
+     * @param string $installFloorAt floor from {@see self::installFloorAt()}.
+     *
+     * @return array{claim: int, start: int} rows deleted per table; an
+     *     unreadable driver answer counts as 0 deleted rows.
      */
-    public function clearAllDurableState(): int
+    public function clearOrphanDurableState(string $installFloorAt): array
     {
         // vendor workerman/mysql: a DELETE answers with rowCount() — the
         // affected-rows count — never with a row set (the same readback
         // shape claimDueRow() relies on).
-        $removed = 0;
-        foreach ([CreateLastfmPlaybackStateTable::NAME_CLAIM, CreateLastfmPlaybackStateTable::NAME_START] as $table) {
-            $affected = $this->db->query('DELETE FROM `' . $table . '`');
-            if (is_numeric($affected)) {
-                $removed += (int) $affected;
+        $removed = ['claim' => 0, 'start' => 0];
+
+        $this->db->beginTrans();
+        try {
+            $claims = $this->db->query(
+                'DELETE FROM `' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '` ' . self::orphanClaimPredicateSql(),
+                ['install_floor' => $installFloorAt],
+            );
+            if (is_numeric($claims)) {
+                $removed['claim'] = (int) $claims;
             }
+
+            $starts = $this->db->query(
+                'DELETE FROM `' . CreateLastfmPlaybackStateTable::NAME_START . '` ' . self::orphanStartPredicateSql(),
+                ['install_floor' => $installFloorAt],
+            );
+            if (is_numeric($starts)) {
+                $removed['start'] = (int) $starts;
+            }
+
+            $this->db->commitTrans();
+        } catch (\Throwable $t) {
+            $this->rollBackQuietly();
+
+            throw $t;
         }
 
         return $removed;
+    }
+
+    /**
+     * The ONE orphan predicate for the claim table, shared by the census
+     * and the cleanup so the two cannot drift: the warning an operator
+     * acts on must describe exactly what the opt-in removes.
+     */
+    private static function orphanClaimPredicateSql(): string
+    {
+        return "WHERE updated_at < :install_floor\n                  AND state IN ('done', 'terminal')\n                  AND updated_at >= " . self::TTL_CUTOFF_SQL;
+    }
+
+    /**
+     * The ONE orphan predicate for the start table, shared by the census
+     * and the cleanup. Deliberately the *aged-out* half of the window: a
+     * resume offset the reads can still see is left standing even below
+     * the install floor, because a play that straddled the reinstall is
+     * being measured by it right now.
+     */
+    private static function orphanStartPredicateSql(): string
+    {
+        return "WHERE updated_at < :install_floor\n                  AND updated_at < " . self::TTL_CUTOFF_SQL;
     }
 
     /**
