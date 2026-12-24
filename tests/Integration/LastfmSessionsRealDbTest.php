@@ -1284,6 +1284,184 @@ final class LastfmSessionsRealDbTest extends TestCase
     }
 
     /**
+     * S-lastfm-021 (finding phlix-lastfm-024): the drain's ORDER and the
+     * TTL's invisibility, executed on the live server. The unit fake
+     * mirrored neither (it sorted by attempt count and ignored the wall
+     * clock outright), so the queue order shipped pinned only by
+     * mock-text reads. Here the law is measured against MySQL itself:
+     *
+     *  - two matured queued rows with different maturities drain
+     *    `not_before_at ASC` — the row parked FURTHER BACK (matured
+     *    earlier) goes first;
+     *  - an immature backoff row is invisible to the drain (maturity leg);
+     *  - a row whose `updated_at` sits past the shared TTL cutoff is
+     *    invisible to the drain AND to the depth gauge, while still being
+     *    physically present — the drain's `updated_at >=` leg, not the
+     *    throttled sweep, is what hides it (the warm-up drain below
+     *    spends the per-worker sweep throttle first, so the sweep cannot
+     *    delete the aged row out from under the premise).
+     *
+     * The maturity values are backdated with the suite's OWN writes
+     * (named binds), the same observation leg the cl034 test uses for
+     * `updated_at`; the rows themselves were created by the shipped
+     * claimPair/markQueued statements.
+     */
+    public function test_the_live_drain_orders_by_maturity_and_hides_ttl_expired_rows(): void
+    {
+        $this->ensureSchema();
+
+        $store = new LastfmMysqlPlaybackStateStore($this->storeConnection());
+        $mid = 'drn021-m';
+        $user = $this->uid('drn021');
+
+        // Spend the per-worker sweep throttle BEFORE the expired row
+        // exists, so every drain below reads it as still-present-but-
+        // invisible rather than having deleted it.
+        $store->dueClaims(50);
+
+        try {
+            $baseline = $store->queuedClaimCount();
+
+            // Seed AND names are built so every no-ORDER-BY reading
+            // disagrees with the expected drain order: the row that
+            // matured LATER sorts FIRST by PK (session_id), so a bare
+            // index scan hands out 'a-late' ahead of 'b-early' and
+            // convicts this pin red. `not_before_at ASC` must win.
+            self::assertTrue($store->claimPair('drn021-a-late', $mid, $user, 'sk-late', 'Late Track', 'Artist', null, 1765000000));
+            $store->markQueued('drn021-a-late', $mid, 1, 0);
+            self::db()->query('UPDATE `lastfm_scrobble_claim` SET not_before_at = UNIX_TIMESTAMP() - 60 WHERE session_id = :s', ['s' => 'drn021-a-late']);
+
+            self::assertTrue($store->claimPair('drn021-b-early', $mid, $user, 'sk-early', 'Early Track', 'Artist', null, 1765000000));
+            $store->markQueued('drn021-b-early', $mid, 1, 0);
+            self::db()->query('UPDATE `lastfm_scrobble_claim` SET not_before_at = UNIX_TIMESTAMP() - 120 WHERE session_id = :s', ['s' => 'drn021-b-early']);
+
+            // Immature: a 10-minute backoff from the shipped statement —
+            // due to nobody until it matures.
+            self::assertTrue($store->claimPair('drn021-soon', $mid, $user, 'sk-soon', 'Soon Track', 'Artist', null, 1765000000));
+            $store->markQueued('drn021-soon', $mid, 1, 600);
+
+            // Aged out: matured (`not_before_at` 0) but past the shared
+            // cutoff — the ONLY leg that can hide it is `updated_at >=`.
+            self::assertTrue($store->claimPair('drn021-aged', $mid, $user, 'sk-aged', 'Aged Track', 'Artist', null, 1765000000));
+            $store->markQueued('drn021-aged', $mid, 1, 0);
+            self::db()->query(
+                'UPDATE `lastfm_scrobble_claim` SET updated_at = DATE_SUB(NOW(), INTERVAL ' . (LastfmPlaybackStateStore::CLAIM_TTL_SECONDS + 600) . ' SECOND) WHERE session_id = :s',
+                ['s' => 'drn021-aged'],
+            );
+
+            self::assertSame(
+                $baseline + 2,
+                $store->queuedClaimCount(),
+                'the gauge counts exactly the two matured live rows — neither the immature backoff nor the TTL-expired row is pending work [lastfm-024]',
+            );
+
+            $due = array_values(array_filter(
+                $store->dueClaims(50),
+                static fn (array $job): bool => str_starts_with($job['session_id'], 'drn021'),
+            ));
+
+            self::assertSame(
+                ['drn021-b-early', 'drn021-a-late'],
+                array_column($due, 'session_id'),
+                'ORDER BY not_before_at ASC on the live server: the row that matured first drains first — against the PK order, which would hand out a-late ahead [lastfm-024]',
+            );
+            self::assertArrayNotHasKey('not_before_at', $due[0], 'the maturity drives the ORDER BY but leaves the returned tuple (phlix-lastfm-014)');
+            self::assertSame('submitting', self::claimRowOf('drn021-b-early', $mid)['state'], 'what the drain handed out it owns — flip-and-fetch on the live column');
+
+            $stillThere = self::db()->query(
+                'SELECT COUNT(*) AS n FROM `lastfm_scrobble_claim` WHERE session_id = :s',
+                ['s' => 'drn021-aged'],
+            );
+            self::assertIsArray($stillThere);
+            self::assertSame(1, (int) $stillThere[0]['n'], 'premise: the drain hid the expired row without deleting it — that is the WHERE leg, not the sweep');
+
+            self::assertSame($baseline, $store->queuedClaimCount(), 'after the drain the gauge is back to baseline: the two winners are owned, the immature and expired rows were never counted');
+        } finally {
+            $this->dropLifecycleRows('drn021');
+        }
+    }
+
+    /**
+     * S-lastfm-021 (finding phlix-lastfm-025): the flip's one-winner law
+     * under REAL concurrency — a two-connection blocking probe, the
+     * atomicity shape no recording mock can ever carry.
+     *
+     * Worker A drains inside an open transaction: its shipped flip UPDATE
+     * takes the row's InnoDB exclusive lock and holds it uncommitted.
+     * Worker B — a second connection, its own snapshot — runs the SAME
+     * shipped drain: its candidate SELECT still reads `queued` (A has not
+     * committed), and its flip UPDATE must BLOCK behind A's lock. With a
+     * 2-second session lock-wait budget it errors 1205, which is the
+     * proof the storage layer serialises the two claims — B never gets a
+     * stale pre-image it could double-dispatch. After A commits, B's next
+     * drain finds the row `submitting` and fresh: zero jobs for the pair,
+     * exactly one owner on the table.
+     */
+    public function test_two_connections_cannot_both_win_one_due_claim(): void
+    {
+        $this->ensureSchema();
+
+        $connA = $this->storeConnection();
+        $connB = $this->storeConnection();
+        $storeA = new LastfmMysqlPlaybackStateStore($connA);
+        $storeB = new LastfmMysqlPlaybackStateStore($connB);
+        $mid = 'atom021-m';
+        $user = $this->uid('atom021');
+
+        try {
+            self::assertTrue($storeA->claimPair('atom021-pair', $mid, $user, 'sk-atom', 'Atom Track', 'Artist', null, 1765000000));
+            $storeA->markQueued('atom021-pair', $mid, 1, 0);
+
+            // A wins the row and holds the flip uncommitted.
+            $connA->beginTrans();
+            $won = array_values(array_filter(
+                $storeA->dueClaims(50),
+                static fn (array $job): bool => $job['session_id'] === 'atom021-pair',
+            ));
+            self::assertCount(1, $won, 'premise: worker A\'s drain found the matured row and flipped it (uncommitted)');
+
+            // B's competing flip must block — a short session budget
+            // turns the block into a fast, named verdict instead of a
+            // 50-second stall.
+            $connB->query('SET SESSION innodb_lock_wait_timeout = 2');
+            $blocked = null;
+            try {
+                $storeB->dueClaims(50);
+            } catch (PDOException $e) {
+                $blocked = $e->getMessage();
+            }
+            self::assertIsString($blocked, 'worker B\'s competing flip on the same row blocks and dies on the lock wait — it never silently reads through A\'s uncommitted claim [lastfm-025]');
+            self::assertStringContainsString('1205', $blocked, 'the block is the InnoDB lock-wait verdict (error 1205), the storage layer serialising the two claims');
+
+            // A commits; the row is B's to lose.
+            $connA->commitTrans();
+            $lost = array_values(array_filter(
+                $storeB->dueClaims(50),
+                static fn (array $job): bool => $job['session_id'] === 'atom021-pair',
+            ));
+            self::assertCount(0, $lost, 'after A\'s commit the row is a fresh `submitting` claim — B\'s drain cannot take what another worker owns [lastfm-009 law, live]');
+
+            $rows = self::db()->query(
+                'SELECT state FROM `lastfm_scrobble_claim` WHERE session_id = :s AND media_item_id = :m',
+                ['s' => 'atom021-pair', 'm' => $mid],
+            );
+            self::assertIsArray($rows);
+            self::assertCount(1, $rows, 'one row');
+            self::assertSame('submitting', $rows[0]['state'], 'and one owner: A\'s flip is the only verdict that landed');
+        } finally {
+            try {
+                // Unwinds a dangling A transaction on a failure path (the
+                // vendor method checks inTransaction() itself; the green
+                // path committed above and this is a no-op). Teardown must
+                // never mask the test result.
+                $connA->rollBackTrans();
+            } catch (Throwable) {
+            }
+            $this->dropLifecycleRows('atom021');
+        }
+    }
+
+    /**
      * Row cleanup for the lifecycle legs: both durable tables, scoped
      * to the caller's session-id prefix.
      */

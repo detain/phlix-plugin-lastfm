@@ -27,7 +27,8 @@
     "autoload-dev": {
         "psr-4": {
             "Phlix\\Tests\\CLI\\Plugins\\Scrobbler\\Lastfm\\": "tests/CLI/",
-            "Phlix\\Tests\\Unit\\Plugins\\Scrobbler\\Lastfm\\": "tests/Unit/"
+            "Phlix\\Tests\\Unit\\Plugins\\Scrobbler\\Lastfm\\": "tests/Unit/",
+            "Phlix\\Tests\\Integration\\Plugins\\Scrobbler\\Lastfm\\": "tests/Integration/"
         }
     },
     "config": {

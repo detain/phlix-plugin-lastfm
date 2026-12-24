@@ -3740,6 +3740,58 @@ final class LastfmScrobblerTest extends TestCase
         $this->assertSame(['s-corrupt', 'm-corrupt'], [$terminal[0][1]['session_id'] ?? null, $terminal[0][1]['media_item_id'] ?? null]);
     }
 
+    /**
+     * phlix-lastfm-024 pin 1: the fake drains in the PRODUCTION order.
+     * The MySQL candidate read is `ORDER BY not_before_at ASC` — the row
+     * whose backoff matured first goes first, whatever its attempt count
+     * says. The fake used to usort by `attempts`, which inverted that: a
+     * green unit run here pinned a queue order no shipped store has ever
+     * had. The seed is built so the two orders disagree — the row that
+     * matured first is the one with MORE attempts, so an attempts-sort
+     * would hand out 'late' ahead of 'early' and convict this pin red.
+     */
+    public function testFakeDrainsByMaturityNotAttemptCount(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $store->claims = [
+            's|late' => self::claimRow('queued', 'u1', 'SK', 'Late', 'Artist', 1, time() - 60),
+            's|early' => self::claimRow('queued', 'u1', 'SK', 'Early', 'Artist', 5, time() - 120),
+        ];
+
+        $due = $store->dueClaims(10);
+
+        $this->assertSame(
+            ['early', 'late'],
+            array_column($due, 'media_item_id'),
+            'the drain order is not_before_at ASC like the shipped store — attempt count is not an ORDER BY column',
+        );
+        $this->assertArrayNotHasKey('not_before_at', $due[0], 'the maturity rides the drain\'s ORDER BY, not the returned tuple (phlix-lastfm-014)');
+    }
+
+    /**
+     * phlix-lastfm-024 pin 2: the fake enforces the TTL. Every
+     * production read carries the shared cutoff
+     * (`updated_at >= DATE_SUB(NOW(), INTERVAL CLAIM_TTL_SECONDS SECOND)`),
+     * so a row the TTL aged out is invisible to the drain and to the
+     * depth gauge alike. The fake used to deny the wall clock any part in
+     * its reads and hand expired rows out as pending work — the
+     * inverse of the shipped contract. The row STAYS in the array:
+     * production TTL law is read-invisibility, and the bounding sweep is
+     * a separate throttled leg (phlix-lastfm-010), not the drain.
+     */
+    public function testFakeHidesClaimsTheTtlAgedOut(): void
+    {
+        $store = new InMemoryPlaybackStateStore();
+        $store->claims = [
+            's|aged' => self::claimRow('queued', 'u1', 'SK', 'Aged', 'Artist', 1, 0),
+        ];
+        $store->claims['s|aged']['updated_at'] = time() - LastfmPlaybackStateStore::CLAIM_TTL_SECONDS - 60;
+
+        $this->assertSame([], $store->dueClaims(10), 'a claim past the TTL is not due work — the drain must not hand it out');
+        $this->assertSame(0, $store->queuedClaimCount(), 'and the depth gauge must not count it either: one predicate, two readers (phlix-lastfm-033)');
+        $this->assertArrayHasKey('s|aged', $store->claims, 'premise: the row is still THERE — TTL law is read-invisibility, not the sweep\'s delete');
+    }
+
     /** @return callable(string): ?array<string, mixed> */
     private function track(int $duration): callable
     {
@@ -3786,8 +3838,14 @@ final class LastfmScrobblerTest extends TestCase
 
 /**
  * Array-backed {@see LastfmPlaybackStateStore} for unit venues: same
- * INSERT-IGNORE claim semantics as the MySQL store, zero wall-clock TTL
- * interference.
+ * INSERT-IGNORE claim semantics as the MySQL store AND the same due
+ * contract (phlix-lastfm-024): maturity (`not_before_at`), the shared
+ * TTL cutoff that ages a row out of every read, the `queued`-plus-
+ * stale-`submitting` due set, and the `not_before_at ASC` drain order.
+ * The fake used to sort by attempt count and to ignore the TTL outright,
+ * which pinned the inverse of the shipped durable contract in the venue
+ * CI actually runs; the wall clock is part of what it mirrors now, and
+ * the two pins at the end of the scrobbler class convict that mirror.
  */
 final class InMemoryPlaybackStateStore implements LastfmPlaybackStateStore
 {
@@ -3914,6 +3972,14 @@ final class InMemoryPlaybackStateStore implements LastfmPlaybackStateStore
             if ($claim['not_before_at'] > time()) {
                 continue;
             }
+            // The shared TTL cutoff, mirrored (phlix-lastfm-024): the
+            // MySQL drain carries `updated_at >= DATE_SUB(NOW(), INTERVAL
+            // CLAIM_TTL_SECONDS SECOND)`, so a row the TTL made stale is
+            // invisible to every read — this venue must not hand out work
+            // production would never dispatch.
+            if ((int) ($claim['updated_at'] ?? time()) < time() - LastfmPlaybackStateStore::CLAIM_TTL_SECONDS) {
+                continue;
+            }
             // Mirror of the production due set (phlix-lastfm-020): `queued`
             // PLUS a `submitting` row past the declared crash window — a
             // claim whose worker is gone. A fresh `submitting` row is a
@@ -3934,10 +4000,25 @@ final class InMemoryPlaybackStateStore implements LastfmPlaybackStateStore
                 'album' => $claim['album'],
                 'timestamp' => $claim['timestamp'],
                 'attempts' => $claim['attempts'],
+                // Carried for the ORDER BY below only; stripped before the
+                // rows leave, exactly like the MySQL drain keeps
+                // `not_before_at` out of the returned tuple.
+                'not_before_at' => (int) $claim['not_before_at'],
             ];
         }
-        usort($rows, static fn (array $a, array $b): int => $a['attempts'] <=> $b['attempts']);
+        // The production queue order (phlix-lastfm-024): the candidate read
+        // is `ORDER BY not_before_at ASC` — the row whose backoff matures
+        // FIRST drains first. The usort this replaces ordered by attempt
+        // count, which is not a column in any production ORDER BY: a
+        // green unit run here pinned the inverse of the shipped contract.
+        // `not_before_at` is the ONLY key, matching the shipped ORDER BY
+        // exactly; PHP 8's usort is stable, so rows that matured together
+        // keep insertion order rather than taking an invented tiebreak.
+        usort($rows, static fn (array $a, array $b): int => $a['not_before_at'] <=> $b['not_before_at']);
         $rows = array_slice($rows, 0, $limit);
+        foreach ($rows as $index => $job) {
+            unset($rows[$index]['not_before_at']);
+        }
         // Flip-and-fetch, exactly like the MySQL store (phlix-lastfm-009):
         // what this method returns it has taken ownership of, so a verdict
         // written after the flip lands on a claim nobody else can touch.
@@ -3969,10 +4050,16 @@ final class InMemoryPlaybackStateStore implements LastfmPlaybackStateStore
         // Mirrors the production due predicate (phlix-lastfm-033/-020):
         // the gauge counts what the drain could actually hand out —
         // matured `queued` rows plus stale-`submitting` reclaim rows,
-        // never an immature backoff or a live claim.
+        // never an immature backoff or a live claim. The TTL cutoff rides
+        // along too (phlix-lastfm-024): the MySQL COUNT carries the same
+        // `updated_at >=` shared-cutoff leg as the drain, so a row the
+        // TTL made invisible is not pending work here either.
         $n = 0;
         foreach ($this->claims as $claim) {
             if ($claim['not_before_at'] > time()) {
+                continue;
+            }
+            if ((int) ($claim['updated_at'] ?? time()) < time() - LastfmPlaybackStateStore::CLAIM_TTL_SECONDS) {
                 continue;
             }
             $stale = ($claim['state'] ?? '') === 'submitting'

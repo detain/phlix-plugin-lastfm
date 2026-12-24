@@ -8,6 +8,29 @@ on:
 jobs:
   phpunit:
     runs-on: ubuntu-26.04
+    # S-lastfm-021 (finding phlix-lastfm-025): the Integration suite existed
+    # with zero CI execution — no server was ever listening, so its estate-
+    # doctrine guard took the honest skip road in every shape and real SQL
+    # (claim lifecycle, drain order, TTL invisibility, named binds, the
+    # width ALTER, clock domain) was pinned only by mock-text reads. This
+    # service mirrors the phlix-server integration venue verbatim
+    # (mysql:8.0, root/root, 3306 mapped to the runner's 127.0.0.1 — the
+    # exact DB_* defaults committed in phpunit.xml), so the suite EXECUTES
+    # here: nothing listening is no longer a CI shape, and the suite's own
+    # loud-red law convicts a reachable-but-unusable server.
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: phlix_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
     strategy:
       matrix:
         # phlix-shared requires PHP ^8.3, so the matrix matches.
@@ -51,6 +74,13 @@ jobs:
       # FLOOR = MEASURED - 0.01 = 0.72 (rounded down) clears both. The
       # matrix runs this step on 8.3 and 8.4 alike; both legs share src/
       # and tests byte-for-byte, so one floor governs both.
+      #
+      # S-lastfm-021 premise note: the "no MySQL" line above described the
+      # shape at floor derivation. The phpunit job now carries a mysql:8.0
+      # service (finding phlix-lastfm-025), so the Integration suite
+      # EXECUTES in this leg — extra executed src lines can only RAISE the
+      # line-rate, never lower it, so the 0.72 floor stands unchanged and
+      # stays a floor, not a chase target.
       #
       # Sibling legs stay in their lanes: the phpunit-swoole job runs
       # different arms (phlix-lastfm-009) and must not alter what this
