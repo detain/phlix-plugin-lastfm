@@ -51,30 +51,39 @@ use Workerman\MySQL\Connection;
  * without a range-accessible index that delete is a full scan from every
  * worker. CREATE IF NOT EXISTS cannot revise a present table, so boxes
  * installed before this index ship through the guarded parity leg
- * {@see self::ensureClaimUpdatedAtParity()} — the one ALTER this
- * migration issues, latched once per process and serialized across
+ * {@see self::ensureClaimUpdatedAtParity()} — one of the two ALTER legs
+ * this migration ships, latched once per process and serialized across
  * racing first-ensures with a named GET_LOCK (the S-lastfm-012 idiom).
+ * The other is the column-shape batch {@see self::ensureColumnShapeParity()}.
  *
- * SHAPE_LAG (PLATE2-LASTFM-QUEUE, 2026-12-12): the claim table's
- * `session_key` widened 64 -> 255 to carry a cipher envelope, exactly as
- * the owner widened the live `lastfm_sessions` column (both ceiling:
- * worst-case envelope for a 64-byte-capped session key measures 143
- * bytes = 'v1:' + base64(24-byte nonce + 64 + 16-byte tag)). No plugin-
- * side ALTER repairs THAT widening (the only ALTER this class ships is
- * the index parity leg above, which adds a key and revises no column),
- * so hosts whose claim table was created by the RETIRED 64-char DDL
- * need the owner ALTER BEFORE keyed enqueues
- * go live — the paste-ready statement ships in the lane register.
- * HAZARD if keying reaches a lagged host: claimPair's INSERT IGNORE
- * silences the data-too-long into a warning and MySQL TRUNCATES the
- * envelope to 64 chars (measured live: no exception, a 64-byte chopped
- * ciphertext lands). The row never leaks plaintext — the truncation
- * destroys the ciphertext and the drain refuses the unopenable envelope
- * row-wise — but the queued scrobble is silently stranded: a durability
- * loss, not a security loss, and the reason the widening lands as one
- * coherent change with the cipher leg. Hosts where the table does not
- * exist yet (lazily created on first playback event) simply get the
- * widened shape.
+ * SHAPE PARITY CURED (S-lastfm-006, findings phlix-lastfm-005 / -031 /
+ * -032): the claim table's `session_key` carries VARCHAR(255) to fit a
+ * cipher envelope, exactly as the owner widened the live `lastfm_sessions`
+ * column (both ceiling: worst-case envelope for a 64-byte-capped session
+ * key measures 143 bytes = 'v1:' + base64(24-byte nonce + 64 + 16-byte
+ * tag)). The HAZARD this leg closes: a box whose claim table was created
+ * by the RETIRED 64-char DDL used to need an owner-side ALTER before
+ * keyed enqueues went live, and if keying reached a lagged host,
+ * claimPair's INSERT IGNORE silenced the data-too-long into a warning and
+ * MySQL TRUNCATED the envelope to 64 chars (measured live: no exception,
+ * a 64-byte chopped ciphertext lands). The row never leaked plaintext —
+ * the truncation destroys the ciphertext and the drain refuses the
+ * unopenable envelope row-wise — but the queued scrobble was silently
+ * stranded: a durability loss, not a security loss. That repair no longer
+ * waits on any owner ALTER: {@see self::ensureColumnShapeParity()} is a
+ * guarded, replay-safe MODIFY batch that widens the lagged key, moves the
+ * three epoch columns (`started_at`, `scrobble_timestamp`,
+ * `not_before_at`) from signed INT — which reaches 2038 — to BIGINT
+ * (lastfm-031), and revises the opaque PK-anchor and key columns to the
+ * binary-safe `utf8mb4_bin` collation (lastfm-032: under
+ * utf8mb4_unicode_ci two keys differing only by case or accent collapse
+ * into the same PK row). `utf8mb4_bin`, not `ascii_bin`: the keys are
+ * ASCII in practice, but narrowing a live legacy column's CHARSET
+ * converts data and can throw on any corrupt non-ASCII row, poisoning
+ * the whole schema-ensure forever; the same-charset binary collation
+ * gives byte-exact comparison with zero conversion risk. Fresh installs
+ * get the identical shape straight from the CREATE, so the probe settles
+ * the leg at zero DDL there.
  *
  * @since 1.3.0
  */
@@ -102,10 +111,41 @@ final class CreateLastfmPlaybackStateTable implements MigrationInterface
     private const PARITY_LOCK_NAME = 'phlix_lastfm_claim_updated_at_parity';
 
     /**
+     * @var string MySQL named-lock label for the S-lastfm-006 column-shape
+     *     parity batch; the lock SELECT scopes it per schema with DATABASE().
+     */
+    private const SHAPE_LOCK_NAME = 'phlix_lastfm_column_shape_parity';
+
+    /**
      * @var int Seconds the parity leg waits for the named lock before
      *     standing down to the next ensure.
      */
     private const PARITY_LOCK_TIMEOUT = 10;
+
+    /**
+     * Canonical column shapes the S-lastfm-006 parity batch repairs to
+     * (findings phlix-lastfm-005 / -031 / -032). Key: `table.column`;
+     * value: [regex a live COLUMN_TYPE must satisfy, the COLLATION_NAME
+     * the column must carry (null = none, a numeric column), the exact
+     * `MODIFY` clause issued when either deviates or the probe does not
+     * positively observe the column].
+     *
+     * The set is deliberately narrow: the two PK-anchor `session_id`
+     * columns and the `session_key` envelope carrier (binary collation +
+     * the 255 width), and the three epoch columns off signed INT, which
+     * reaches its ceiling in 2038. `media_item_id`/`user_id` are host
+     * UUIDs, not opaque keys, and stay on the table default.
+     *
+     * @var array<string, array{0: string, 1: ?string, 2: string}>
+     */
+    private const COLUMN_SHAPES = [
+        self::NAME_START . '.session_id' => ['/^varchar\(64\)$/i', 'utf8mb4_bin', 'MODIFY `session_id` VARCHAR(64) COLLATE utf8mb4_bin NOT NULL'],
+        self::NAME_START . '.started_at' => ['/^bigint(\(\d+\))?$/i', null, 'MODIFY `started_at` BIGINT NOT NULL DEFAULT 0'],
+        self::NAME_CLAIM . '.session_id' => ['/^varchar\(64\)$/i', 'utf8mb4_bin', 'MODIFY `session_id` VARCHAR(64) COLLATE utf8mb4_bin NOT NULL'],
+        self::NAME_CLAIM . '.session_key' => ['/^varchar\(255\)$/i', 'utf8mb4_bin', 'MODIFY `session_key` VARCHAR(255) COLLATE utf8mb4_bin NOT NULL DEFAULT \'\''],
+        self::NAME_CLAIM . '.scrobble_timestamp' => ['/^bigint(\(\d+\))?$/i', null, 'MODIFY `scrobble_timestamp` BIGINT NOT NULL DEFAULT 0'],
+        self::NAME_CLAIM . '.not_before_at' => ['/^bigint(\(\d+\))?$/i', null, 'MODIFY `not_before_at` BIGINT NOT NULL DEFAULT 0'],
+    ];
 
     /**
      * Once-per-process latch for the claim-index parity leg (the
@@ -117,6 +157,12 @@ final class CreateLastfmPlaybackStateTable implements MigrationInterface
     private static bool $claimUpdatedAtParityDone = false;
 
     /**
+     * Once-per-process latch for the column-shape parity batch, riding
+     * the same S-lastfm-012 doctrine as {@see self::$claimUpdatedAtParityDone}.
+     */
+    private static bool $columnShapeParityDone = false;
+
+    /**
      * Create both durable-state tables.
      *
      * No foreign keys and no CHECK constraints: pair lifetime is managed
@@ -124,19 +170,20 @@ final class CreateLastfmPlaybackStateTable implements MigrationInterface
      * and the estate's MySQL versions vary on constraint enforcement —
      * a plain relational shape is what the runner doctrine expects.
      *
-     * A present table is NOT revised here — the claim table's
-     * {@see self::CLAIM_UPDATED_AT_INDEX} on a legacy install is the
-     * separate, replay-safe {@see self::ensureClaimUpdatedAtParity()} leg.
+     * A present table is NOT revised here — a legacy install's claim
+     * index and column shapes are the separate, replay-safe
+     * {@see self::ensureClaimUpdatedAtParity()} and
+     * {@see self::ensureColumnShapeParity()} legs.
      */
     public function up(Connection $db): void
     {
         $db->query(
             'CREATE TABLE IF NOT EXISTS `' . self::NAME_START . '` (
-                `session_id` VARCHAR(64) NOT NULL,
+                `session_id` VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
                 `media_item_id` VARCHAR(36) NOT NULL,
                 `user_id` VARCHAR(36) NOT NULL,
                 `start_ticks` BIGINT NOT NULL DEFAULT 0,
-                `started_at` INT NOT NULL DEFAULT 0,
+                `started_at` BIGINT NOT NULL DEFAULT 0,
                 `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
                 PRIMARY KEY (`session_id`, `media_item_id`),
                 KEY `idx_lastfm_playback_start_user` (`user_id`),
@@ -146,17 +193,17 @@ final class CreateLastfmPlaybackStateTable implements MigrationInterface
 
         $db->query(
             'CREATE TABLE IF NOT EXISTS `' . self::NAME_CLAIM . '` (
-                `session_id` VARCHAR(64) NOT NULL,
+                `session_id` VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
                 `media_item_id` VARCHAR(36) NOT NULL,
                 `user_id` VARCHAR(36) NOT NULL,
                 `state` VARCHAR(16) NOT NULL,
-                `session_key` VARCHAR(255) NOT NULL DEFAULT \'\',
+                `session_key` VARCHAR(255) COLLATE utf8mb4_bin NOT NULL DEFAULT \'\',
                 `track` VARCHAR(255) DEFAULT NULL,
                 `artist` VARCHAR(255) DEFAULT NULL,
                 `album` VARCHAR(255) DEFAULT NULL,
-                `scrobble_timestamp` INT NOT NULL DEFAULT 0,
+                `scrobble_timestamp` BIGINT NOT NULL DEFAULT 0,
                 `attempts` TINYINT UNSIGNED NOT NULL DEFAULT 0,
-                `not_before_at` INT NOT NULL DEFAULT 0,
+                `not_before_at` BIGINT NOT NULL DEFAULT 0,
                 `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
                 PRIMARY KEY (`session_id`, `media_item_id`),
                 KEY `idx_lastfm_scrobble_claim_user` (`user_id`),
@@ -237,6 +284,122 @@ final class CreateLastfmPlaybackStateTable implements MigrationInterface
         } finally {
             $db->query('SELECT RELEASE_LOCK(CONCAT(DATABASE(), \'.' . self::PARITY_LOCK_NAME . '\'))');
         }
+    }
+
+    /**
+     * Revise a legacy install's plugin-owned columns to the canonical
+     * shape (S-lastfm-006; findings phlix-lastfm-005, -031, -032).
+     *
+     * `CREATE TABLE IF NOT EXISTS` is inert against a present table, so a
+     * box created by the retired DDL keeps three defects the fresh shape
+     * has already cured: a `session_key` still at the pre-cipher 64-char
+     * width (where claimPair's INSERT IGNORE silently truncates a cipher
+     * envelope and strands the queued scrobble — a durability loss the
+     * owner ALTER used to be the only remedy for), epoch columns on signed
+     * INT (2038 ceiling, load-bearing since the -014 cure made maturity
+     * DB-clock-expressed), and the opaque PK-anchor/key columns on the
+     * case- and accent-insensitive table default, where two distinct keys
+     * can collapse into one PK row. This leg closes all three from the
+     * plugin side, so keying never needs an owner ALTER first.
+     *
+     * One guarded batch: a single `information_schema.COLUMNS` probe
+     * answers every canonical column of both playback tables, and only
+     * the columns it positively reports as deviating (or fails to observe
+     * at all) ride the repair. Deviations are grouped per table into ONE
+     * `ALTER TABLE ... MODIFY a, MODIFY b, ...` statement each, so a
+     * legacy box is revised under one metadata lock per table, not one
+     * per column.
+     *
+     * Replay-safe by the sessions `user_id` (S-lastfm-012) doctrine, not
+     * the claim-index one: a redundant `MODIFY` to the identical
+     * definition is a no-op DDL — unlike a redundant `ADD KEY`, which is
+     * MySQL error 1061 — so an unreadable probe shape (empty list,
+     * non-array return, missing key) falls THROUGH to the repair instead
+     * of settling at zero DDL. A box whose tables are genuinely absent
+     * then draws the loud ALTER failure the seat demands over any silent
+     * path: the throw rides the scrobbler's schema-ensure backoff
+     * (lastfm-026) and the next ensure retries, while durable claims
+     * never reach the truncating INSERT IGNORE on a short column.
+     *
+     * Once-per-process and cross-process exactly like the index leg: the
+     * whole batch rides {@see self::$columnShapeParityDone}, the
+     * probe/ALTER window is serialized by its own named `GET_LOCK`
+     * scoped to the current schema, a worker that cannot take the lock
+     * stands down un-latched, and the release rides a `finally`.
+     */
+    public function ensureColumnShapeParity(Connection $db): void
+    {
+        if (self::$columnShapeParityDone) {
+            return;
+        }
+
+        if (self::lockValue($db->query('SELECT GET_LOCK(CONCAT(DATABASE(), \'.' . self::SHAPE_LOCK_NAME . '\'), ' . self::PARITY_LOCK_TIMEOUT . ')')) !== 1) {
+            // Another worker holds the repair right now. Stand down
+            // un-latched: the next ensure takes the leg again, and by
+            // then the holder's ALTER has landed or the lock is free.
+            return;
+        }
+
+        try {
+            $rows = $db->query('
+                SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, COLLATION_NAME FROM information_schema.COLUMNS
+                 WHERE TABLE_SCHEMA = DATABASE()
+                   AND TABLE_NAME IN (\'' . self::NAME_START . '\', \'' . self::NAME_CLAIM . '\')
+                   AND COLUMN_NAME IN (\'session_id\', \'session_key\', \'started_at\', \'scrobble_timestamp\', \'not_before_at\')
+            ');
+
+            $observed = [];
+            if (is_array($rows)) {
+                foreach ($rows as $row) {
+                    if (is_array($row)) {
+                        $observed[(string) ($row['TABLE_NAME'] ?? '') . '.' . (string) ($row['COLUMN_NAME'] ?? '')] = $row;
+                    }
+                }
+            }
+
+            $legs = [];
+            foreach (self::COLUMN_SHAPES as $key => [$typePattern, $collation, $modify]) {
+                $row = $observed[$key] ?? null;
+                if (is_array($row) && self::shapeMatches($row, $typePattern, $collation)) {
+                    continue;
+                }
+
+                $legs[substr($key, 0, (int) strpos($key, '.'))][] = $modify;
+            }
+
+            foreach ($legs as $table => $mods) {
+                $db->query('ALTER TABLE `' . $table . '` ' . implode(', ', $mods));
+            }
+
+            self::$columnShapeParityDone = true;
+        } finally {
+            $db->query('SELECT RELEASE_LOCK(CONCAT(DATABASE(), \'.' . self::SHAPE_LOCK_NAME . '\'))');
+        }
+    }
+
+    /**
+     * Whether one live `information_schema.COLUMNS` row already carries
+     * the canonical shape for a rostered column: the COLUMN_TYPE against
+     * the declared pattern (MySQL 8 reports a bare `bigint`, older
+     * spellings `bigint(20)` — both are the widened shape), and the
+     * COLLATION_NAME byte-exact against the declared collation (null
+     * collation = the column must be one the server reports none for).
+     *
+     * @param array<string, mixed> $row        the probe row.
+     * @param string               $typePattern regex the lowercased COLUMN_TYPE must match.
+     * @param ?string              $collation   required COLLATION_NAME, or null for a column that has none.
+     */
+    private static function shapeMatches(array $row, string $typePattern, ?string $collation): bool
+    {
+        $columnType = $row['COLUMN_TYPE'] ?? null;
+        if (!is_string($columnType) || preg_match($typePattern, strtolower(trim($columnType))) !== 1) {
+            return false;
+        }
+
+        $actual = $row['COLLATION_NAME'] ?? null;
+        $actual = is_string($actual) ? strtolower($actual) : null;
+
+        return $actual === $collation;
     }
 
     /**

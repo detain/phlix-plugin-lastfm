@@ -18,14 +18,17 @@ use Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmPlaybackState
  *
  * Issues DDL only when a `SHOW TABLES` pre-check proves the table absent,
  * and the migration itself uses `CREATE TABLE IF NOT EXISTS` as the
- * idempotence backstop, so calling {@see run()} repeatedly is safe. Two
- * second, always-on legs — {@see \Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable::ensureUserIdParity()}
- * and {@see \Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmPlaybackStateTable::ensureClaimUpdatedAtParity()}
+ * idempotence backstop, so calling {@see run()} repeatedly is safe. Three
+ * second, always-on legs — {@see \Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmSessionsTable::ensureUserIdParity()},
+ * {@see \Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmPlaybackStateTable::ensureClaimUpdatedAtParity()}
+ * and {@see \Phlix\Plugins\Scrobbler\Lastfm\Database\Migrations\CreateLastfmPlaybackStateTable::ensureColumnShapeParity()}
  * — reconcile present tables to the canonical shape (a 023-era `CHAR(36)`
  * `user_id` column to `VARCHAR(36)`; a claim table predating the TTL-sweep
- * index to the indexed one); each is replay-safe by its own probe, so the
- * ALTER fires at most once per table. Both ride once-per-process latches
- * and named GET_LOCKs (S-lastfm-012). The
+ * index to the indexed one; legacy plugin-column shapes — the pre-cipher
+ * 64-char `session_key`, the signed-INT epoch columns, the case-insensitive
+ * key collation — to the S-lastfm-006 batch); each is replay-safe by its
+ * own probe, so the ALTER fires at most once per table. All three ride
+ * once-per-process latches and named GET_LOCKs (S-lastfm-012). The
  * runner is invoked LAZILY — never at boot:
  * {@see \Phlix\Plugins\Scrobbler\Lastfm\LastfmPlugin::onEnable()} does zero
  * I/O, and the migration fires on the FIRST playback event this worker
@@ -137,6 +140,15 @@ final class LastfmMigrationRunner
         // DDL; legacy boxes get the one-shot ADD KEY. Latched once per
         // process, serialized across workers by its named GET_LOCK.
         (new CreateLastfmPlaybackStateTable())->ensureClaimUpdatedAtParity($this->db);
+        // The S-lastfm-006 column-shape batch (findings phlix-lastfm-005 /
+        // -031 / -032) rides the same doctrine: one COLUMNS probe over both
+        // plugin tables, one grouped MODIFY ALTER per deviating table,
+        // latched once per process behind its own named GET_LOCK. Fresh
+        // installs are settled by the probe at zero DDL; a legacy box is
+        // widened (64-char claim key -> 255), moved off signed-INT 2038
+        // epochs and onto the binary-safe key collation without any
+        // owner-side ALTER.
+        (new CreateLastfmPlaybackStateTable())->ensureColumnShapeParity($this->db);
     }
 
     /**

@@ -228,6 +228,52 @@ final class LastfmSessionsRealDbTest extends TestCase
             ['TABLE_NAME' => CreateLastfmPlaybackStateTable::NAME_CLAIM, 'ENGINE' => 'InnoDB', 'TABLE_COLLATION' => 'utf8mb4_unicode_ci'],
             ['TABLE_NAME' => 'lastfm_sessions', 'ENGINE' => 'InnoDB', 'TABLE_COLLATION' => 'utf8mb4_unicode_ci'],
         ], $engines, 'ENGINE=InnoDB + utf8mb4_unicode_ci must land as written on the real server (host 089 mirror pins)');
+
+        // S-lastfm-006 (findings phlix-lastfm-005 / -031 / -032), fresh
+        // half: the shape the CREATE declares must be the shape the ENGINE
+        // holds — the BIGINT epochs, the 255-char envelope carrier, and
+        // the binary collation on the opaque key columns. The table-level
+        // collation above stays utf8mb4_unicode_ci BY DESIGN (it is the
+        // host 089 mirror pin); only the rostered key columns override it.
+        $shape = self::db()->query(
+            'SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, COLLATION_NAME FROM information_schema.COLUMNS
+              WHERE TABLE_SCHEMA = DATABASE()
+                AND ((TABLE_NAME = \'' . CreateLastfmPlaybackStateTable::NAME_START . '\' AND COLUMN_NAME IN (\'session_id\', \'started_at\'))
+                  OR (TABLE_NAME = \'' . CreateLastfmPlaybackStateTable::NAME_CLAIM . '\' AND COLUMN_NAME IN (\'session_id\', \'session_key\', \'scrobble_timestamp\', \'not_before_at\')))
+              ORDER BY TABLE_NAME, COLUMN_NAME'
+        );
+        self::assertIsArray($shape);
+        $shapeRows = [];
+        foreach ($shape as $row) {
+            $shapeRows[$row['TABLE_NAME'] . '.' . $row['COLUMN_NAME']] = [
+                'type' => (string) $row['COLUMN_TYPE'],
+                'collation' => $row['COLLATION_NAME'] === null ? null : (string) $row['COLLATION_NAME'],
+            ];
+        }
+        self::assertSame([
+            'type' => 'varchar(64)',
+            'collation' => 'utf8mb4_bin',
+        ], $shapeRows[CreateLastfmPlaybackStateTable::NAME_START . '.session_id'], 'the start pair anchor lands binary-collated [lastfm-032]');
+        self::assertSame([
+            'type' => 'bigint',
+            'collation' => null,
+        ], $shapeRows[CreateLastfmPlaybackStateTable::NAME_START . '.started_at'], 'started_at lands BIGINT — the signed-INT 2038 ceiling is gone [lastfm-031]');
+        self::assertSame([
+            'type' => 'varchar(64)',
+            'collation' => 'utf8mb4_bin',
+        ], $shapeRows[CreateLastfmPlaybackStateTable::NAME_CLAIM . '.session_id'], 'the claim pair anchor lands binary-collated [lastfm-032]');
+        self::assertSame([
+            'type' => 'varchar(255)',
+            'collation' => 'utf8mb4_bin',
+        ], $shapeRows[CreateLastfmPlaybackStateTable::NAME_CLAIM . '.session_key'], 'the envelope carrier lands at the 255 width, binary-collated [lastfm-005, -032]');
+        self::assertSame([
+            'type' => 'bigint',
+            'collation' => null,
+        ], $shapeRows[CreateLastfmPlaybackStateTable::NAME_CLAIM . '.scrobble_timestamp'], 'scrobble_timestamp lands BIGINT [lastfm-031]');
+        self::assertSame([
+            'type' => 'bigint',
+            'collation' => null,
+        ], $shapeRows[CreateLastfmPlaybackStateTable::NAME_CLAIM . '.not_before_at'], 'not_before_at lands BIGINT — the -014 DB-clock maturity stamp needs the headroom [lastfm-031]');
     }
 
     /**
@@ -300,6 +346,130 @@ final class LastfmSessionsRealDbTest extends TestCase
             // Restore the fresh-install shape for whatever runs next in
             // the scratch DB (order-independence law).
             (new \ReflectionProperty(CreateLastfmPlaybackStateTable::class, 'claimUpdatedAtParityDone'))->setValue(null, false);
+        }
+    }
+
+    /**
+     * S-lastfm-006 (findings phlix-lastfm-005 / -031 / -032), the aged-box
+     * replay: a fresh-install schema is LOWERED to the retired shape —
+     * the 64-char claim key, the signed-INT epochs, the case-insensitive
+     * PK anchors — and one ensure of the shipped runner must bring every
+     * rostered column back to the canonical shape on the live server,
+     * with the queued row's data intact. Then the two functional
+     * convictions the mocks can never carry:
+     *
+     *  - the -005 truncation hazard is CLOSED from the plugin side: after
+     *    the repair a keyed enqueue round-trips the full `v1:` envelope
+     *    byte-exact (the same write on the lagged column is what the
+     *    sibling test measures chopping at 64);
+     *  - the -032 collapse is CLOSED: two session_ids differing only by
+     *    case are ONE PK row on the lowered unicode_ci shape (the second
+     *    INSERT IGNORE is silently swallowed — the latent collision the
+     *    finding names) and TWO rows after the batch converges the
+     *    collation to utf8mb4_bin.
+     *
+     * The latched re-ensure afterwards is a proven no-op (SHOW CREATE
+     * TABLE byte-identical), the same zero-DDL law the index leg pins.
+     */
+    public function test_shape_parity_batch_repairs_an_aged_box_on_the_live_server(): void
+    {
+        $this->ensureSchema();
+        $start = CreateLastfmPlaybackStateTable::NAME_START;
+        $claim = CreateLastfmPlaybackStateTable::NAME_CLAIM;
+
+        self::db()->query("DELETE FROM `$claim`");
+        self::db()->query("DELETE FROM `$start`");
+
+        // Age the box: the retired pre-S-lastfm-006 spelling, live.
+        self::db()->query("ALTER TABLE `$start` MODIFY `session_id` VARCHAR(64) NOT NULL, MODIFY `started_at` INT NOT NULL DEFAULT 0");
+        self::db()->query("ALTER TABLE `$claim` MODIFY `session_id` VARCHAR(64) NOT NULL, MODIFY `session_key` VARCHAR(64) NOT NULL DEFAULT '', MODIFY `scrobble_timestamp` INT NOT NULL DEFAULT 0, MODIFY `not_before_at` INT NOT NULL DEFAULT 0");
+
+        $lowered = self::db()->query(
+            'SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, COLLATION_NAME FROM information_schema.COLUMNS
+              WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN (\'' . $start . '\', \'' . $claim . '\')
+                AND COLUMN_NAME IN (\'session_id\', \'session_key\', \'started_at\', \'scrobble_timestamp\', \'not_before_at\')'
+        );
+        self::assertIsArray($lowered);
+        foreach ($lowered as $row) {
+            self::assertNotSame(
+                'utf8mb4_bin',
+                (string) ($row['COLLATION_NAME'] ?? ''),
+                'premise: the aged box has no binary-collated key column left'
+            );
+        }
+
+        // The -032 collapse, measured on the aged shape: case-distinct
+        // session ids are ONE PK row under the case-insensitive collation.
+        self::db()->query("INSERT IGNORE INTO `$claim` (session_id, media_item_id, user_id, state, session_key) VALUES ('shp006', 'm', 'u', 'queued', 'k1')");
+        self::db()->query("INSERT IGNORE INTO `$claim` (session_id, media_item_id, user_id, state, session_key) VALUES ('SHP006', 'm', 'u', 'queued', 'k2')");
+        $collapsed = self::db()->query("SELECT COUNT(*) AS n FROM `$claim` WHERE media_item_id = 'm'");
+        self::assertIsArray($collapsed);
+        self::assertSame(1, (int) $collapsed[0]['n'], 'premise: on the aged collation the case-distinct pair COLLAPSES into one PK row [lastfm-032]');
+        self::db()->query("DELETE FROM `$claim`");
+
+        try {
+            // Fresh worker: every parity latch unset.
+            (new \ReflectionProperty(CreateLastfmPlaybackStateTable::class, 'claimUpdatedAtParityDone'))->setValue(null, false);
+            (new \ReflectionProperty(CreateLastfmPlaybackStateTable::class, 'columnShapeParityDone'))->setValue(null, false);
+            (new \ReflectionProperty(CreateLastfmSessionsTable::class, 'userIdParityDone'))->setValue(null, false);
+
+            $this->ensureSchema();
+
+            $repaired = self::db()->query(
+                'SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, COLLATION_NAME FROM information_schema.COLUMNS
+                  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN (\'' . $start . '\', \'' . $claim . '\')
+                    AND COLUMN_NAME IN (\'session_id\', \'session_key\', \'started_at\', \'scrobble_timestamp\', \'not_before_at\')
+                  ORDER BY TABLE_NAME, COLUMN_NAME'
+            );
+            self::assertIsArray($repaired);
+            $byKey = [];
+            foreach ($repaired as $row) {
+                $byKey[$row['TABLE_NAME'] . '.' . $row['COLUMN_NAME']] = strtolower((string) $row['COLUMN_TYPE']) . '|' . strtolower((string) ($row['COLLATION_NAME'] ?? ''));
+            }
+            self::assertSame([
+                $start . '.session_id' => 'varchar(64)|utf8mb4_bin',
+                $start . '.started_at' => 'bigint|',
+                $claim . '.not_before_at' => 'bigint|',
+                $claim . '.scrobble_timestamp' => 'bigint|',
+                $claim . '.session_id' => 'varchar(64)|utf8mb4_bin',
+                $claim . '.session_key' => 'varchar(255)|utf8mb4_bin',
+            ], $byKey, 'the batch must converge every rostered column of the aged box to the fresh shape on the live server [lastfm-005, -031, -032]');
+
+            // The -032 collapse is gone: the same case-distinct pair is
+            // now TWO rows.
+            self::db()->query("INSERT IGNORE INTO `$claim` (session_id, media_item_id, user_id, state, session_key) VALUES ('shp006', 'm', 'u', 'queued', 'k1')");
+            self::db()->query("INSERT IGNORE INTO `$claim` (session_id, media_item_id, user_id, state, session_key) VALUES ('SHP006', 'm', 'u', 'queued', 'k2')");
+            $distinct = self::db()->query("SELECT COUNT(*) AS n FROM `$claim` WHERE media_item_id = 'm'");
+            self::assertIsArray($distinct);
+            self::assertSame(2, (int) $distinct[0]['n'], 'post-repair, byte-distinct keys hold distinct PK rows — the collapse window is closed [lastfm-032]');
+            self::db()->query("DELETE FROM `$claim`");
+
+            // The -005 hazard is closed from the plugin side: a keyed
+            // enqueue on the REPAIRED column carries the full envelope.
+            $cipher = SodiumTokenCipher::fromConfig(str_repeat('3', 64), null, new NullLogger());
+            self::assertInstanceOf(SodiumTokenCipher::class, $cipher);
+            $store = new LastfmMysqlPlaybackStateStore($this->storeConnection(), $cipher);
+            $sid = 'shp006-' . bin2hex(random_bytes(4));
+            $plain = str_repeat('k', 64);
+            self::assertTrue($store->claimPair($sid, 'shp006-m', 'shp006-user', $plain, 'Track', 'Artist', null, 1765000000));
+            $store->markQueued($sid, 'shp006-m', 1, 0);
+            $stored = self::db()->query('SELECT session_key FROM `' . $claim . '` WHERE session_id = :s', ['s' => $sid]);
+            self::assertIsArray($stored);
+            $envelope = (string) $stored[0]['session_key'];
+            self::assertGreaterThan(64, strlen($envelope), 'the envelope landed WHOLE on a box the batch repaired — no owner ALTER needed [lastfm-005]');
+            self::assertSame($plain, $cipher->decrypt($envelope), 'byte-exact round trip through the repaired column');
+            self::db()->query('DELETE FROM `' . $claim . '`');
+
+            // Latched re-ensure: the repair is once-per-table, the next
+            // ensure must leave the schema byte-identical.
+            $before = $this->createTableSnapshots();
+            $this->ensureSchema();
+            self::assertSame($before, $this->createTableSnapshots(), 'the latched re-ensure issues no further DDL against the repaired shapes');
+        } finally {
+            (new \ReflectionProperty(CreateLastfmPlaybackStateTable::class, 'columnShapeParityDone'))->setValue(null, false);
+            (new \ReflectionProperty(CreateLastfmPlaybackStateTable::class, 'claimUpdatedAtParityDone'))->setValue(null, false);
+            self::db()->query("DELETE FROM `$claim`");
+            self::db()->query("DELETE FROM `$start`");
         }
     }
 

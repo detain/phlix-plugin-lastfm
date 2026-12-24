@@ -63,16 +63,18 @@ use PHPUnit\Framework\TestCase;
 final class LastfmMigrationsParityTest extends TestCase
 {
     /**
-     * S-lastfm-012 / S-lastfm-010: both parity legs carry once-per-process
-     * static latches, and this guard exercises them through the real
-     * runner — each test must start as a fresh worker does, with the legs
-     * unlatched.
+     * S-lastfm-012 / S-lastfm-010 / S-lastfm-006: every parity leg carries
+     * a once-per-process static latch, and this guard exercises them
+     * through the real runner — each test must start as a fresh worker
+     * does, with the legs unlatched.
      */
     protected function setUp(): void
     {
         (new \ReflectionProperty(CreateLastfmSessionsTable::class, 'userIdParityDone'))
             ->setValue(null, false);
         (new \ReflectionProperty(CreateLastfmPlaybackStateTable::class, 'claimUpdatedAtParityDone'))
+            ->setValue(null, false);
+        (new \ReflectionProperty(CreateLastfmPlaybackStateTable::class, 'columnShapeParityDone'))
             ->setValue(null, false);
     }
 
@@ -154,7 +156,7 @@ final class LastfmMigrationsParityTest extends TestCase
      * refuses leftovers) the moment the files agree — that conviction IS
      * the retirement ritual.
      *
-     * The roster is EMPTY. The single pair it ever held — `session_key`
+     * The roster holds ONE pair. The single pair it ever held — `session_key`
      * [plugin 'varchar(255) not null', host 'varchar(64) not null'],
      * declared at PLATE2-LASTFM-CIPHER (968242e3) when the plugin DDL
      * followed the owner's live widening ahead of the server repo — retired
@@ -162,9 +164,28 @@ final class LastfmMigrationsParityTest extends TestCase
      * landed the mirror, the equality arm convicted the leftover entry
      * exactly as designed, and the post-ALTER shape now rides HOST_LATE_ALTERS.
      *
+     * S-lastfm-006 (finding phlix-lastfm-032) declares the NEW pair: the
+     * plugin leads the host on the `session_key` COLLATION. The claim table
+     * is plugin-owned, so the shape batch converges a legacy box from the
+     * plugin side; `lastfm_sessions` is HOST-owned (089 create, 145 widen)
+     * and a plugin-side MODIFY of its key collation would be exactly the
+     * over-reach S-lastfm-012's ownership rule refuses — the host mirror
+     * (a forward migration restating `COLLATE utf8mb4_bin` on the 145
+     * shape) is the route, and it is a report for the owner, not this
+     * plugin's to land. The lag entry is what keeps that intentional
+     * divergence visible: the moment the host restates the collation the
+     * equality arm convicts this entry and it retires per its ritual.
+     *
      * @var array<string, array<string, array{plugin: string, host: string}>>
      */
-    private const SHAPE_LAG = [];
+    private const SHAPE_LAG = [
+        'lastfm_sessions' => [
+            'session_key' => [
+                'plugin' => 'varchar(255) collate utf8mb4_bin not null',
+                'host' => 'varchar(255) not null',
+            ],
+        ],
+    ];
 
     private function serverMigrationsDir(): string
     {
@@ -386,6 +407,12 @@ final class LastfmMigrationsParityTest extends TestCase
             if (preg_match('/information_schema\.STATISTICS/i', $sql)) {
                 return [['n' => 1]]; // claim index present: this leg pins the user_id ALTER only.
             }
+            if (preg_match('/COLLATION_NAME/i', $sql)) {
+                // S-lastfm-006: the plugin tables are canonical, so the
+                // shape batch adds no ALTER — this pin sees the user_id
+                // MODIFY alone.
+                return $this->canonicalShapeRows();
+            }
             if (preg_match('/information_schema/i', $sql)) {
                 return [['COLUMN_TYPE' => 'char(36)']];
             }
@@ -419,7 +446,7 @@ final class LastfmMigrationsParityTest extends TestCase
     public function testEveryPluginTableHasAHostMirrorOrIsRegisteredUnmirrored(): void
     {
         // mirroredPairs() enforces the roster: an unregistered plugin table
-        // without a host CREATE fails there with the S-03 routing note.
+        // without a host CREATE fails here with the S-03 routing note.
         $pairs = $this->mirroredPairs();
 
         self::assertArrayHasKey(
@@ -427,6 +454,100 @@ final class LastfmMigrationsParityTest extends TestCase
             $pairs,
             'the compared set must contain lastfm_sessions for as long as this plugin mirrors it',
         );
+    }
+
+    /**
+     * S-lastfm-006, the fork-proof pin: the two plugin-owned tables are
+     * not host-compared (NON_MIRRORED_TABLES), so nothing above would
+     * notice if the fresh CREATE and the legacy repair drifted apart.
+     * This does: every column the shape batch revises must rebuild to
+     * EXACTLY the definition the shipped CREATE declares for it, clause
+     * by clause. A widening, collation or epoch edit that lands in one
+     * leg and not the other reddens here by name.
+     */
+    public function testShapeParityAlterRebuildsExactlyTheFreshCreateDefinitions(): void
+    {
+        $creates = $this->pluginCreates();
+
+        $queries = [];
+        $conn = $this->createMock(\Workerman\MySQL\Connection::class);
+        $conn->method('query')->willReturnCallback(function (string $sql) use (&$queries): array {
+            $queries[] = $sql;
+            if (preg_match('/SHOW\s+TABLES/i', $sql)) {
+                return [['Tables_in_phlix' => 'present']];
+            }
+            if (preg_match('/GET_LOCK/i', $sql)) {
+                return [['GET_LOCK' => 1]];
+            }
+            if (preg_match('/information_schema\.STATISTICS/i', $sql)) {
+                return [['n' => 1]]; // the index leg stays dark; this pin is the shape batch's.
+            }
+            if (preg_match('/COLLATION_NAME/i', $sql)) {
+                return []; // unreadable: the batch falls through to its FULL clause set.
+            }
+            if (preg_match('/information_schema/i', $sql)) {
+                return [['COLUMN_TYPE' => 'varchar(36)']]; // sessions leg canonical: no host ALTER.
+            }
+
+            return [];
+        });
+
+        // The unreadable shape probe falls through to the full repair, so
+        // every rostered clause is issued and every one is pinned below.
+        (new LastfmMigrationRunner($conn))->run();
+
+        $repaired = [];
+        foreach ($queries as $sql) {
+            if (!preg_match('/ALTER\s+TABLE/i', $sql) || str_contains($sql, 'ADD KEY') || str_contains($sql, 'lastfm_sessions')) {
+                continue;
+            }
+            $flat = (string) preg_replace('/\s+/', ' ', $sql);
+            self::assertSame(1, preg_match('/^ALTER TABLE `([a-z_]+)` (.+)$/', $flat, $m), 'unexpected shape ALTER shape: ' . $flat);
+            foreach ($this->splitTopLevel($m[2]) as $clause) {
+                self::assertSame(1, preg_match('/^MODIFY `([a-z_]+)` (.+)$/i', trim($clause), $c), 'unexpected MODIFY clause: ' . $clause);
+                $repaired[$m[1] . '.' . $c[1]] = $this->normalize($c[2]);
+            }
+        }
+
+        self::assertNotEmpty($repaired, 'the shape batch issued no ALTER — the premise of this pin is dead');
+
+        foreach ($repaired as $key => $definition) {
+            [$table, $column] = explode('.', $key);
+            self::assertArrayHasKey($table, $creates, "the batch revises an unknown table $table");
+            self::assertArrayHasKey(
+                $column,
+                $creates[$table]['columns'],
+                "the batch revises $key, which the shipped CREATE does not declare — the roster and the DDL forked",
+            );
+            self::assertSame(
+                $creates[$table]['columns'][$column],
+                $definition,
+                "the repair clause for $key is not the definition the fresh CREATE ships — legacy and fresh boxes would drift",
+            );
+        }
+    }
+
+    /**
+     * The rows a CANONICAL box reports for the S-lastfm-006 shape probe.
+     * A mock that answers the probe with these keeps the shape batch at
+     * zero DDL, which lets the per-leg pins (the CHAR(36) user_id ALTER
+     * above, the claim ADD KEY) keep counting exactly one ALTER.
+     *
+     * @return list<array<string, string|null>>
+     */
+    private static function canonicalShapeRows(): array
+    {
+        $start = CreateLastfmPlaybackStateTable::NAME_START;
+        $claim = CreateLastfmPlaybackStateTable::NAME_CLAIM;
+
+        return [
+            ['TABLE_NAME' => $start, 'COLUMN_NAME' => 'session_id', 'COLUMN_TYPE' => 'varchar(64)', 'COLLATION_NAME' => 'utf8mb4_bin'],
+            ['TABLE_NAME' => $start, 'COLUMN_NAME' => 'started_at', 'COLUMN_TYPE' => 'bigint', 'COLLATION_NAME' => null],
+            ['TABLE_NAME' => $claim, 'COLUMN_NAME' => 'session_id', 'COLUMN_TYPE' => 'varchar(64)', 'COLLATION_NAME' => 'utf8mb4_bin'],
+            ['TABLE_NAME' => $claim, 'COLUMN_NAME' => 'session_key', 'COLUMN_TYPE' => 'varchar(255)', 'COLLATION_NAME' => 'utf8mb4_bin'],
+            ['TABLE_NAME' => $claim, 'COLUMN_NAME' => 'scrobble_timestamp', 'COLUMN_TYPE' => 'bigint', 'COLLATION_NAME' => null],
+            ['TABLE_NAME' => $claim, 'COLUMN_NAME' => 'not_before_at', 'COLUMN_TYPE' => 'bigint', 'COLLATION_NAME' => null],
+        ];
     }
 
     /**

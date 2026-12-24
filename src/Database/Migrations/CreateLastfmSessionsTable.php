@@ -54,10 +54,26 @@ use Workerman\MySQL\Connection;
  * = 64, which is a shape rule on the KEY, not the column. The server repo
  * landed the mirror as forward migration 145 (a guarded MODIFY widening
  * session_key to VARCHAR(255) — 089's frozen bytes are never edited), so
- * the parity guard (`tests/Unit/LastfmMigrationsParityTest`) now rosters
- * exactly that leg's shape (`HOST_LATE_ALTERS`) and no lag is declared:
- * the guard's own staleness law convicted the leftover SHAPE_LAG entry
- * when 145 landed, and the entry retired per its documented ritual.
+ * the parity guard (`tests/Unit/LastfmMigrationsParityTest`) rosters
+ * exactly that leg's shape (`HOST_LATE_ALTERS`); the guard's own staleness
+ * law convicted the leftover width-lag entry when 145 landed, and it
+ * retired per its documented ritual.
+ *
+ * S-lastfm-006 (finding phlix-lastfm-032) adds the key's COLLATION: this
+ * create spells `session_key` `COLLATE utf8mb4_bin`, because an opaque
+ * base64 key on the case- and accent-insensitive table default can
+ * collapse two distinct keys into one PK row. That makes the plugin the
+ * LEADING side of a NEW declared divergence — the guard's `SHAPE_LAG`
+ * roster carries the exact pair — and it stays a create-side lead on
+ * purpose: `lastfm_sessions` is HOST-owned, and the ownership law this
+ * class already states below (finding phlix-lastfm-007) permits exactly
+ * ONE plugin-side MODIFY here (the 023-era `user_id` repair S-lastfm-012
+ * shipped); a second ALTER against host-owned columns is over-reach, not
+ * schema hygiene. The legacy-box convergence for this table is therefore
+ * a host forward migration restating `COLLATE utf8mb4_bin` on the 145
+ * shape, recorded as a report for the owner. Fresh installs and the
+ * plugin-owned claim tables (which the S-lastfm-006 shape batch DOES
+ * repair in place) are binary-safe from day one.
  * Ownership, stated honestly (finding phlix-lastfm-007; docblock truth per
  * S-lastfm-012): the host's table is host-owned and the CREATE leg is
  * create-only, but this migration is NOT ALTER-free — {@see
@@ -109,7 +125,7 @@ final class CreateLastfmSessionsTable implements MigrationInterface
         $db->query("
             CREATE TABLE IF NOT EXISTS `lastfm_sessions` (
                 `user_id`       VARCHAR(36)  NOT NULL COMMENT 'Phlix user UUID',
-                `session_key`   VARCHAR(255) NOT NULL COMMENT 'Last.fm session key from auth.getSession (v1: cipher envelope once the host cipher leg is wired)',
+                `session_key`   VARCHAR(255) COLLATE utf8mb4_bin NOT NULL COMMENT 'Last.fm session key from auth.getSession (v1: cipher envelope once the host cipher leg is wired)',
                 `connected_at`  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT 'When the user authorized access',
                 `expires_at`    DATETIME     NULL COMMENT 'When the session expires (null = does not expire)',
                 PRIMARY KEY (`user_id`),
