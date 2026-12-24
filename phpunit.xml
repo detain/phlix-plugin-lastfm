@@ -19,9 +19,11 @@
             S-lastfm-12 (finding phlix-lastfm-012): real-MySQL execution of
             the final migration set, the S-11 named binds and the row-alias
             upsert. The suite guards itself estate-style: no server listening
-            -> honest skip naming host:port (the plugin CI checkout, which
-            runs the bare default invocation with no MySQL service, takes
-            this road); reachable-but-unusable -> loud red, never a skip.
+            -> honest skip naming host:port (a local checkout and the CI
+            phpunit-swoole leg, neither of which carries a MySQL service,
+            take this road; the CI phpunit job has run a mysql:8.0 service
+            since S-lastfm-021 / finding phlix-lastfm-025, so it executes);
+            reachable-but-unusable -> loud red, never a skip.
         -->
         <testsuite name="Integration">
             <directory>tests/Integration</directory>
