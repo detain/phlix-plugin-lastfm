@@ -454,6 +454,73 @@ JSON;
         $this->assertNull($outcome->ignoreReason);
     }
 
+    /**
+     * S-lastfm-025 (phlix-lastfm-039): the `@var array<string,mixed>`
+     * annotation behind {@see LastfmApi}'s decode used to be a claim, not a
+     * check — a top-level JSON ARRAY passed the `is_array()` leg and flowed
+     * on, where every `error` lookup misses on integer keys. The empty list
+     * is the sharpest shape: `[]` decoded to `[]`, `isset($decoded['error'])`
+     * read false, and a 200 answering a bare list was reported as an
+     * ACCEPTED scrobble. The list guard refuses it, so a list-shaped body
+     * now meets the honest unparseable-failure path instead.
+     */
+    public function testListShapedBodyIsRefusedNotAdmittedBehindTheObjectClaim(): void
+    {
+        // A list smuggling an error-shaped ENTRY still carries no readable
+        // top-level envelope: the verdict is the unparseable shape, never a
+        // fabricated code, and never success.
+        $api = $this->apiWith(200, '[{"error":9,"message":"Invalid session key"}]');
+        $outcome = $api->scrobble('SK', 'Song', 'Artist', null, 1700000000);
+        $this->assertFalse($outcome->success, 'a list-shaped 200 must never read as an accepted scrobble');
+        $this->assertNull($outcome->errorCode, 'the integer-keyed entry is not a readable envelope');
+        $this->assertFalse($outcome->transient, 'a 2xx unparseable body is terminal, not a transport hiccup');
+
+        // The empty list — the exact shape an assoc decode cannot tell apart
+        // from an empty object — is refused on the now-playing leg too.
+        $npApi = $this->apiWith(200, '[]');
+        $this->assertFalse(
+            $npApi->updateNowPlaying('SK', 'Song', 'Artist')->success,
+            'a bare empty list is not a verdict-bearing object',
+        );
+
+        // The object road is untouched: a real error envelope still parses.
+        $objApi = $this->apiWith(200, '{"error":9,"message":"Invalid session key"}');
+        $objOutcome = $objApi->scrobble('SK', 'Song', 'Artist', null, 1700000000);
+        $this->assertFalse($objOutcome->success);
+        $this->assertSame(9, $objOutcome->errorCode, 'object-shaped bodies keep parsing exactly as before');
+    }
+
+    /**
+     * S-lastfm-025 (phlix-lastfm-039): the `@attr` counts arrive through
+     * json_decode and can be giant; the rejection message sums
+     * `accepted + ignored`, which at the int ceiling overflows to a float,
+     * and naive concatenation rendered that float in exponent notation —
+     * an operator-facing line reading "ignored 1 of
+     * 9.2233720368548E+18 submissions". Both numbers must render as plain
+     * digit strings.
+     */
+    public function testGiantAttrCountsRenderAsIntegerStringsInTheRejectedMessage(): void
+    {
+        $api = $this->apiWith(
+            200,
+            '{"scrobbles":{"@attr":{"accepted":"9223372036854775807","ignored":"1"}}}',
+        );
+
+        $outcome = $api->scrobble('SK', 'Song', 'Artist', null, 1700000000);
+
+        $this->assertFalse($outcome->success);
+        $this->assertStringNotContainsString(
+            'E+',
+            (string) $outcome->errorMessage,
+            'no exponent notation may reach an operator-facing message',
+        );
+        $this->assertSame(
+            'Last.fm ignored 1 of 9223372036854775808 scrobble submissions',
+            $outcome->errorMessage,
+            'the overflowed sum prints its full digit expansion',
+        );
+    }
+
     public function testScrobbleIncludesSortedSignatureAndTimestamp(): void
     {
         $captured = ['url' => '', 'body' => ''];

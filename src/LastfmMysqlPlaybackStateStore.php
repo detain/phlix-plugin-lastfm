@@ -283,7 +283,13 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
     }
 
     /**
-     * @return array{start_ticks:int, started_at:int}|null
+     * @return array{start_ticks:int, started_at:int}|null The start offset
+     *         clamped to zero: {@see self::recordStart()} writes
+     *         `max(0, $startTicks)`, but a foreign row (manual SQL, a
+     *         pre-cure writer) can still carry a negative one, and the read
+     *         clamp keeps such a row from inflating the stop-side
+     *         `finalPosition - start` below the floor the write path
+     *         guarantees (S-lastfm-025 / phlix-lastfm-039).
      */
     public function lookupStart(string $sessionId, string $mediaItemId): ?array
     {
@@ -311,7 +317,7 @@ class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
         }
 
         return [
-            'start_ticks' => (int) $startTicks,
+            'start_ticks' => max(0, (int) $startTicks),
             'started_at'  => (int) $startedAt,
         ];
     }

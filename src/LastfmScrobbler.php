@@ -1821,7 +1821,7 @@ class LastfmScrobbler
         if ($this->scrobbleRetryQueue === []) {
             return;
         }
-        $pending = $this->scrobbleRetryQueue;
+        $pending = array_values($this->scrobbleRetryQueue);
         $this->scrobbleRetryQueue = [];
         $budget = self::MAX_DRAIN_PER_EVENT;
         $this->drainDeadlineAt = LastfmApi::monotonicSeconds() + self::MAX_DRAIN_SECONDS;
@@ -1833,62 +1833,90 @@ class LastfmScrobbler
         // key — each re-triggering the purge and burning pace budget.
         $purgedDuringDrain = [];
 
-        foreach ($pending as $job) {
-            if (isset($purgedDuringDrain[$job['user_id']])) {
-                // The job is LOST with its session, so its marker must go
-                // too (018: suppression must not outlive the queue entry).
-                if (isset($job['pair_key'])) {
-                    unset($this->queuedPairs[$job['pair_key']]);
+        // S-lastfm-025 (phlix-lastfm-039): the swap-out above made every
+        // pending job invisible to the rest of the class — a throw from one
+        // job's dispatch or settle (a hostile mock today, a fatal inside
+        // settle tomorrow) used to destroy the WHOLE swapped-out batch,
+        // including the job that threw. The unanswered tail rides back
+        // untouched — attempts, maturity and pair markers were never
+        // settled, so a later event replays them honestly — and the throw
+        // is re-raised so the stop handler's containment still logs it once.
+        // A job whose settle already re-queued it (the transient arm) sits
+        // behind the current index and is never double-added.
+        $index = 0;
+        try {
+            foreach ($pending as $job) {
+                $index++;
+                if (isset($purgedDuringDrain[$job['user_id']])) {
+                    // The job is LOST with its session, so its marker must go
+                    // too (018: suppression must not outlive the queue entry).
+                    if (isset($job['pair_key'])) {
+                        unset($this->queuedPairs[$job['pair_key']]);
+                    }
+                    $this->logger->debug('Last.fm queued scrobble dropped: session purged mid-drain', [
+                        'user_id'       => $job['user_id'],
+                        'media_item_id' => $job['media_item_id'],
+                    ]);
+                    continue;
                 }
-                $this->logger->debug('Last.fm queued scrobble dropped: session purged mid-drain', [
-                    'user_id'       => $job['user_id'],
-                    'media_item_id' => $job['media_item_id'],
-                ]);
-                continue;
+                if (
+                    $budget <= 0
+                    || self::drainDeadlineReached($this->drainDeadlineAt, LastfmApi::monotonicSeconds())
+                    || $job['not_before'] > $now
+                ) {
+                    // Over either budget (or not yet mature): the job waits for
+                    // a later event with attempts and maturity untouched.
+                    $this->scrobbleRetryQueue[] = $job;
+                    continue;
+                }
+                $budget--;
+                // S-lastfm-018 (phlix-lastfm-019): the admitted replay carries the
+                // stop event's remaining wall-clock budget as an absolute
+                // deadline, and where the async transport is live it is handed to
+                // the dispatch seam — the drain no longer awaits a full request
+                // inline on the event-loop callback. A seam that is absent or
+                // declines runs the inline replay, whose transport clamps its own
+                // wait to the same deadline. `true` asks for the TIGHT clamp: the
+                // replay's await is bounded by MAX_DRAIN_SECONDS itself, which is
+                // what turns that window from an admission gate into a wall clock.
+                $deadlineAt = $this->dispatchDeadline(true);
+                if ($this->attemptDeferred([
+                    'method'      => 'scrobble',
+                    'session_key' => (string) $job['session_key'],
+                    'track'       => $job['track'],
+                    'artist'      => $job['artist'],
+                    'album'       => $job['album'],
+                    'timestamp'   => $job['timestamp'],
+                    'deadline_at' => $deadlineAt,
+                ], function (?\Throwable $t, ?LastfmOutcome $outcome) use ($job, &$purgedDuringDrain): void {
+                    $this->settleDrainedScrobble($job, $outcome, $t, $purgedDuringDrain);
+                })) {
+                    continue;
+                }
+                $outcome = $this->api->scrobble(
+                    $job['session_key'],
+                    $job['track'],
+                    $job['artist'],
+                    $job['album'],
+                    $job['timestamp'],
+                    $deadlineAt,
+                );
+                $this->settleDrainedScrobble($job, $outcome, null, $purgedDuringDrain);
             }
-            if (
-                $budget <= 0
-                || self::drainDeadlineReached($this->drainDeadlineAt, LastfmApi::monotonicSeconds())
-                || $job['not_before'] > $now
-            ) {
-                // Over either budget (or not yet mature): the job waits for
-                // a later event with attempts and maturity untouched.
-                $this->scrobbleRetryQueue[] = $job;
-                continue;
-            }
-            $budget--;
-            // S-lastfm-018 (phlix-lastfm-019): the admitted replay carries the
-            // stop event's remaining wall-clock budget as an absolute
-            // deadline, and where the async transport is live it is handed to
-            // the dispatch seam — the drain no longer awaits a full request
-            // inline on the event-loop callback. A seam that is absent or
-            // declines runs the inline replay, whose transport clamps its own
-            // wait to the same deadline. `true` asks for the TIGHT clamp: the
-            // replay's await is bounded by MAX_DRAIN_SECONDS itself, which is
-            // what turns that window from an admission gate into a wall clock.
-            $deadlineAt = $this->dispatchDeadline(true);
-            if ($this->attemptDeferred([
-                'method'      => 'scrobble',
-                'session_key' => (string) $job['session_key'],
-                'track'       => $job['track'],
-                'artist'      => $job['artist'],
-                'album'       => $job['album'],
-                'timestamp'   => $job['timestamp'],
-                'deadline_at' => $deadlineAt,
-            ], function (?\Throwable $t, ?LastfmOutcome $outcome) use ($job, &$purgedDuringDrain): void {
-                $this->settleDrainedScrobble($job, $outcome, $t, $purgedDuringDrain);
-            })) {
-                continue;
-            }
-            $outcome = $this->api->scrobble(
-                $job['session_key'],
-                $job['track'],
-                $job['artist'],
-                $job['album'],
-                $job['timestamp'],
-                $deadlineAt,
+        } catch (\Throwable $t) {
+            // The throwing job and every pending job behind it never reached
+            // a settle verdict — hand the whole unanswered tail back
+            // untouched (attempts, maturity and markers as found; none lost)
+            // and re-raise: the stop handler's containment boundary logs the
+            // failure once, exactly as for any other hook throw. Jobs the
+            // loop already answered sit behind $index and were placed by
+            // their own legs, never here.
+            $this->scrobbleRetryQueue = array_merge(
+                $this->scrobbleRetryQueue,
+                array_slice($pending, $index - 1),
             );
-            $this->settleDrainedScrobble($job, $outcome, null, $purgedDuringDrain);
+
+            throw $t;
         }
     }
 

@@ -68,11 +68,30 @@ final class LastfmConfig
     public static function fromArray(array $config): self
     {
         return new self(
-            apiKey: is_string($config['api_key'] ?? null) ? $config['api_key'] : '',
-            sharedSecret: is_string($config['shared_secret'] ?? null) ? $config['shared_secret'] : '',
+            apiKey: self::credential($config['api_key'] ?? null, LastfmApi::MAX_API_KEY_BYTES),
+            sharedSecret: self::credential($config['shared_secret'] ?? null, LastfmApi::MAX_SHARED_SECRET_BYTES),
             enabled: self::parseEnabled($config['enabled'] ?? false),
             cleanupOrphanState: self::parseEnabled($config['cleanup_orphan_state'] ?? false),
         );
+    }
+
+    /**
+     * A credential read from persisted settings, refused to `''` unless it
+     * is a string within its byte ceiling (S-lastfm-025 / phlix-lastfm-039):
+     * an overlong stored `api_key`/`shared_secret` cannot be a credential
+     * the host ever meant to hand over, and empty is the existing
+     * refuse-at-the-boundary shape every other bad value already takes —
+     * `isUsable()` then reports false and the plugin stays off rather than
+     * signing (and logging) with junk. The ceiling constant lives with the
+     * client that consumes the values ({@see LastfmApi::MAX_API_KEY_BYTES}).
+     */
+    private static function credential(mixed $raw, int $maxBytes): string
+    {
+        if (!is_string($raw) || strlen($raw) > $maxBytes) {
+            return '';
+        }
+
+        return $raw;
     }
 
     /**

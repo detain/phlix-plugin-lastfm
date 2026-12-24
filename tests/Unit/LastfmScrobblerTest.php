@@ -676,6 +676,59 @@ final class LastfmScrobblerTest extends TestCase
     }
 
     /**
+     * S-lastfm-025 (phlix-lastfm-039): the drain's swap-out made the whole
+     * pending batch invisible to the class until the loop re-added each
+     * job — a throw from one job's dispatch or settle destroyed the
+     * swapped-out batch, INCLUDING the job that threw. Two mature jobs + a
+     * scrobble that throws on the first: the unanswered tail (the thrower
+     * and everything behind it) must ride back untouched — attempts,
+     * maturity, markers — and the throw reaches the handler's containment
+     * boundary exactly once.
+     */
+    public function testMidDrainThrowRequeuesSwappedOutJobsWithNoneLost(): void
+    {
+        $this->sessions->method('findByUserId')->willReturn([
+            'user_id' => 'u1', 'session_key' => 'SK', 'connected_at' => '2024-01-01 00:00:00',
+        ]);
+        $this->api->method('updateNowPlaying')->willReturn(LastfmOutcome::success());
+        $this->api->expects(self::once())->method('scrobble')
+            ->willThrowException(new \RuntimeException('runner exploded mid-drain'));
+
+        /** @var array<int, array{message: string, context: array<string, mixed>}> $warnings */
+        $warnings = [];
+        $scrobbler = $this->buildScrobbler($this->track(200), $this->warningCollector($warnings));
+        $firstJob = $this->queuedJob('First');
+        $secondJob = $this->queuedJob('Second');
+        $secondJob['media_item_id'] = 'm-two';
+        $firstJob['pair_key'] = 's|m-one';
+        $secondJob['pair_key'] = 's|m-two';
+        $this->seedQueue($scrobbler, [$firstJob, $secondJob]);
+        (new \ReflectionProperty(LastfmScrobbler::class, 'queuedPairs'))
+            ->setValue($scrobbler, ['s|m-one' => true, 's|m-two' => true]);
+
+        // 9 seconds of a 200s track: the rules gate refuses the LIVE
+        // scrobble, isolating the drain under test (same seam as the 014 pin).
+        $scrobbler->onPlaybackStarted(new PlaybackStarted('s', 'u1', 'm', 'd', 0));
+        $scrobbler->onPlaybackStopped(new PlaybackStopped('s', 'u1', 'm', 'd', PlaybackTicks::fromSeconds(9), true));
+
+        $queue = $this->readQueue($scrobbler);
+        $this->assertCount(2, $queue, 'a mid-drain throw must not destroy the swapped-out batch — none lost');
+        $this->assertSame(['First', 'Second'], array_column($queue, 'track'), 'throwing job and tail ride back in order');
+        $this->assertSame([1, 1], array_column($queue, 'attempts'), 'the thrower never reached a settle — attempts untouched');
+        $markers = (new \ReflectionProperty(LastfmScrobbler::class, 'queuedPairs'))->getValue($scrobbler);
+        $this->assertSame(['s|m-one' => true, 's|m-two' => true], $markers, 'markers ride back WITH their jobs');
+        $this->assertSame(
+            ['Last.fm playback hook failed'],
+            array_column($warnings, 'message'),
+            'the re-raised throw is contained at the handler boundary, logged once',
+        );
+        $this->assertStringContainsString(
+            'runner exploded mid-drain',
+            (string) $warnings[0]['context']['error'],
+        );
+    }
+
+    /**
      * phlix-lastfm-014 durable twin: dueClaims fetches the whole batch
      * BEFORE the loop (it then flips only the rows it hands out, per 009),
      * so the same mid-batch guard must stop the durable drain from

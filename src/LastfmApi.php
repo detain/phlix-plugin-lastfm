@@ -159,6 +159,22 @@ class LastfmApi
      */
     public const MAX_SESSION_FIELD_BYTES = 64;
 
+    /**
+     * Byte ceilings for the configured credentials, enforced at the settings
+     * boundary ({@see LastfmConfig::fromArray()}, S-lastfm-025 /
+     * phlix-lastfm-039). A genuine Last.fm API key / shared secret is 32
+     * hex characters; the ceiling is the estate's generous VARCHAR(255)
+     * host-column width, not a wire claim. A longer stored value cannot be
+     * a credential the host ever meant to hand over — it is junk or a
+     * balloon — and is refused to empty at the boundary (the plugin then
+     * reports `isUsable()` false and stays off) instead of riding into
+     * every signature input, log line and form body.
+     */
+    public const MAX_API_KEY_BYTES = 255;
+
+    /** Byte ceiling for `shared_secret` — see {@see self::MAX_API_KEY_BYTES}. */
+    public const MAX_SHARED_SECRET_BYTES = 255;
+
     private LoggerInterface $logger;
 
     private float $minIntervalSeconds;
@@ -787,6 +803,16 @@ class LastfmApi
     /**
      * Decode a JSON object body, or null for anything else.
      *
+     * The list-shape guard (S-lastfm-025 / phlix-lastfm-039) makes the
+     * `array<string,mixed>` claim mechanical: a top-level JSON ARRAY decodes
+     * to a list-shaped PHP array that previously passed the `is_array()`
+     * check and flowed behind the annotation, where every `error`/`message`
+     * lookup silently missed on integer keys. A list body — like the empty
+     * list, which an assoc decode cannot tell apart from an empty object —
+     * carries no envelope to read, so it is refused here and routed through
+     * the honest unparseable-failure path instead of masquerading as a
+     * verdict-bearing object.
+     *
      * @return array<string,mixed>|null
      */
     private static function decodeObject(string $payload): ?array
@@ -794,6 +820,9 @@ class LastfmApi
         /** @var mixed $decoded */
         $decoded = json_decode($payload, true);
         if (!is_array($decoded)) {
+            return null;
+        }
+        if (array_is_list($decoded)) {
             return null;
         }
         /** @var array<string, mixed> $arr */

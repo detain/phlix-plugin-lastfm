@@ -137,14 +137,32 @@ final class LastfmOutcome
      */
     public static function scrobbleRejected(int $accepted, int $ignored, ?string $ignoreReason): self
     {
+        // S-lastfm-025 (phlix-lastfm-039): the `@attr` counts arrive from
+        // json_decode and can be giant; `$accepted + $ignored` then overflows
+        // the int range into a float, and naive concatenation renders that
+        // float in exponent notation — an operator-facing message reading
+        // "ignored 1 of 9.2233720368548E+18 submissions". Both numbers go
+        // through the digit-string renderer instead, whatever their width.
         return new self(
             false,
             null,
-            'Last.fm ignored ' . $ignored . ' of ' . ($accepted + $ignored) . ' scrobble submissions',
+            'Last.fm ignored ' . self::decimalString($ignored)
+                . ' of ' . self::decimalString($accepted + $ignored) . ' scrobble submissions',
             $accepted,
             $ignored,
             $ignoreReason,
         );
+    }
+
+    /**
+     * Plain digit-string rendering of a (possibly overflowed) count: an int
+     * prints as itself; a float — only reachable from int overflow in the
+     * sum above, never from the typed fields — prints its full digit
+     * expansion, never exponent notation.
+     */
+    private static function decimalString(int|float $value): string
+    {
+        return is_int($value) ? (string) $value : sprintf('%.0f', $value);
     }
 
     /**

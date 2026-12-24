@@ -122,18 +122,22 @@ final class LogSafety
     /**
      * The control/format character class in code-point semantics: C0, DEL,
      * the C1 8-bit controls (U+0080-U+009F — CSI/OSC arrive as LEGAL UTF-8,
-     * where the historical byte-only C0 strip let them through), and every
+     * where the historical byte-only C0 strip let them through), every
      * Unicode format character (\p{Cf}: soft hyphen, zero-width joiners,
      * bidi isolates, BOM — invisible in display, forging visually identical
-     * strings). The /u flag means this pattern only runs on well-formed
-     * UTF-8: {@see self::scrubbed()} normalizes first, and
+     * strings), and the Unicode line/paragraph separators U+2028/U+2029
+     * (\p{Zl}/\p{Zp} — printable in most viewers, but a LINE BREAK for
+     * every consumer that splits records on them, so one smuggled into a
+     * log field forges a second line the plugin never wrote;
+     * phlix-lastfm-039). The /u flag means this pattern only runs on
+     * well-formed UTF-8: {@see self::scrubbed()} normalizes first, and
      * {@see self::containsControlOrFormatCharacter()} carries a byte-mode
      * C0/DEL leg so a control character can never hide behind malformed
      * bytes. Shared by the scrub below and the wire-boundary rejection in
      * LastfmApi::normalizeSessionField (phlix-lastfm-026) — one helper, one
      * character class.
      */
-    private const CONTROL_AND_FORMAT_PATTERN = '/[\x{00}-\x{1F}\x{7F}-\x{9F}\p{Cf}]/u';
+    private const CONTROL_AND_FORMAT_PATTERN = '/[\x{00}-\x{1F}\x{7F}-\x{9F}\p{Cf}\p{Zl}\p{Zp}]/u';
 
     /**
      * A response-sourced string (envelope message, ignore reason) made safe

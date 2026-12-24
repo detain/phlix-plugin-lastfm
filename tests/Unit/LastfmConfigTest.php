@@ -12,6 +12,7 @@ declare(strict_types=1);
 namespace Phlix\Tests\Unit\Plugins\Scrobbler\Lastfm;
 
 use PHPUnit\Framework\Attributes\CoversClass;
+use Phlix\Plugins\Scrobbler\Lastfm\LastfmApi;
 use Phlix\Plugins\Scrobbler\Lastfm\LastfmConfig;
 use PHPUnit\Framework\TestCase;
 
@@ -137,6 +138,56 @@ final class LastfmConfigTest extends TestCase
         ]);
 
         $this->assertFalse($config->enabled);
+    }
+
+    /**
+     * S-lastfm-025 (phlix-lastfm-039): a credential longer than its byte
+     * ceiling cannot be one the host ever meant to hand over — it is junk
+     * or a balloon — and must be refused at THIS boundary rather than ride
+     * into every signature input, log line and form body. Refusal is the
+     * existing empty-string shape, so `isUsable()` reports false and the
+     * plugin stays off.
+     */
+    public function testOverlongApiKeyIsRefusedAtTheConfigBoundary(): void
+    {
+        $config = LastfmConfig::fromArray([
+            'enabled'       => true,
+            'api_key'       => str_repeat('k', LastfmApi::MAX_API_KEY_BYTES + 1),
+            'shared_secret' => 'secret',
+        ]);
+
+        $this->assertSame('', $config->apiKey, 'an overlong api_key is refused to empty');
+        $this->assertSame('secret', $config->sharedSecret, 'the cap is per-field');
+        $this->assertFalse($config->isUsable(), 'the plugin stays off on a junk credential');
+    }
+
+    public function testOverlongSharedSecretIsRefusedAtTheConfigBoundary(): void
+    {
+        $config = LastfmConfig::fromArray([
+            'enabled'       => true,
+            'api_key'       => 'api-key',
+            'shared_secret' => str_repeat('s', LastfmApi::MAX_SHARED_SECRET_BYTES + 1),
+        ]);
+
+        $this->assertSame('', $config->sharedSecret, 'an overlong shared_secret is refused to empty');
+        $this->assertSame('api-key', $config->apiKey, 'the cap is per-field');
+        $this->assertFalse($config->isUsable());
+    }
+
+    public function testCredentialOfExactlyTheCeilingIsAccepted(): void
+    {
+        // The ceiling is inclusive: the bound is generous (VARCHAR(255), the
+        // estate column width) and a value AT it must not be refused — the
+        // discriminating half of the off-by-one.
+        $config = LastfmConfig::fromArray([
+            'enabled'       => true,
+            'api_key'       => str_repeat('k', LastfmApi::MAX_API_KEY_BYTES),
+            'shared_secret' => str_repeat('s', LastfmApi::MAX_SHARED_SECRET_BYTES),
+        ]);
+
+        $this->assertSame(str_repeat('k', LastfmApi::MAX_API_KEY_BYTES), $config->apiKey);
+        $this->assertSame(str_repeat('s', LastfmApi::MAX_SHARED_SECRET_BYTES), $config->sharedSecret);
+        $this->assertTrue($config->isUsable());
     }
 
     public function testIsUsableReturnsTrueWhenFullyConfigured(): void

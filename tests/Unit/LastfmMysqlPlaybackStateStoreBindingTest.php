@@ -262,6 +262,35 @@ final class LastfmMysqlPlaybackStateStoreBindingTest extends TestCase
     }
 
     /**
+     * S-lastfm-025 (phlix-lastfm-039) clamp-on-read: `recordStart` writes
+     * `max(0, $startTicks)`, but a FOREIGN row (manual SQL, a pre-cure
+     * writer) can still carry a negative start, and the stop side computes
+     * `finalPosition - start` from exactly what this read returns — an
+     * unclamped negative inflated playedSeconds past the floor the write
+     * path guarantees. The read clamps to the same floor; a genuine
+     * positive offset rides through untouched.
+     */
+    public function testLookupStartClampsAForeignNegativeOffsetOnRead(): void
+    {
+        $recorder = new StoreBindingRecorder();
+        $recorder->rows = [['start_ticks' => -500, 'started_at' => 1765000000]];
+        $store = $this->probe($recorder);
+
+        $start = $store->lookupStart('s-1', 'm-1');
+
+        $this->assertIsArray($start);
+        $this->assertSame(0, $start['start_ticks'], 'a foreign negative start meets the write-path floor on read');
+        $this->assertSame(1765000000, $start['started_at'], 'the clamp touches the offset only — the stamp rides through');
+
+        $recorder->rows = [['start_ticks' => 1234, 'started_at' => 1765000000]];
+        $this->assertSame(
+            1234,
+            $store->lookupStart('s-1', 'm-1')['start_ticks'],
+            'a positive resume offset is the real value and must not move',
+        );
+    }
+
+    /**
      * Law 3, the pair-keyed legs: the named slots are the columns the
      * predicates name, and the values travel through the bind log only.
      */

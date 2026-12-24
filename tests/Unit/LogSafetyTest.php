@@ -188,7 +188,11 @@ final class LogSafetyTest extends TestCase
      * (0xC2 0x9B / 0xC2 0x9D) and sailed through the old byte-only C0 strip,
      * handing terminal-emitting consumers a live escape introducer. Unicode
      * format characters join them: invisible in display, they forge
-     * visually-identical strings.
+     * visually-identical strings. So do the line/paragraph separators
+     * U+2028/U+2029 (S-lastfm-025 / phlix-lastfm-039): printable in most
+     * viewers, but a LINE BREAK for every consumer that splits records on
+     * them — one smuggled into a log field forges a second line the plugin
+     * never wrote.
      */
     public static function provideInvisibleControls(): array
     {
@@ -199,6 +203,8 @@ final class LogSafetyTest extends TestCase
             'soft hyphen (Cf)' => ["a\u{00AD}b", 'a b'],
             'zero-width joiner (Cf)' => ["a\u{200D}b", 'a b'],
             'BOM (Cf)' => ["a\u{FEFF}b", 'a b'],
+            'line separator (Zl)' => ["banned\u{2028}evil", 'banned evil'],
+            'paragraph separator (Zp)' => ["banned\u{2029}evil", 'banned evil'],
         ];
     }
 
@@ -219,6 +225,10 @@ final class LogSafetyTest extends TestCase
     {
         $this->assertTrue(LogSafety::containsControlOrFormatCharacter("rj\u{009B}a"));
         $this->assertTrue(LogSafety::containsControlOrFormatCharacter("rj\u{200B}a"));
+        // The line/paragraph separators ride the same code-point leg
+        // (S-lastfm-025 / phlix-lastfm-039).
+        $this->assertTrue(LogSafety::containsControlOrFormatCharacter("rj\u{2028}a"));
+        $this->assertTrue(LogSafety::containsControlOrFormatCharacter("rj\u{2029}a"));
         $this->assertTrue(LogSafety::containsControlOrFormatCharacter("\x00"));
         $this->assertTrue(LogSafety::containsControlOrFormatCharacter("\x7F"));
         // Byte leg holds even when surrounding bytes are invalid UTF-8:
