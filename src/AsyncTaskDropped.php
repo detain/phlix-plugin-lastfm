@@ -31,6 +31,7 @@ namespace Phlix\Plugins\Scrobbler\Lastfm;
  * {@see LogSafety::boundedMessage()} from a log line.
  *
  * @package Phlix\Plugins\Scrobbler\Lastfm
+ * @since 1.3.0
  */
 final class AsyncTaskDropped extends \RuntimeException
 {

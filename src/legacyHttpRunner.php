@@ -23,6 +23,8 @@
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
+ *
+ * @since 1.3.0
  */
 
 declare(strict_types=1);

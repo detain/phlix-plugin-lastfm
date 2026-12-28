@@ -2,9 +2,10 @@
 
 All notable changes to this plugin are documented here. The format follows
 Keep a Changelog; versions follow SemVer. Catalog release entries are built
-from git tags; the `1.2.0` tag landed on 2026-11-02.
+from git tags; the `1.2.0` tag landed on 2026-11-02, and the `1.3.0` cut
+lands on 2026-12-28 (durable-queue/cipher/parity wave, S-lastfm-001..026).
 
-## [Unreleased]
+## [1.3.0] — 2026-12-28 (tag `v1.3.0`)
 
 ### Added
 - Swoole CI leg (`S-lastfm-01`, phlix-lastfm-009): `test.yml` gains a
@@ -88,6 +89,52 @@ from git tags; the `1.2.0` tag landed on 2026-11-02.
   divergence risk, and the deferred shared-signer/parity-guard decision.
 - `.github/workflows/test.yml` phpunit job gains an `Enforce coverage floor` step between `Run PHPUnit` and the Codacy upload: reads the `line-rate` attribute of the run's transient `coverage.xml` (sed-extract, never committed — `.gitignore:2`) and fails the job with a `::error::` annotation via `awk -v r -v f 'BEGIN { exit (r+0 < f+0) }'` when the rate falls below `COVERAGE_FLOOR: '0.72'`; missing artifact or unparseable rate is a loud red, not a silent pass. Floor derivation recorded in the step comment: measured at tip `83a60d61` in the CI venue — plugin-only checkout (parity/host-twin legs skip like CI, pcov, no swoole): 922/1265 lines = 0.72885; estate host checkout present: 921/1261 = 0.73037 — floor = measured − 0.01 = 0.72 clears both readings; one floor governs both matrix legs (src/tests byte-shared); the swoole job and the composer-audit slice (S440 guard territory) are untouched, and the Codacy owner-switch comment block is preserved verbatim.
 - `phpunit.xml` gains a documenting comment only: the `<source>` census is the exact denominator of the CI floor — extending the census must raise `COVERAGE_FLOOR` in the same change. No behavior change.
+- Durable queue recoverability (`S-lastfm-019`, findings phlix-lastfm-020/
+  -033/-035): `dueClaims()` now spans both in-flight states — a `submitting`
+  row older than the declared crash window (`STALE_SUBMITTING_SECONDS = 300`,
+  an order of magnitude above `EVENT_WALL_CLOCK_SECONDS` and far inside the
+  24 h TTL) is re-claimed and replayed under the ownership flip, so a worker
+  killed mid-submission no longer suppresses its pair for the full TTL; the
+  reclaim flip carries `updated_at = NOW()` so it changes a row on real MySQL
+  and keeps the affected-rows one-winner verdict (r1 cure; both SQL venues
+  now model the changed-rows law). The drain admits a bounded batch
+  (`MAX_DRAIN_PER_EVENT` 1 -> 8), hands rows it outruns on the time budget
+  back cost-free, sweeps expired rows opportunistically, and a lost
+  done-mark/terminal-mark now re-queues the ROW (attempts pre-spent,
+  dedupe-safe replay) instead of falling back to the never-read in-process
+  map. `queuedClaimCount()` counts what the drain can actually hand out
+  (maturity + TTL + stale-submitting) as the announced depth metric.
+- Indexed claim TTL sweep (`S-lastfm-010`): `KEY idx_claim_updated_at
+  (updated_at)` ships in the claim CREATE DDL with a guarded parity ALTER for
+  installed boxes (`ensureClaimUpdatedAtParity`: STATISTICS probe, one-shot
+  ADD KEY on a positively-absent answer, once-per-process latch + named
+  GET_LOCK — the S-lastfm-012 idiom), and `sweepExpired` is throttled per
+  worker to at most one issued sweep per `SWEEP_THROTTLE_SECONDS` (1 h)
+  window — the previous unindexed full range scan of the hottest write table
+  on every playback start is gone.
+- Async client teardown + generation tokens (`S-lastfm-017`, findings
+  phlix-lastfm-021/-023): `onDisable` bumps the lifecycle generation, closes
+  the client this enable built (the pool's connection-check timer, the
+  idle/using sockets and the per-address request queue — pool listeners are
+  removed FIRST so a teardown can never recycle a connection into dispatching
+  the next queued credential-bearing POST) and clears `asyncTransportLive`,
+  each leg contained. Enqueued-but-unfired callbacks are dropped by
+  generation token (the lifecycle stream gates every leg, the now-playing
+  stream gates only itself — a newer start never cancels the queued scrobble
+  of the listen before it); a drop settles as `AsyncTaskDropped` so the
+  handlers withhold breaker credit, the warning line and the session purge
+  from what is not a transport failure. Disable->enable cycles no longer
+  orphan a client per enable.
+- CI executes the durable contract on real MySQL (`S-lastfm-021`, findings
+  phlix-lastfm-024/-025): the unit fake's `dueClaims()` now mirrors the MySQL
+  store's due predicate exactly (maturity, shared TTL cutoff,
+  queued-plus-stale-submitting set, `ORDER BY not_before_at ASC`) in the
+  drain AND the depth gauge — the old fake inverted the shipped drain — and
+  the phpunit job carries the estate `mysql:8.0` service container, so the
+  Integration suite finally runs on CI: the live drain's maturity-order pin
+  (seeded against the PK order so a missing ORDER BY convicts) and a
+  two-connection blocking probe proving the flip's one-winner law under
+  InnoDB (error 1205 on the loser, zero jobs after the winner commits).
 
 ### Changed
 - Housekeeping sweep (`phlix-lastfm-040`/`-041`, S-lastfm-026): the
@@ -311,6 +358,109 @@ from git tags; the `1.2.0` tag landed on 2026-11-02.
   in scope, no provable floor means no action (fail-closed), and the two
   deletes share one transaction so the leg is all-or-nothing.]
 - Docs: prose and style sweep (phlix-lastfm-042) — README web-auth naming unified (the host's routes keep their literal `oauth` paths), the run-on `enabled` settings cell split into short sentences, the circular step-4 wording fixed, the third Overview bullet given its missing bold lead, and `50 %` normalized to `50%` house-wide; `LogSafety`'s class docblock widened to cover all three guards and `scrubbed()` now fails fast with a response-string worded message (both guard messages pinned by tests); the sessions-table migration docblock gained its `@package` line; `LastfmApi` docblocks dropped the `{@see …()}'s` possessives. No behavior change.
+- Install floor corrected (`S-lastfm-002`, finding phlix-lastfm-002 —
+  supersedes the interim "1.2.1 practical floor" disclosure entry above): the
+  manifest's `phlix_min_server_version` rises `1.2.0` -> `1.2.4`. Verified
+  against the phlix-shared schema on disk: the closed settings schema
+  (`additionalProperties: false`) first admits the `tier` key every setting
+  here carries at shared **v0.43.0**, and no RELEASED server bundles a
+  tier-capable schema (1.2.0..1.2.3 pin shared 0.18..0.20, whose validator
+  rejects `tier` outright) — so the old floor made install impossible on
+  every tagged host, not merely understated. 1.2.4 is the lowest server that
+  can carry all three dependencies (settings delivery 1.2.0, `link`/
+  `link_text` 1.2.1, `tier` at the first server release bundling a
+  tier-capable shared line), the same floor and rationale the sibling trakt
+  plugin landed; the README Requirements section now states the derivation
+  per capability and the honest consequence (installs of this manifest are
+  refused on every tagged host until a >= 1.2.4 server ships).
+- Atomic claim transition (`S-lastfm-009`, findings phlix-lastfm-008/-017):
+  the durable claim is now the flip — `UPDATE ... SET state='submitting'
+  WHERE ... AND state='queued'`, won on the affected-rows count (the same
+  one-winner verdict `INSERT IGNORE` gives the submit leg) — instead of a
+  SELECT hand-out where two workers both believed they owned a row and the
+  LAST answer won; every verdict write (`markQueued`/`markDone`/
+  `markTerminal`) names the state it may leave, so the first settled verdict
+  is the last word and a late one affects zero rows. A claim the drain
+  refuses to use is now COSTED (`refuseClaim()`: one attempt spent,
+  `REFUSAL_BACKOFF_SECONDS = 900` maturity, terminal at
+  `MAX_CLAIM_REFUSALS` — pinned equal to `MAX_SCROBBLE_ATTEMPTS` by the new
+  law 7) instead of staying immortal at the strictly-oldest drain head,
+  starving the queue forever and refreshing its own TTL.
+- Durable claim deletes state-filtered, start transactional, upsert over
+  expired (`S-lastfm-011`, findings phlix-lastfm-013/-014/-016):
+  `recordStart()` no longer deletes a `queued` retry row (the ONLY copy of
+  that listen's submit tuple — the scrobble was lost outright) or another
+  worker's in-flight `submitting` row (which made the pair claimable a second
+  time while a submission was on the wire) — the pair-keyed DELETE names only
+  the states a new start really settles (`done`, `terminal`) plus anything
+  the shared TTL cutoff already made invisible; the offset write and that
+  delete share one transaction through the host's own verbs, and the verdict
+  upsert overwrites an expired row instead of losing to a stale-key no-op.
+- One clock domain for durable retries (`S-lastfm-014`, finding
+  phlix-lastfm-022): `markQueued()` now takes a DELAY and composes the
+  maturity server-side (`UNIX_TIMESTAMP() + :not_before_in`), like-with-like
+  with the drain's due test and the store-clock TTL legs — where host PHP and
+  mysqld disagree (the estate's recorded skew case), retries could fire
+  systematically early or late by exactly the difference. The scrobbler's
+  three durable stamps and the refusal backoff pass delays, not PHP epochs;
+  the interface carries the law. User-facing listen-time columns
+  (`scrobble_timestamp`, `started_at`) stay PHP epochs by design.
+- Durable store on named binds (`S-lastfm-013`, finding phlix-lastfm-011
+  twin): every statement in `LastfmMysqlPlaybackStateStore` binds an
+  associative array against `:placeholders` — the one shape correct on BOTH
+  roads (pristine vendor `bind()` prefixes string keys with `:`; the host
+  connection re-keys only lists 1-based and passes maps through) — and the
+  class/ctor docblocks no longer claim positional `?` binding is the shipped
+  design. Mechanical diff only: predicates, guard arms and bind values are
+  unchanged, now pinned by a probe running the real vendor path.
+- Schema-parity ALTER batch (`S-lastfm-006`, findings phlix-lastfm-005/
+  -031/-032): `CreateLastfmPlaybackStateTable` gains
+  `ensureColumnShapeParity()` — one guarded `information_schema.COLUMNS`
+  probe over both plugin tables, one grouped MODIFY ALTER per deviating table
+  (one metadata lock per table), latched once per process behind its own
+  named GET_LOCK (the S-lastfm-012 doctrine). It widens a legacy 64-char
+  claim `session_key` to VARCHAR(255) so a cipher envelope can never be
+  silently truncated by `claimPair()`'s `INSERT IGNORE` (the durability loss
+  no longer waits on an owner ALTER), moves `started_at`,
+  `scrobble_timestamp` and `not_before_at` off signed INT (the 2038 ceiling)
+  to BIGINT, and converges the opaque PK-anchor/key columns to `utf8mb4_bin`
+  — byte-exact comparison with zero data conversion, so a corrupt legacy row
+  can never poison the schema-ensure forever.
+- Parity legs serialized + one lock-naming law (`S-lastfm-012`, finding
+  phlix-lastfm-006; r1 cure under `S-lastfm-017`): `ensureUserIdParity()`
+  runs its probe/ALTER window behind
+  `GET_LOCK(CONCAT(DATABASE(), '.phlix_lastfm_user_id_parity'), 10)` with
+  `RELEASE_LOCK` in a finally and a once-per-process latch (a lock-wait
+  timeout stands down UN-latched so the next ensure retries; the winner's
+  ALTER makes that retry settle at zero DDL), and `src/Database/ParityLock.php`
+  is the single naming law for every advisory parity lock: the schema enters
+  as a fixed-width SHA2 digest and the composition is wrapped in
+  `LEFT(..., 64)`, so MySQL's 64-char user-lock-name cap (error 4163, which
+  on any host whose database name reaches 28 characters threw every parity
+  leg and stranded the whole schema-ensure) is structurally unreachable —
+  SHA2, not SHA1/MD5, because the legacy spellings are removed in MySQL 9.x
+  (measured: 1305). The sessions-migration docblock's false "the plugin
+  issues no ALTER" claim is replaced with the honest statement.
+- Cipher resolution loud and file-first at enable (`S-lastfm-016`, findings
+  phlix-lastfm-009/-010): the host token-cipher key now resolves file-first
+  with every decline named — the boot-I/O exception is identified by name,
+  the host-root probe is bounded, and every unkeyed durable arm is loud — so
+  a keyed host silently running the plaintext queue is no longer a reachable
+  state.
+- Session-field boundary on both durable read legs (`S-lastfm-015`, finding
+  phlix-lastfm-012): `dueClaims()` funnels every stored `session_key` —
+  decrypted and plaintext alike — through `LastfmApi::normalizeSessionField()`
+  (the repo's ONE boundary), so an over-cap or control-bearing queue row is
+  terminal-dropped at the read, never forwarded to the signer or a log.
+- Claim-table key material redacted in logs (`S-lastfm-020`, finding
+  phlix-lastfm-018): `LogSafety`'s premise is restated to cover all its
+  guards, and every durable-queue log path that could carry a claim-table
+  `session_key` now redacts it inside the bounded messages.
+- Docs: the README cipher and durable-operator sections are rewritten against
+  shipped behavior (`S-lastfm-007`, finding phlix-lastfm-027 — the operator
+  warning quoted by its verbatim src prefix), and the Connect walkthrough is
+  corrected (`S-lastfm-008`, finding phlix-lastfm-026): overlay+restart
+  reality, the admin-only link, and a truthful status example.
 
 ### Fixed
 - PHP 8.5 compatibility (owner wave 2026-12-27): the blocking default HTTP
@@ -450,6 +600,47 @@ from git tags; the `1.2.0` tag landed on 2026-11-02.
 - Fixed `.gitignore` re-inclusion of the versioned rule docs: the old `.claude/` directory exclusion made every `!.claude/...` negation inert (git never descends into an excluded directory), so `.claude/rules/*.md` sat silently untracked from the day they were written; replaced with the re-includable `.claude/*` + `!.claude/settings.json` + `!.claude/rules/` form, the three rule docs are now tracked, and the fix class is pinned behaviorally (ls-files + check-ignore --no-index) and textually by `GitignoreHygieneTest`.
 - Treat any 3xx redirect as a terminal outcome (phlix-lastfm-032): Last.fm never redirects authenticated POSTs, so a redirect means a repointed or hostile endpoint, and a re-queue would re-dispatch the credential-bearing form toward it; a smuggled error-29 envelope under a 3xx no longer buys a transient verdict. The default stream context now pins `follow_location` => 0 and `max_redirects` => 0 so the wrapper surfaces the 3xx to the classifier instead of following it. No new wire codes.
 - Gate correction (r1 review, same law): the `updateNowPlaying`/`scrobble` success branches now require a 2xx status (`isSuccessStatus()`) before trusting an ok-shaped body — previously a 3xx (or any non-2xx) carrying parseable JSON without an `error` key was ruled SUCCESS, so a repointed endpoint could forge a `nowplaying` echo or a `scrobbles.@attr.accepted=1` verdict in total silence, defeating the 3xx-terminal law it sat next to. Shipped red-first with two new pins (307 + nowplaying echo, 302 + scrobbles/@attr, each asserting success=false, transient=false, single dispatch; both proven failing on the pre-fix tree). The 2xx+ok success rows and the 429/5xx/envelope-29 transient rows are unchanged; non-2xx bodies without an error key now classify through `failureOutcome` (3xx terminal, no re-dispatch). No new wire codes; envelope path unchanged.
+- Scrobbles never dispatched on a real host (`S-lastfm-001`, finding
+  phlix-lastfm-001, CRITICAL): the track resolver read `$row['duration_ticks']`
+  from `ItemRepository::findById()` — a `SELECT * FROM media_items`, a table
+  that carries NO duration and no artist column (duration lives only on
+  `playback_state`/`watch_history`) — so duration resolved to null on every
+  real host row, `meetsScrobbleRules` refused the null, and NOTHING ever
+  dispatched. Duration now sources from `metadata_json`
+  (`duration_seconds`/`duration_secs`/`duration_ms`, mapped through
+  `PlaybackTicks` — the package's single unit naming), artist from metadata
+  only, and raw `metadata_json` is decoded when the row is unhydrated;
+  resolver unit pins plus a scrobbler dispatch pin (red on master) hold the
+  leg.
+- Status-gated `getSession` + honest `Retry-After` parsing (`S-lastfm-024`,
+  findings phlix-lastfm-030/-038): `getSession` trusts the session payload
+  only inside the 2xx window and honors the error envelope as a
+  per-session-key failure flag even on a 200 — the forged-4xx-session hole
+  closes (the dead `call()` seam went with it); a non-positive `Retry-After`
+  parses to null so the 60 s backoff floor always applies instead of
+  collapsing to an immediate replay; the authorize-URL docblock drops the
+  `&token=` the flow never puts on the authorize link (the token arrives on
+  the callback redirect).
+- Schema-ensure failure latches a not-ready verdict (`S-lastfm-022`, finding
+  phlix-lastfm-028): a throwing ensure now backs off for 5 monotonic minutes
+  with one warning per window instead of re-running the failing DDL on every
+  playback event, and the not-ready verdict is honest about the state it
+  latched.
+- Boundary/message batch (`S-lastfm-025`, finding phlix-lastfm-039): six
+  mechanical guards, each with a discriminating pin — `decodeObject` refuses
+  a list-shaped JSON body instead of admitting it behind the
+  `array<string,mixed>` claim (a 200 answering a bare list no longer reads as
+  an accepted scrobble); a mid-drain throw hands the throwing job AND its
+  untouched tail back to the queue before re-raising into the handler's
+  containment (none lost); `lookupStart` clamps a foreign negative
+  `start_ticks` to the same floor `recordStart` writes, so `playedSeconds`
+  cannot inflate past it; an int-overflowed `@attr` accepted+ignored sum
+  renders through a digit-string helper, never exponent notation;
+  `api_key`/`shared_secret` longer than the new 255-byte ceilings
+  (`MAX_API_KEY_BYTES`/`MAX_SHARED_SECRET_BYTES`, the estate column width)
+  are refused to the empty-string shape — `isUsable()` stays false instead of
+  signing with junk; and the LogSafety control/format class gains
+  `\p{Zl}\p{Zp}` so U+2028/U+2029 cannot forge a second log line.
 
 ### Security
 - Security (phlix-lastfm-029): sealed the Last.fm signing surface — `LastfmApi::buildApiSig()` is now the private `signParams()`, so holders of the DI-resolved client can no longer mint valid `api_sig` values over arbitrary parameter sets outside the audited dispatch path. The docs worked example keeps full coverage through a narrower public test seam, `signatureInputForTests()`, which exposes only the secret-free parameter-half of the signature input (sorted `key.value` concatenation); the real signed wire dispatches remain pinned end-to-end.

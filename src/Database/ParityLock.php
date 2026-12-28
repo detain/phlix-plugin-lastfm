@@ -60,6 +60,7 @@ namespace Phlix\Plugins\Scrobbler\Lastfm\Database;
  *    path), so the worst case is one retried ensure — never corruption.
  *
  * @package Phlix\Plugins\Scrobbler\Lastfm\Database
+ * @since 1.3.0
  */
 final class ParityLock
 {

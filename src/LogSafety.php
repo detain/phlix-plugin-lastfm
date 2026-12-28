@@ -43,6 +43,7 @@ namespace Phlix\Plugins\Scrobbler\Lastfm;
  *    `LastfmApi::normalizeSessionField()` shares it for stored session keys.
  *
  * @package Phlix\Plugins\Scrobbler\Lastfm
+ * @since 1.3.0
  */
 final class LogSafety
 {

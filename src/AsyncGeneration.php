@@ -49,6 +49,7 @@ namespace Phlix\Plugins\Scrobbler\Lastfm;
  * int per stream is the whole mechanism.
  *
  * @package Phlix\Plugins\Scrobbler\Lastfm
+ * @since 1.3.0
  */
 final class AsyncGeneration
 {

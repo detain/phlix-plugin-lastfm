@@ -26,6 +26,7 @@ namespace Phlix\Plugins\Scrobbler\Lastfm;
  * history.
  *
  * @package Phlix\Plugins\Scrobbler\Lastfm
+ * @since 1.3.0
  */
 final class PlaybackTicks
 {

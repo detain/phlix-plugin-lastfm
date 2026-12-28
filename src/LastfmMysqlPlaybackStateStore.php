@@ -112,6 +112,8 @@ use Workerman\MySQL\Connection;
  * whose table predates the widening need the owner ALTER first, or every
  * keyed enqueue is silently truncated by INSERT IGNORE (see the migration
  * docblock; conviction lives in the real-DB suite).
+ *
+ * @since 1.3.0
  */
 class LastfmMysqlPlaybackStateStore implements LastfmPlaybackStateStore
 {

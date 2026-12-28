@@ -37,6 +37,8 @@ namespace Phlix\Plugins\Scrobbler\Lastfm;
  * without a cron. Expired simply means "unknown" again — the scrobbler
  * re-applies its conservative fallback (measure from zero is never
  * assumed; an unknown start that would inflate the verdict is refused).
+ *
+ * @since 1.3.0
  */
 interface LastfmPlaybackStateStore
 {
