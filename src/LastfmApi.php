@@ -1018,46 +1018,103 @@ class LastfmApi
      * COMPLETE: `ignore_errors` keeps the body file_get_contents() would
      * otherwise discard on any status >= 400, which is exactly where
      * Last.fm's JSON error envelope (and its classifier-relevant code)
-     * lives. Response headers are parsed from `$http_response_header` (the
-     * retry verdict needs Retry-After; duplicate header names collapse
-     * last-wins, which Retry-After never legitimately hits).
+     * lives. Response headers are parsed from the platform's raw header-line
+     * list — `http_get_last_response_headers()` on PHP 8.5+, the predefined
+     * locally scoped `$http_response_header` below it (the retry verdict
+     * needs Retry-After; duplicate header names collapse last-wins, which
+     * Retry-After never legitimately hits).
      *
      * @return callable(string $url, string $body, array<string, string> $headers, ?float $deadlineAt): array{status: int, body: string, headers: array<string, string>}
      */
     public static function defaultHttp(): callable
     {
-        return static function (string $url, string $body, array $headers, ?float $deadlineAt = null): array {
-            $headerLines = '';
-            foreach ($headers as $name => $value) {
-                $headerLines .= $name . ': ' . $value . "\r\n";
-            }
-            $context = stream_context_create(self::defaultHttpContextOptions($headerLines, $body, $deadlineAt));
-            $response = @file_get_contents($url, false, $context);
-            $statusLine = isset($http_response_header[0])
-                ? (string) $http_response_header[0]
-                : '';
-            $status = 0;
-            if ($statusLine !== '' && preg_match('#HTTP/\S+\s+(\d{3})#', $statusLine, $m) === 1) {
-                $status = (int) $m[1];
-            }
-            $responseHeaders = [];
-            if (isset($http_response_header[0])) {
-                foreach ($http_response_header as $line) {
-                    $colon = strpos($line, ':');
-                    if ($colon === false) {
-                        continue;
-                    }
-                    $name = trim(substr($line, 0, $colon));
-                    if ($name !== '') {
-                        $responseHeaders[$name] = ltrim(substr($line, $colon + 1));
-                    }
+        // PHP 8.5 deprecates the predefined locally scoped
+        // $http_response_header variable in favour of
+        // http_get_last_response_headers() — and it is a COMPILE-time
+        // notice: including any file whose code reads the literal name emits
+        // it on 8.5, even from a branch that never executes (measured on
+        // 8.5.14). The deprecated name therefore cannot live in this file at
+        // all. The two platform arms are separate closures: the modern one
+        // below, and the legacy one in legacyHttpRunner.php, which is
+        // required only when http_get_last_response_headers() is absent
+        // (PHP 8.3/8.4) and so never compiled on 8.5. Both arms dial through
+        // streamContextFor() and assemble the identical {status, body,
+        // headers} verdict through streamResponseResult(), so neither can
+        // drift from the other.
+        if (function_exists('http_get_last_response_headers')) {
+            return static function (string $url, string $body, array $headers, ?float $deadlineAt = null): array {
+                $response = @file_get_contents($url, false, self::streamContextFor($headers, $body, $deadlineAt));
+
+                return self::streamResponseResult($response, http_get_last_response_headers() ?? []);
+            };
+        }
+
+        /** @var callable(string, string, array<string, string>, ?float): array{status: int, body: string, headers: array<string, string>} $legacy */
+        $legacy = require __DIR__ . '/legacyHttpRunner.php';
+
+        return $legacy;
+    }
+
+    /**
+     * Build the blocking stream context for one defaultHttp() request:
+     * the caller's headers folded into the wire lines, dialed through the
+     * pinned option shape in {@see defaultHttpContextOptions()}.
+     *
+     * Public for the legacy platform arm in legacyHttpRunner.php, which
+     * shares the exact same dial.
+     *
+     * @param array<string, string> $headers
+     * @return resource
+     */
+    public static function streamContextFor(array $headers, string $body, ?float $deadlineAt)
+    {
+        $headerLines = '';
+        foreach ($headers as $name => $value) {
+            $headerLines .= $name . ': ' . $value . "\r\n";
+        }
+
+        return stream_context_create(self::defaultHttpContextOptions($headerLines, $body, $deadlineAt));
+    }
+
+    /**
+     * Shared assembly for both defaultHttp() platform arms: fold the raw
+     * header lines into the {status, body, headers} shape the retry
+     * classifier consumes. Transport failure (false body, no headers)
+     * keeps its documented zero-status verdict.
+     *
+     * Public for the legacy platform arm in legacyHttpRunner.php, which
+     * shares the exact same verdict assembly.
+     *
+     * @param string|false $response
+     * @param list<string> $rawHeaders
+     * @return array{status: int, body: string, headers: array<string, string>}
+     */
+    public static function streamResponseResult(string|false $response, array $rawHeaders): array
+    {
+        $statusLine = isset($rawHeaders[0])
+            ? (string) $rawHeaders[0]
+            : '';
+        $status = 0;
+        if ($statusLine !== '' && preg_match('#HTTP/\S+\s+(\d{3})#', $statusLine, $m) === 1) {
+            $status = (int) $m[1];
+        }
+        $responseHeaders = [];
+        if ($statusLine !== '') {
+            foreach ($rawHeaders as $line) {
+                $colon = strpos($line, ':');
+                if ($colon === false) {
+                    continue;
+                }
+                $name = trim(substr($line, 0, $colon));
+                if ($name !== '') {
+                    $responseHeaders[$name] = ltrim(substr($line, $colon + 1));
                 }
             }
-            return [
-                'status' => $status,
-                'body' => is_string($response) ? $response : '',
-                'headers' => $responseHeaders,
-            ];
-        };
+        }
+        return [
+            'status' => $status,
+            'body' => is_string($response) ? $response : '',
+            'headers' => $responseHeaders,
+        ];
     }
 }

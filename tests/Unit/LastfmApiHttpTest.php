@@ -119,7 +119,6 @@ final class LastfmApiHttpTest extends TestCase
         // The default HTTP runner should be set (access via reflection).
         $reflection = new \ReflectionClass($api);
         $prop = $reflection->getProperty('http');
-        $prop->setAccessible(true);
         $http = $prop->getValue($api);
 
         $this->assertIsCallable($http);

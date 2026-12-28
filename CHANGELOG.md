@@ -313,6 +313,27 @@ from git tags; the `1.2.0` tag landed on 2026-11-02.
 - Docs: prose and style sweep (phlix-lastfm-042) — README web-auth naming unified (the host's routes keep their literal `oauth` paths), the run-on `enabled` settings cell split into short sentences, the circular step-4 wording fixed, the third Overview bullet given its missing bold lead, and `50 %` normalized to `50%` house-wide; `LogSafety`'s class docblock widened to cover all three guards and `scrubbed()` now fails fast with a response-string worded message (both guard messages pinned by tests); the sessions-table migration docblock gained its `@package` line; `LastfmApi` docblocks dropped the `{@see …()}'s` possessives. No behavior change.
 
 ### Fixed
+- PHP 8.5 compatibility (owner wave 2026-12-27): the blocking default HTTP
+  runner in `LastfmApi::defaultHttp()` read the predefined locally scoped
+  `$http_response_header`, deprecated in 8.5 in favour of
+  `http_get_last_response_headers()` — and the notice is COMPILE-time: on
+  8.5 any loaded file that reads the literal name emits it, even from a
+  never-executed branch (measured on 8.5.14). The runner is therefore split
+  into two platform arms: a modern closure in `LastfmApi` using the 8.5
+  function, and the legacy `$http_response_header` arm in
+  `src/legacyHttpRunner.php`, required only when the 8.5 function is absent
+  (8.3/8.4) so 8.5 never compiles the deprecated name. Both arms share one
+  dial (`streamContextFor()`) and one verdict assembly
+  (`streamResponseResult()`), so neither can drift. Five test files dropped
+  their `setAccessible(true)` reflection calls — no-ops since 8.1 and
+  deprecated since 8.5. The CI phpunit matrix gains `8.5` beside
+  `8.3`/`8.4`; `composer.json` needed no platform change (`php: >=8.3`
+  already admits 8.5, no `config.platform` pin) and the lock re-resolved
+  clean under both binaries. Two deprecations remain outside this repo's
+  reach: `workerman/mysql` v1.0.9 (latest) still uses
+  `PDO::MYSQL_ATTR_INIT_COMMAND`, and the host-twin parity test reads
+  `phlix-server/src/Server/Integrations/Lastfm/LastfmApi.php`, which is
+  cured in the server's own wave item.
 - Request budget: the wait ceiling and the drain window are now real bounds
   (S-lastfm-018, phlix-lastfm-019). Three drifts close together.
   `LastfmPlugin::HTTP_MAX_WAIT_SECONDS` was a hand-written `12.0` while the

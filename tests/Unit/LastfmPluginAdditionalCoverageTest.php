@@ -75,7 +75,6 @@ final class LastfmPluginAdditionalCoverageTest extends TestCase
         // Manually inject our test scrobbler via reflection
         $reflection = new \ReflectionClass($plugin);
         $scrobblerProp = $reflection->getProperty('scrobbler');
-        $scrobblerProp->setAccessible(true);
         $scrobblerProp->setValue($plugin, $scrobbler);
 
         $events = $plugin->subscribedEvents();
@@ -131,7 +130,6 @@ final class LastfmPluginAdditionalCoverageTest extends TestCase
         // Manually inject our test scrobbler via reflection
         $reflection = new \ReflectionClass($plugin);
         $scrobblerProp = $reflection->getProperty('scrobbler');
-        $scrobblerProp->setAccessible(true);
         $scrobblerProp->setValue($plugin, $scrobbler);
 
         $events = $plugin->subscribedEvents();

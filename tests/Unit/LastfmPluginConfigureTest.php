@@ -64,7 +64,6 @@ final class LastfmPluginConfigureTest extends TestCase
         $method = new ReflectionMethod($plugin, 'configure');
         $method->getName(); // touch reflection so the class is loaded
         $prop = (new \ReflectionObject($plugin))->getProperty('config');
-        $prop->setAccessible(true);
         $value = $prop->getValue($plugin);
         $this->assertInstanceOf(LastfmConfig::class, $value);
         return $value;

@@ -33,8 +33,9 @@ jobs:
           --health-retries=5
     strategy:
       matrix:
-        # phlix-shared requires PHP ^8.3, so the matrix matches.
-        php: ['8.3', '8.4']
+        # phlix-shared requires PHP ^8.3, so the matrix matches; 8.5 joined
+        # with the PHP 8.5 compatibility wave (owner directive 2026-12-27).
+        php: ['8.3', '8.4', '8.5']
     steps:
       # Pinned [dep-wave 2026-12-16] to full commit SHAs — a floating @vN tag is a
       # mutable ref (estate action-pin law); comments record the tag each SHA decodes to.

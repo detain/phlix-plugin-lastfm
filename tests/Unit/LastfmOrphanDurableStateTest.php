@@ -448,7 +448,6 @@ final class LastfmOrphanDurableStateTest extends TestCase
     private function ensureClosure(LastfmPlugin $plugin, ?LastfmMysqlPlaybackStateStore $store): callable
     {
         $method = new \ReflectionMethod($plugin, 'makeSchemaEnsurer');
-        $method->setAccessible(true);
 
         /** @var callable(): void $ensure */
         $ensure = $method->invoke($plugin, new NoRunnerContainer(), $store);
